@@ -1,0 +1,48 @@
+#+title: librefaction
+#+description: A native GLib/GObject player for Red Faction, built on libregnum
+#+authors: Zach Podbielniak
+#+categories: librefaction
+#+created: 2026-12-27
+#+updated: 2026-12-27
+#+version: 0.1.0
+
+librefaction plays Red Faction (2001, 1.20) from the packs of your own install, on [[file:deps/libregnum][libregnum]].  The art, audio and levels stay in that install.  This repository does not ship them.
+
+* Status
+
+=v0.1.0= finds a Steam (native and Flatpak), Lutris or Heroic install, reads a version-1 VPP, and opens one PC level (file version =0xB4=) in a window at the current monitor size.  You can walk the compiled solid and fire a hitscan.  The campaign, the tutorial, geomod, characters and multiplayer are not in this release.  See [[file:docs/roadmap.org][docs/roadmap.org]].
+
+* Quick start
+
+#+begin_src sh
+git clone --recurse-submodules <repository> librefaction && cd librefaction
+make
+build/release/librefaction --list-installs
+build/release/librefaction
+#+end_src
+
+The window uses the current monitor, capped at 3840x2160.  WASD walks, mouse looks, shift sprints, left click fires, Escape closes.
+
+#+begin_src sh
+build/release/librefaction --level L1S1.rfl
+build/release/librefaction --width 1920 --height 1080
+LIBREFACTION_GAME="$HOME/Games/Red Faction" build/release/librefaction
+#+end_src
+
+* Packages for building
+
+On an image-based host, add these to the image.  Do not install them on the host with =dnf=.
+
+- =gcc make pkgconf-pkg-config git=
+- =glib2-devel json-glib-devel gobject-introspection-devel=
+- =mesa-libGL-devel mesa-libEGL-devel=
+- =libX11-devel libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel=
+- =wayland-devel wayland-protocols-devel libxkbcommon-devel=
+- windowed checks only: =mutter dbus-daemon= (=make test-window=; not required to play)
+- libregnum also needs =openssl-devel sqlite-devel zlib-ng-compat-devel=
+
+=make print-deps= prints the same list.
+
+* License
+
+AGPLv3.  See [[file:LICENSE][LICENSE]].

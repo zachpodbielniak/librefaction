@@ -1,0 +1,48 @@
+#+title: Playing
+#+description: The first windowed slice
+#+authors: Zach Podbielniak
+#+categories: librefaction
+#+created: 2026-12-27
+#+updated: 2026-12-27
+#+version: 0.1.0
+
+=librefaction= with no arguments opens the front menu.  New Game loads =L1S1.rfl=.  Training loads =train01.rfl=.  Deathmatch and Capture the Flag host the first map of that mode from the install.
+
+* Resolution
+
+Wayland ignores a resize after the window exists, so the size is chosen before the play window opens.  With no =--width= and =--height=, a 1x1 probe reads the current monitor and closes, then the play window opens at that size, capped at 3840x2160.  A monitor report below 640x480 falls back to 1280x720.
+
+* Controls
+
+| Key | Action |
+|-----+--------|
+| W A S D | Walk relative to the look direction |
+| Space | Jump.  Gravity lands the capsule.  A grounded walk climbs a shallow ramp. |
+| Mouse | Look.  Pitch is clamped. |
+| Shift | Sprint |
+| Left click | Hitscan with the held weapon.  A riot stick only connects inside 2.5 m.  A character loaded with the level loses life. |
+| E or F | Use.  Opens a door the capsule is inside.  Finishes an armed exit by loading the file that volume's Load_Level names.  A volume the player has not left does not finish the map, so use in the start room stays on that file.  An armed automatic exit fires when the capsule walks into it.  The window reads this key every frame. |
+| G | Blast.  Subtracts a volume from destructible geometry.  A rocket launcher spends a rocket. |
+| V | Enter the vehicle.  W and S drive it.  A vehicle exit refuses on foot. |
+| F5 | Write the save. |
+| F9 | Read the save and reload that level. |
+| Escape | Close the window from the menu.  During play, return to the menu. |
+
+Deathmatch and Capture the Flag on the menu host that map.  Two =LfxClient= objects join the same host.  A kill scores when the shot is within 2 m of the other client.  A flag capture scores when the client has the flag and stands at the base.
+
+The body is a capsule of radius 0.35 m and height 1.8 m against the solid triangles.  Gravity is 12 m/s².  Space on the ground starts a 5.5 m/s jump.  The step height is 0.45 m and the slope limit is 60 degrees.  A grounded wish is several 0.04 m steps, so a shallow ramp is climbed instead of slid along.  A step that stops while a crouch-height ray ahead is clear lowers the capsule to 1.1 m and stands again when the ceiling is clear.  A living hostile that is already alert walks toward the player at 3.5 m/s.  A catatonic or hidden actor does not shoot until it is alert.  A wall blocks the shot and the straight step.  The walk then follows a baked route around that wall.  Inside 1.2 m it deals 15 hit points a second.  With a clear line of sight inside 40 m it deals 8 hit points a second.  Standing still next to one, or in the open in front of one, dies.  A wall with no way around still stops the walk.
+
+* What you should see
+
+The first campaign room, untextured, from the file's player start.  Walking into a wall stops the capsule.  G on a shallow panel nicks the wall and leaves the floor.  G on any other soft solid cuts a sphere.  A step that lands more than 20 m below every stored floor is refused, so a blast hole with no floor does not drop the player out of the map.  A click on a wall reports a distance.  Completing the level exit loads the next campaign file in install order.
+
+=--frames N= exits after N frames.  =--screenshot PATH= writes a color PNG of the first frame, read from an offscreen framebuffer, and logs =depth MIN MAX= from that same framebuffer.  A read of the window framebuffer on this GL path comes back as one solid color.  The frame draws the triangles within 12 m of the eye, both sides, in the level frame.  Each face is shaded from a fixed light and its normal.
+
+Windowed checks belong on a private compositor, not the session display:
+
+#+begin_src sh
+make test-window
+tests/window/run-display.sh headless build/release/librefaction --frames 2 --width 1280 --height 720 --screenshot /tmp/l1s1.png
+#+end_src
+
+=WINDOW_DISPLAY=host= is the only mode that opens on your display.

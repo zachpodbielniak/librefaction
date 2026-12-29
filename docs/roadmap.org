@@ -1,0 +1,37 @@
+#+title: Roadmap
+#+description: What librefaction still has to play
+#+authors: Zach Podbielniak
+#+categories: librefaction
+#+created: 2026-12-27
+#+updated: 2026-12-27
+#+version: 0.1.0
+
+Versions below are the minor the milestone lands as.  Micros between them are fixes to the previous slice.
+
+* v0.1.0 — one walkable level
+
+Done.  Install locator, version-1 VPP, PC level static geometry, window at the monitor size, capsule walk, hitscan.
+
+* v0.2.0 — a room you can recognise
+
+Textures from =maps*.vpp=, lightmaps, and sky faces.  The player-start facing is already applied.  Still one level.
+
+* v0.3.0 — weapons and the first scripted beat
+
+Tables for weapons and items, a view model, and the triggers that open the first door.  No full campaign.
+
+* v0.4.0 — single player
+
+Every campaign level in order, entities, movers, and saves.  Geomod is the hard part of this milestone: subtractive brushes, not a voxel stand-in, unless a later decision says otherwise.
+
+* v0.5.0 — tutorial
+
+The tutorial level and its prompts, once the campaign loader can host it.
+
+* v0.6.0 — multiplayer
+
+A listen server on a protocol that belongs to librefaction.  Deathmatch and capture-the-flag maps from =levelsm.vpp=.  Joining a Dash Faction server is a later compatibility slice, not this one.
+
+* Later
+
+Crispy and Tallow plugins, once a level is playable end to end.  The hooks will sit on the library, not in the window loop.

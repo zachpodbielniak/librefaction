@@ -1,0 +1,26 @@
+#+title: Windowed checks
+#+description: How a window smoke runs on a private headless mutter so it never opens on the session display
+#+authors: Zach Podbielniak
+#+categories: librefaction
+#+created: 2026-12-27
+#+updated: 2026-12-27
+#+version: 0.1.0
+
+=make tests= is hermetic and opens no window.  A windowed smoke is opt-in:
+
+#+begin_src sh
+make test-window
+make test-window WINDOW_DISPLAY=headless
+WINDOW_SIZE=1280x800 make test-window
+#+end_src
+
+=tests/window/run-display.sh= starts =mutter --headless --wayland --no-x11= on a private D-Bus session bus (=dbus-run-session=) and binds the game to that socket only.  =DISPLAY= and the session =WAYLAND_DISPLAY= are unset in the child.  Stderr prints =run-display: wayland librefaction-window-<pid>= before mutter starts, so a later run that overwrites =./mutter.log= does not hide the socket name.  The depth PNG is =build/<type>/screenshots/l1s1.png=.
+
+| =WINDOW_DISPLAY= | Display |
+|------------------+---------|
+| =headless= (the =make test-window= default) | private mutter |
+| =headless= | private mutter |
+| =xvfb= | =xvfb-run= |
+| =host= | the session display; this is the only mode that opens on your screen |
+
+Fedora packages: =mutter= and =dbus-daemon=.  Neither is required to build or play.

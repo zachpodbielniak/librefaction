@@ -1,0 +1,6 @@
+build/
+mutter.log
+src/lfx-version.h
+librefaction-1.pc
+*.o
+*.d

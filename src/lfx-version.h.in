@@ -1,0 +1,78 @@
+/*
+ * lfx-version.h - librefaction version information
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Generated from lfx-version.h.in by rules.mk.  config.mk holds the
+ * version numbers; edit them there, never in the generated header.
+ */
+
+#if !defined(LIBREFACTION_INSIDE) && !defined(LIBREFACTION_COMPILATION)
+#error "Only <librefaction.h> can be included directly."
+#endif
+
+#ifndef LFX_VERSION_H
+#define LFX_VERSION_H
+
+#include <glib.h>
+
+G_BEGIN_DECLS
+
+/**
+ * LFX_VERSION_MAJOR:
+ *
+ * Major version of librefaction at compile time.
+ */
+#define LFX_VERSION_MAJOR (@VERSION_MAJOR@)
+
+/**
+ * LFX_VERSION_MINOR:
+ *
+ * Minor version of librefaction at compile time.
+ */
+#define LFX_VERSION_MINOR (@VERSION_MINOR@)
+
+/**
+ * LFX_VERSION_MICRO:
+ *
+ * Micro version of librefaction at compile time.
+ */
+#define LFX_VERSION_MICRO (@VERSION_MICRO@)
+
+/**
+ * LFX_VERSION_STRING:
+ *
+ * Version of librefaction at compile time as a string.
+ */
+#define LFX_VERSION_STRING "@VERSION@"
+
+/**
+ * LFX_CHECK_VERSION:
+ * @major: required major version
+ * @minor: required minor version
+ * @micro: required micro version
+ *
+ * Evaluates to %TRUE when the compile-time version is at least the
+ * given version.
+ */
+#define LFX_CHECK_VERSION(major, minor, micro) \
+	(LFX_VERSION_MAJOR > (major) || \
+	 (LFX_VERSION_MAJOR == (major) && LFX_VERSION_MINOR > (minor)) || \
+	 (LFX_VERSION_MAJOR == (major) && LFX_VERSION_MINOR == (minor) && \
+	  LFX_VERSION_MICRO >= (micro)))
+
+/**
+ * lfx_get_version:
+ *
+ * Returns the runtime version of the library, which may differ from
+ * %LFX_VERSION_STRING when a program runs against a newer library.
+ *
+ * Returns: (transfer none): the version string
+ */
+const gchar *
+lfx_get_version(void);
+
+G_END_DECLS
+
+#endif /* LFX_VERSION_H */

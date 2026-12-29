@@ -1,0 +1,36 @@
+#+title: Building
+#+description: How to build librefaction and which Fedora packages it needs
+#+authors: Zach Podbielniak
+#+categories: librefaction
+#+created: 2026-12-27
+#+updated: 2026-12-27
+#+version: 0.1.0
+
+* Packages
+
+Add these to the image build.  A transient =bootc usr-overlay= is only for a package you are about to test, and only after asking.  Distrobox is the last resort.
+
+| Purpose | Fedora |
+|---------+--------|
+| Toolchain | =gcc make pkgconf-pkg-config git= |
+| GLib | =glib2-devel json-glib-devel= |
+| Introspection | =gobject-introspection-devel= |
+| OpenGL and X11 (via graylib) | =mesa-libGL-devel mesa-libEGL-devel libX11-devel libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel= |
+| Wayland mouse lock | =wayland-devel wayland-protocols-devel libxkbcommon-devel= |
+| libregnum extras | =openssl-devel sqlite-devel zlib-ng-compat-devel= |
+| =make test-window= private display | =mutter dbus-daemon= |
+
+* Targets
+
+- =make= builds libregnum (submodule, =BUILD_EXAMPLES=0 =BUILD_TESTS=0 =STEAM=0 =CAD=0 =MCP=0), then =liblibrefaction= and =librefaction=.
+- =make tests= builds and runs the hermetic suite.  It sets =LIBREFACTION_NO_AUTODETECT=1= and opens no window.
+- =make test-window= runs one short window on a private headless mutter (=tests/window/run-display.sh headless=).  The default is =WINDOW_DISPLAY=headless= and does not use the session's =WAYLAND_DISPLAY=.  =WINDOW_DISPLAY=host= is the only mode that opens on the session display.  The color PNG is =build/<type>/screenshots/l1s1.png=.  The log line =depth MIN MAX= is the owned framebuffer, not a depth PNG.
+- =make DEBUG=1= writes =build/debug=.  =make DEBUG=1 ASAN=1= writes =build/sanitize=.
+- =make gir= writes =Librefaction-1.gir= and the typelib.
+- =make print-deps= prints the package list.
+
+libregnum must be on =feat/librefaction-changes=.  Do not build against a checkout that has been switched back to =master= if that branch has diverged in a way this game depends on.  At =v0.1.0= the game uses only APIs already on libregnum =v0.42.0=, so the branch may match =master= until an engine gap appears.
+
+* Warnings
+
+The build is =-Wall -Wextra -Werror= and =-std=gnu89=.  Do not add =-Wno-*=.  Engine headers are included with =-isystem= so a warning in libregnum is fixed on =feat/librefaction-changes=, not silenced here.

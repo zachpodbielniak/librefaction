@@ -1,0 +1,29 @@
+#+title: Finding an install
+#+description: How librefaction locates a Red Faction 1.20 directory
+#+authors: Zach Podbielniak
+#+categories: librefaction
+#+created: 2026-12-27
+#+updated: 2026-12-27
+#+version: 0.1.0
+
+A valid install contains =RF.exe= and =levels1.vpp=.  The reader does not copy either file.
+
+* Order
+
+1. =LIBREFACTION_GAME=.  A colon-separated list is tried in order.  An invalid path fails resolution and does not fall through.
+2. =--game DIR=.  Same rule as the environment variable.
+3. Native Steam.  =~/.local/share/Steam= and =~/.steam/steam=.  =libraryfolders.vdf= supplies extra library roots.  App id =20530= names the install directory.  A directory called =Red Faction= is the fallback.
+4. Flatpak Steam.  =~/.var/app/com.valvesoftware.Steam/.local/share/Steam=.
+5. Lutris Wine prefixes under =~/.local/share/lutris/runners/wine= and the Flatpak Lutris data directory.  Each prefix is checked for the game under =drive_c=.
+6. Heroic, native and Flatpak, for a directory named =Red Faction=.
+7. =~/Games/Red Faction=.
+
+=LIBREFACTION_NO_AUTODETECT= set to anything other than =0= skips steps 3–7.  The test suite sets it.
+
+* Command
+
+#+begin_src sh
+librefaction --list-installs
+#+end_src
+
+Each line is the source nick, an optional detail, and the directory.

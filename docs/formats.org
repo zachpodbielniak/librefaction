@@ -1,0 +1,38 @@
+#+title: Packs and levels
+#+description: What v0.1.0 reads from a Red Faction 1.20 install
+#+authors: Zach Podbielniak
+#+categories: librefaction
+#+created: 2026-12-27
+#+updated: 2026-12-27
+#+version: 0.1.0
+
+* VPP version 1
+
+Signature =0x51890ACE=, little-endian.  Header is 16 bytes: signature, version 1, file count, archive size.  The directory starts at offset 2048.  Each entry is 60 bytes of name and a 32-bit size.  Member bytes start at the next 2048-byte sector after the directory, and each member is padded to that sector size.
+
+=LfxVpp= maps the file and hands out pointers into that mapping.  The pointer dies with the object.
+
+* Level version 0xB4
+
+Magic =0xD4BADA55=.  Shipping PC levels use version =0xB4=.  Other versions fail with =LFX_ERROR_UNSUPPORTED= rather than guessing a layout.
+
+The reader walks sections by the length each section declares.  It parses two of them:
+
+- =0x100= static geometry.  Rooms are skipped, including the liquid and ambient-light tails and the EAX name stored on every room at this version.  Vertices and faces are kept.  A face with a negative texture index is a portal and is not drawn and not collided.  A face whose portal index (portal_index_plus_2) is not zero is the opening between two rooms, stored with a positive texture once for each room.  That face is not a solid.  A wall triangle whose centre lies on that opening is the hole in the wall and is not a solid either.  A face with a surface index other than -1 carries an extra lightmap UV per vertex.
+- =0x70000= player start.  Three floats of the feet, then a 3x3 orientation stored by columns.  Column 0 is the facing.  The camera uses that column.  The mesh is in the same frame.  The presented frame draws the triangles within 12 m of the eye as immediate triangles, both sides, shaded from a fixed light and each face normal, because an uploaded model of the level covers the view on this GL path.  Collision stays the full solid soup.
+
+Coordinates stay in the file frame: X right, Y up, Z forward, metres.  That is the libregnum frame, so no axis swap is applied.
+
+* Entities, events, items, triggers
+
+The reader stores each entity it can finish: position, friendliness, and life.  A shot through =lfx_session_fire= changes that stored life.  1.20 PC writes script, position, orientation, then class.  Life is 17 bytes after the waypoint strings.  The flag run before the hand names changes length, so the walker finds the next identifier header.  A map with no entity section reports the event and trigger counts as its placed cast.  A trigger marked in-vehicle sets =lfx_level_requires_vehicle=.
+
+A walk toward a point asks the same baked floor route the hostiles use, then faces the next corner.  When the goal is in another nav region, a floor-centre graph connects centres the standing eye can see, including a centre inside 6 m of an exit that sits above the walked floor.  A step longer than 4 m still needs that eye ray.  The next wish is the hop toward the exit.  A hop behind the capsule rebuilds the graph.  A corner through a wall is dropped.  A closed door slab from the mover section is part of the solid, so the capsule stops on it.  Opening that door slides the slab to its open keyframe and the session rebuilds the body.  The same open also cuts wall triangles in the trigger sphere when the compiled mesh sealed the doorway.  A floor triangle of the slab is not added, so the walk surface stays the static floor.  A hard level is not cut.  A trigger keeps its uid, script, centre, and up to eight linked event uids.  A volume parsed from the file starts unarmed.  A tick arms every volume the capsule is not standing in, so the volume under the player start cannot finish the map.  Use inside an armed volume, or walking into an armed automatic exit, walks those links.  A link whose class is Load_Level loads the file that event names.  A link that names the current file does not advance.  A door that also links a later file finishes the map.  An armed exit or door whose links do not name another file falls back to the campaign order.  Use on a map that stores no later Load_Level at all also falls back to that order, so a file such as L4S5 still advances.  Use at the start of a map that does store a later link does not.
+
+Items keep class name, position, and count.  Walking onto one grants it: a Medical Kit, First Aid Kit, or Suit Repair restores health, Remote Charges and the rocket launcher add rockets, and any other class becomes the held weapon and adds its count to the magazine.  Events keep class, script, the first string, position, and the first link.  A When_Dead event fires when the actor named by its first link reaches zero life on this shot, and then loads the next campaign file.  A corpse the file already stored, and a kill of a different actor, do not fire it.  A planted event with no link still fires on any fresh kill.  A Heal event inside 2 m restores health.  Give_Item_To_Player drops the named pickup at the player's feet.  Defuse_Nuke on the last map, used with E, ends the campaign.
+
+=lfx_level_get_name= is the display title stored in the file.  =lfx_level_get_file_name= is the pack member, such as =L1S1.rfl=.  Campaign succession uses the file name and =lfx_campaign_next_name=, not the first Load_Level string.  That string is often the current map.
+
+* Not read yet
+
+A shallow geo box (section 0x200, flags 0x24, hardness under 100) stores its pose, half extents and nick depth.  A blast whose point sits in that outer slab drops wall triangles in the slab and leaves floor triangles.  A blast that misses every slab still cuts a sphere.  Section 0x2000 is the mover brushes and 0x3000 is the moving groups.  A door trigger that links a keyframe uid slides that brush to the open pose.  The compiled static mesh is still the solid the walk uses.  Clutter, lightmaps, textures, sounds and music are later.  The visible mesh is a flat colour.  Textures live in =maps*.vpp= as TGA members.

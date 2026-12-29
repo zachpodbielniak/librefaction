@@ -1,0 +1,14 @@
+#+title: librefaction documentation
+#+description: Index of the librefaction manuals
+#+authors: Zach Podbielniak
+#+categories: librefaction
+#+created: 2026-12-27
+#+updated: 2026-12-27
+#+version: 0.1.0
+
+- [[file:building.org][building]]
+- [[file:install.org][finding an install]]
+- [[file:formats.org][packs and levels]]
+- [[file:playing.org][the first playable slice]]
+- [[file:../tests/window/README.org][windowed checks]]
+- [[file:roadmap.org][roadmap]]
