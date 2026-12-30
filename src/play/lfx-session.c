@@ -3680,10 +3680,9 @@ switch_calls_lift(
 
 	count = lfx_level_trigger_n_links(level, index);
 	for (mi = 0; mi < lfx_level_get_n_movers(level); mi++) {
-		gfloat span;
 		gint nth;
 
-		if (!lfx_level_mover_span(level, mi, &span) || fabsf(span) < 8.0f) {
+		if (!lfx_level_mover_is_lift(level, mi)) {
 			continue;
 		}
 		for (nth = 0; nth < count; nth++) {
@@ -3978,7 +3977,11 @@ door_chosen:
 							break;
 						}
 					}
-					if (on_platform && rise < 0.0f) {
+					if (on_platform && fabsf(rise) < 8.0f) {
+						/* Step onto the centre of the short platform.
+						 * The long-shaft landing search can overshoot it. */
+						lfx_session_set_feet(self, plat_x, py + rise, plat_z);
+					} else if (on_platform && rise < 0.0f) {
 						/* Keep the rider above the descending deck. */
 						lfx_session_set_feet(self, px, py + rise, deck_z);
 					} else if (on_platform) {

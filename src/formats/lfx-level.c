@@ -39,6 +39,7 @@ extern void rlSetTexture(unsigned int id);
 #define LFX_SECTION_END ((gint32)0x00000000)
 #define LFX_SECTION_STATIC ((gint32)0x00000100)
 #define LFX_SECTION_GEO ((gint32)0x00000200)
+#define LFX_SECTION_CUTSCENES ((gint32)0x00004000)
 #define LFX_SECTION_EVENTS ((gint32)0x00000600)
 #define LFX_SECTION_ENTITIES ((gint32)0x00030000)
 #define LFX_SECTION_ITEMS ((gint32)0x00040000)
@@ -1470,6 +1471,56 @@ parse_events(
 	return TRUE;
 }
 
+/* Camera cuts carry an end event. Bind after the event table is
+ * available, and stop at the section boundary on unknown layouts. */
+static void
+bind_camera_exits(LfxLevel *level, Reader reader)
+{
+	gint32 count;
+	gint i;
+
+	reader.error = NULL;
+	if (!read_i32(&reader, &count) || count < 0) {
+		return;
+	}
+	for (i = 0; i < count; i++) {
+		gint32 uid;
+		gint32 shots;
+		gint32 end_uid = -1;
+		gint scene;
+		gint target;
+		gint k;
+		gfloat duration = 0.0f;
+
+		if (!read_i32(&reader, &uid) || !skip(&reader, 5)
+			|| !read_i32(&reader, &shots) || shots < 1) {
+			return;
+		}
+		for (k = 0; k < shots; k++) {
+			g_autofree gchar *name = NULL;
+			gfloat seconds;
+
+			if (!skip(&reader, 12) || !read_f32(&reader, &seconds)
+				|| !skip(&reader, 4) || !read_i32(&reader, &end_uid)
+				|| !read_vstr(&reader, &name) || !isfinite(seconds) || seconds < 0.0f) {
+				return;
+			}
+			duration += seconds;
+		}
+		scene = lfx_level_event_for_uid(level, uid);
+		target = lfx_level_event_for_uid(level, end_uid);
+		if (scene >= 0 && target >= 0 && isfinite(duration)
+			&& g_strcmp0(lfx_level_event_kind(level, scene), "Cutscene") == 0
+			&& g_strcmp0(lfx_level_event_kind(level, target), "Load_Level") == 0) {
+			LfxEvent *event;
+
+			event = &g_array_index(level->events, LfxEvent, scene);
+			event->link = end_uid;
+			event->delay = duration;
+		}
+	}
+}
+
 static gboolean
 parse_item(
 	LfxLevel *level,
@@ -2228,7 +2279,7 @@ parse_moving_groups(
 				/* A lift group may list a sliding gate first. Carry the
 				 * lowest brush (the deck) so the gate keeps its own keys.
 				 */
-				if (level->movers != NULL && fabsf(opened[1] - closed[1]) >= 8.0f) {
+				if (level->movers != NULL && fabsf(opened[1] - closed[1]) >= 4.0f) {
 					guint m;
 
 					for (m = 0; m < level->movers->len; m++) {
@@ -3378,6 +3429,7 @@ lfx_level_load(
 	gchar *mod_name;
 	gboolean saw_static;
 	gboolean saw_player;
+	Reader camera = { 0 };
 
 	g_return_val_if_fail(bytes != NULL, NULL);
 
@@ -3490,6 +3542,9 @@ lfx_level_load(
 			if (!parse_climbs(level, &reader, section_end)) {
 				return NULL;
 			}
+		} else if (type == LFX_SECTION_CUTSCENES) {
+			camera = reader;
+			camera.length = section_end;
 		} else if (type == LFX_SECTION_EVENTS) {
 			if (!parse_events(level, &reader, section_end)) {
 				return NULL;
@@ -3530,6 +3585,9 @@ lfx_level_load(
 		reader.pos = section_end;
 	}
 
+	if (camera.bytes != NULL) {
+		bind_camera_exits(level, camera);
+	}
 	if (!saw_static || !saw_player) {
 		g_set_error(
 			error,
@@ -6237,17 +6295,28 @@ lfx_level_exit_event(
 		return -1;
 	}
 	event = &g_array_index(self->events, LfxEvent, index);
-	/* Only resolve the direct delay-to-load case. A switch can link
-	 * other object types and event graphs can contain cycles. */
-	if (g_strcmp0(event->kind, "Delay") != 0 || event->link < 0) {
+	/* Resolve a timer and at most one camera sequence. Never follow
+	 * arbitrary links, which can cycle or refer to world objects. */
+	if (event->link < 0 || (g_strcmp0(event->kind, "Delay") != 0
+		&& g_strcmp0(event->kind, "Cutscene") != 0)) {
 		return index;
 	}
 	target = lfx_level_event_for_uid(self, event->link);
+	if (target >= 0 && g_strcmp0(event->kind, "Delay") == 0
+		&& g_strcmp0(lfx_level_event_kind(self, target), "Cutscene") == 0) {
+		LfxEvent *scene;
+
+		scene = &g_array_index(self->events, LfxEvent, target);
+		target = lfx_level_event_for_uid(self, scene->link);
+		if (target >= 0 && delay != NULL && g_strcmp0(lfx_level_event_kind(self, target), "Load_Level") == 0) {
+			*delay = scene->delay;
+		}
+	}
 	if (target < 0 || g_strcmp0(lfx_level_event_kind(self, target), "Load_Level") != 0) {
 		return index;
 	}
 	if (delay != NULL && isfinite(event->delay) && event->delay > 0.0f) {
-		*delay = event->delay;
+		*delay += event->delay;
 	}
 	return target;
 }
@@ -6473,6 +6542,14 @@ inject_closed_movers(LfxLevel *level)
 	rebuild_mesh_from_collision(level);
 }
 
+/* A door group that rises one doorway height is a shutter. Its
+ * remote switch opens it without lifting the player at the switch. */
+static gboolean
+short_shutter(const LfxMover *mover)
+{
+	return mover->is_door && mover->travel_dy >= 2.0f && mover->travel_dy < 4.0f;
+}
+
 /*
  * Remove exactly the faces placed by this mover. A shared vertex
  * alone does not distinguish a slab from a neighbouring floor.
@@ -6498,7 +6575,8 @@ slide_part(LfxLevel *self, LfxMover *mover)
 	 * first call marks it and leaves the slab where it is.  Later
 	 * frames nudge it.  A sideways door still slides in one call.
 	 */
-	if (fabsf(mover->travel_dy) >= 2.0f || fabsf(mover->open_dy) >= 2.0f) {
+	if (!short_shutter(mover)
+		&& (fabsf(mover->travel_dy) >= 2.0f || fabsf(mover->open_dy) >= 2.0f)) {
 		if (mover->riding) {
 			return FALSE;
 		}
@@ -7388,6 +7466,12 @@ lfx_level_open_door(
 			 * when the volume covers it on XZ.  A lift whose
 			 * travel is many metres is not that slab.
 			 */
+			if (mover != NULL && short_shutter(mover)) {
+				if (slide_mover(self, mover)) {
+					self->mover_moved = TRUE;
+				}
+				continue;
+			}
 			if (mover != NULL && fabsf(mover->travel_dy) < 2.0f) {
 				gfloat dx;
 				gfloat dy;
@@ -7683,6 +7767,21 @@ lfx_level_mover_travel(
 		*dz = mover->open_dz;
 	}
 	return TRUE;
+}
+
+gboolean
+lfx_level_mover_is_lift(LfxLevel *self, guint index)
+{
+	LfxMover *mover;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	if (self->movers == NULL || index >= self->movers->len) {
+		return FALSE;
+	}
+	mover = &g_array_index(self->movers, LfxMover, index);
+	/* Short vertical doors share the travel of one-storey lifts.
+	 * Long shaft platforms sometimes also carry the door flag. */
+	return fabsf(mover->travel_dy) >= (mover->is_door ? 8.0f : 4.0f);
 }
 
 gboolean

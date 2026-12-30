@@ -892,7 +892,7 @@ lfx_level_trigger_is_automatic(
  * @uid: event identifier linked by a trigger
  * @delay: (out) (optional): seconds before the load takes effect
  *
- * Follow a Delay whose first link is a Load_Level. Other events retain
+ * Resolve direct loads and timed camera or Delay links. Other events retain
  * their own identity so ordinary switches and objectives still fire.
  *
  * Returns: resolved event index or -1 for an unknown identifier
@@ -1220,6 +1220,16 @@ lfx_level_mover_key(
 	guint     index,
 	gint      nth
 );
+
+/**
+ * lfx_level_mover_is_lift:
+ * @self: an #LfxLevel
+ * @index: moving brush index
+ *
+ * Returns: whether a linked switch calls a passenger platform
+ */
+gboolean
+lfx_level_mover_is_lift(LfxLevel *self, guint index);
 
 /**
  * lfx_level_mover_span:

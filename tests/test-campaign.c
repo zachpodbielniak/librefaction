@@ -256,8 +256,11 @@ test_stored_exits_chain(void)
 			if (g_strcmp0(lfx_session_get_shot(session), "exit pending") == 0) {
 				guint wait;
 
-				for (wait = 0; wait < 600 && lfx_session_get_level(session) == level; wait++) {
+				for (wait = 0; wait < 1800 && lfx_session_get_level(session) == level; wait++) {
 					lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
+				}
+				if (g_str_equal(before, "L15S4.rfl")) {
+					g_assert_cmpuint(wait, >=, 600);
 				}
 				if (g_str_equal(before, "L7S3.rfl")) {
 					/* The stored 1.3 second delay must elapse in game time. */
@@ -942,6 +945,11 @@ walk_to_exit(
 
 	hangar = g_str_equal(from, "L7S2.rfl");
 	session = lfx_session_frame_loaded(menu, 1.0f / 60.0f);
+	if (g_str_equal(from, "L15S4.rfl") && lfx_session_in_vehicle(session)) {
+		lfx_session_set_wish(menu, LFX_MOVE_NONE, FALSE, FALSE, FALSE, TRUE, FALSE, FALSE);
+		g_assert_true(lfx_session_frame_loaded(menu, 1.0f / 60.0f) == session);
+		g_assert_false(lfx_session_in_vehicle(session));
+	}
 	level = lfx_session_get_level(session);
 	g_assert_cmpstr(lfx_level_get_file_name(level), ==, from);
 	g_assert_true(stored_exit(
@@ -1157,6 +1165,11 @@ walk_to_exit(
 		if (lfx_level_train_stop(level) >= 0 && hypotf(x - ex, z - ez) < 5.0f) {
 			use = FALSE;
 		}
+		if (g_str_equal(from, "L15S4.rfl")
+			&& ((z > 64 && z < 74 && y > -4.5f && x < -159)
+				|| (z < 34 && y > 0.0f))) {
+			use = FALSE;
+		}
 		/* Call the car from its boarding apron. */
 		if (g_str_equal(from, "L12S1.rfl") && g_str_equal(to, "L13S1.rfl")) {
 			if (x < 0.0f && x > -50.0f) {
@@ -1236,7 +1249,7 @@ walk_to_exit(
 	}
 	/* A delayed boundary needs simulation time after the Use press. */
 	if (g_strcmp0(lfx_session_get_shot(session), "exit pending") == 0) {
-		for (frames = 0; frames < 600 && lfx_session_get_level(session) == level; frames++) {
+		for (frames = 0; frames < 1800 && lfx_session_get_level(session) == level; frames++) {
 			control_frame(menu, LFX_MOVE_NONE, FALSE, FALSE);
 		}
 	}
@@ -2490,6 +2503,14 @@ test_campaign_reached(void)
 			{ -380, 121 }
 		};
 
+		/* Drop to the service walkway and take both short lifts to the control room. */
+		static const gfloat control_room[][2] = {
+			{ -107, 144 }, { -107, 124 }, { -102, 122 }, { -98, 122 }, { -88, 122 },
+			{ -86, 114 }, { -98, 114 }, { -98, 105 }, { -126.5, 105 }, { -126.5, 85 },
+			{ -155, 85 }, { -158, 78 }, { -161.5, 67 }, { -169, 67 }, { -169, 55 },
+			{ -169, 28 }, { -165, 28 }, { -158, 28 }, { -154, 34 }, { -153.5, 43 }
+		};
+
 		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
@@ -2543,10 +2564,11 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L14S3.rfl", "L15S1.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L15S1.rfl", "L15S2.rfl", motor_pool, G_N_ELEMENTS(motor_pool));
 		walk_to_exit(menu, names, "L15S2.rfl", "L15S4.rfl", convoy, G_N_ELEMENTS(convoy));
+		walk_to_exit(menu, names, "L15S4.rfl", "L17S1.rfl", control_room, G_N_ELEMENTS(control_room));
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
 	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L15S4.rfl");
+	g_assert_cmpstr(file, ==, "L17S1.rfl");
 }
 
 static void
