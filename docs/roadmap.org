@@ -22,7 +22,7 @@ Tables for weapons and items, a view model, and the triggers that open the first
 
 * v0.4.0 — single player
 
-The continuous session test reaches L13S1 from New Game on Medium through 44 maps. Swimming uses neutral buoyancy. Submarine piloting and underwater breathing limits remain open. The test still needs a route to the ending and objective checks independent of the campaign-order and final Use fallbacks. See [[file:playing.org::*Campaign verification][Campaign verification]] for the scope of the two progression tests.
+The continuous session test reaches L14S2 from New Game on Medium through 47 maps. Swimming uses neutral buoyancy. Submarine piloting and underwater breathing limits remain open. The test still needs a route to the ending and objective checks independent of the campaign-order and final Use fallbacks. See [[file:playing.org::*Campaign verification][Campaign verification]] for the scope of the two progression tests.
 
 Every campaign level in order, entities, movers, and saves.  Geomod is the hard part of this milestone: subtractive brushes, not a voxel stand-in, unless a later decision says otherwise.
 

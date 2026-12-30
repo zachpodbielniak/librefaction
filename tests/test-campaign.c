@@ -2367,6 +2367,32 @@ test_campaign_reached(void)
 			{ -53, 26 }, { -63, 26 }, { -84, 15 }, { -94, 17 }, { -94, 25 }
 		};
 
+		/* Use the right side of the lift and stay on the upper gallery. */
+		static const gfloat west_gallery[][2] = {
+			{ 4.4, -15 }, { 4.4, -11 }, { 3, -11 }, { 3, -5 }, { 9, 10 },
+			{ 9, 24 }, { 9, 32 }, { 9, 40 }, { 3, 45 }, { -5, 47 },
+			{ -6, 50 }, { -20, 50 }, { -27, 59 }, { -27, 70 }, { -23, 74 },
+			{ -18, 74 }, { -18, 81 }, { -18, 91 }, { -15, 97 }, { -10, 97 },
+			{ -6, 97 }, { -6, 103 }
+		};
+
+		/* Cross the elevator deck before turning into the airlock. */
+		static const gfloat tower_lift[][2] = {
+			{ 0, 0 }, { 0, 4 }, { 4, 4 }, { 12, 1 }, { 20, 1 }
+		};
+
+		/* Follow the ramp down and turn east through the paired doors. */
+		static const gfloat rail_approach[][2] = {
+			{ 8, 3 }, { 8, 3 }, { 10, -2 }, { 16, -3 }, { 22, -3 },
+			{ 28, -4 }, { 30, -6 }, { 34, -10 }, { 34, -13 }, { 34, -19 },
+			{ 34, -25 }, { 34, -31 }, { 34, -37 }, { 34, -43 }, { 34, -49 },
+			{ 34, -55 }, { 34, -61 }, { 34, -67 }, { 34, -73 }, { 34, -79 },
+			{ 34, -85 }, { 32, -91 }, { 32, -97 }, { 32, -103 }, { 36, -108 },
+			{ 36, -114 }, { 35, -120 }, { 35, -122 }, { 37, -126 }, { 39, -132 },
+			{ 36, -138 }, { 35, -144 }, { 35, -150 }, { 35, -156 }, { 35, -162 },
+			{ 36, -163 }, { 42, -163 }, { 48, -164 }
+		};
+
 		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
@@ -2413,10 +2439,13 @@ test_campaign_reached(void)
 		lfx_session_get_feet(session, &x, &y, &z);
 		g_assert_cmpfloat(hypotf(x - 84.0f, z - 49.0f), <, 4.0f);
 		walk_to_exit(menu, names, "L12S1.rfl", "L13S1.rfl", cable_car, G_N_ELEMENTS(cable_car));
+		walk_to_exit(menu, names, "L13S1.rfl", "L13S3.rfl", west_gallery, G_N_ELEMENTS(west_gallery));
+		walk_to_exit(menu, names, "L13S3.rfl", "L14S1.rfl", tower_lift, G_N_ELEMENTS(tower_lift));
+		walk_to_exit(menu, names, "L14S1.rfl", "L14S2.rfl", rail_approach, G_N_ELEMENTS(rail_approach));
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
 	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L13S1.rfl");
+	g_assert_cmpstr(file, ==, "L14S2.rfl");
 }
 
 static void
