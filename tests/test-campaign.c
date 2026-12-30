@@ -778,18 +778,14 @@ walk_from_new_game(void)
 		}
 		level = lfx_session_get_level(session);
 		lfx_session_get_feet(session, &x, &y, &z);
-		/* Walk through the two activation volumes and witness the
-		 * confrontation before approaching the dropped stick. */
+		/* Follow the ordinary route down the ramp. Steering through
+		 * trigger centres here would mask missed crossings. */
 		if (!saw_drop && !*lfx_session_get_weapon(session) && x < -70) {
-			if (x > -95 && x < -91) {
-				lfx_session_set_look(session, atan2f(-90.47f - x, 48.37f - z), 0);
-				player_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE);
-				continue;
-			}
 			if (z < 30 && z > 23 && x > -81) {
 				gfloat distance = hypotf(-73.94f - x, 27.97f - z);
 				gboolean dropped = lfx_level_event_fired(level, lfx_level_event_for_uid(level, 9494));
 
+				g_assert_true(lfx_level_event_fired(level, lfx_level_event_for_uid(level, 9646)));
 				lfx_session_set_look(session, atan2f(-73.94f - x, 27.97f - z), -0.15f);
 				player_frame(menu, dropped && distance > 0.4f ? LFX_MOVE_FORWARD : LFX_MOVE_NONE,
 					FALSE, FALSE, FALSE, FALSE);
@@ -1123,13 +1119,11 @@ walk_to_exit(
 	jump_phase = 0;
 	if (route == shaft || pool) {
 		jump_phase = 15;
-	} else if (g_str_equal(from, "L3S4.rfl") || g_str_equal(from, "L15S4.rfl")) {
+	} else if (g_str_equal(from, "L3S4.rfl") || g_str_equal(from, "L15S4.rfl") ||
+		g_str_equal(from, "L9S3.rfl")) {
 		jump_phase = 30;
 	} else if (g_str_equal(from, "L4S3.rfl") || g_str_equal(from, "L4S1a.rfl")) {
 		jump_phase = 45;
-	} else if (g_str_equal(from, "L9S3.rfl")) {
-		/* The newly activated claw attackers delay the ledge approach. */
-		jump_phase = 40;
 	}
 	g_test_message("crossing %s", from);
 	hangar = g_str_equal(from, "L7S2.rfl");

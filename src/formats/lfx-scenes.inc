@@ -293,8 +293,12 @@ scene_inside(LfxTrigger *trigger, gfloat x, gfloat y, gfloat z)
 	}
 	for (i = 0; i < 3; i++) {
 		const gfloat *axis = trigger->axes + 3 * i;
+		/* The basis is forward, right, up. The stored dimensions
+		 * are height, width, depth. A thin crossing spans the ramp
+		 * vertically and is narrow along the direction of travel. */
+		gfloat extent = trigger->size[2 - i] * 0.5f;
 
-		if (fabsf(axis[0] * x + axis[1] * y + axis[2] * z) > trigger->size[i] * 0.5f + 0.25f) {
+		if (fabsf(axis[0] * x + axis[1] * y + axis[2] * z) > extent + 0.25f) {
 			return FALSE;
 		}
 	}

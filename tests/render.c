@@ -49,10 +49,13 @@ test_scene(void)
 	g_assert_cmpuint(target, ==, guard);
 	for (i = 0; i < 1500; i++) {
 		if (i == 60) {
-			/* The second crossing enables the miner's destination. */
+			/* Stand on the actual sloping floor. The box centre is
+			 * over two metres above it and would hide swapped axes. */
 			feet[0] = -90.47f;
-			feet[1] = -3.01f;
 			feet[2] = 48.37f;
+			g_assert_true(lfx_level_raycast(level, feet[0], -2, feet[2],
+				0, -1, 0, 8, NULL, &feet[1], NULL, NULL));
+			g_assert_cmpfloat(feet[1], <, -5);
 		}
 		lfx_level_step_scripts(level, feet, FALSE, FALSE, 1.0f / 60, count_line, &lines);
 		lfx_level_step_hostiles(level, feet[0], feet[1], feet[2], 1.0f / 60, NULL);
@@ -61,6 +64,8 @@ test_scene(void)
 	g_test_message("Miner at %.2f %.2f %.2f, %u clips", x, y, z, lines);
 	g_assert_cmpfloat(z, <, 29);
 	g_assert_cmpuint(lines, >=, 6);
+	g_assert_true(lfx_level_event_fired(level, lfx_level_event_for_uid(level, 9494)));
+	g_assert_cmpstr(lfx_level_item_weapon(level, lfx_level_get_n_items(level) - 1), ==, "Riot Stick");
 	g_assert_cmpfloat(lfx_level_hostile_life(level, miner), ==, 0);
 	/* Enabling the item volume must not grant it remotely. */
 	i = lfx_level_event_for_uid(level, 9870);

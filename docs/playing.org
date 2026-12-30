@@ -90,7 +90,9 @@ build/release/tests/test-campaign -p /campaign/reached
 
 * Character and weapon behaviour
 
-Scene triggers retain all linked IDs. Actors can start on placed patrol routes, loop or reverse at endpoints, or receive a new destination from a script. The runtime supports one-shot delays, following the player, facing an actor, animation clips, visibility, hostility changes, scripted deaths, speech and item grants. The opening miner follows the path into the conversation. Armed neutral humans can take a hit and retaliate; friendly miners remain protected. The guard's stick and creature claws only deal damage at close range. Saving midway through a sequence does not preserve its pending timers, dropped items or animation phase.
+Walk down the opening ramp toward the miner and guard. Crossing the ramp enables their encounter. Once the miner reaches the guard, the exchange takes about 15 seconds before the stick drops. Walk over it to equip it.
+
+Scene triggers retain all linked IDs. The box dimensions are height, width and depth along the local up, right and forward axes. Actors can start on placed patrol routes, loop or reverse at endpoints, or receive a new destination from a script. The runtime supports one-shot delays, following the player, facing an actor, animation clips, visibility, hostility changes, scripted deaths, speech and item grants. Armed neutral humans can take a hit and retaliate; friendly miners remain protected. The guard's stick and creature claws only deal damage at close range. Saving midway through a sequence does not preserve its pending timers, dropped items or animation phase.
 
 A moves toward the left of the camera image and D toward the right, including while swimming. On foot the camera draws the held model over the environment. Idle, movement, fire and reload use the weapon table bindings with idle as the fallback. The field of view for the hands is tuned separately from the room. Death and vehicle entry suppress the hands.
 
