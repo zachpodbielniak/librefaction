@@ -160,7 +160,7 @@ stored_exit(
 					continue;
 				}
 				dest = campaign_index_of(names, text);
-				if (dest < 0 || dest >= best_dest || (target != NULL
+				if (dest < 0 || (dest >= best_dest && !(target != NULL && dest < here)) || (target != NULL
 					? dest != campaign_index_of(names, target)
 					: dest <= here)) {
 					continue;
@@ -187,6 +187,7 @@ test_stored_exits_chain(void)
 	g_autoptr(LfxSession) session = NULL;
 	g_autoptr(LfxLevel) first = NULL;
 	guint advanced;
+	gboolean returned = FALSE;
 	guint i;
 	const gchar *start_name;
 
@@ -201,7 +202,7 @@ test_stored_exits_chain(void)
 	g_assert_true(lfx_session_prepare(session, &error));
 	g_assert_no_error(error);
 	advanced = 0;
-	for (i = 0; i < names->len; i++) {
+	for (i = 0; i <= names->len; i++) {
 		LfxLevel *level;
 		guint index;
 		gfloat x;
@@ -225,7 +226,9 @@ test_stored_exits_chain(void)
 			lfx_session_tick(session, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
 			g_assert_true(lfx_session_get_level(session) == level);
 		}
-		if (stored_exit(level, names, here, NULL, &index, &x, &y, &z)) {
+		if (stored_exit(level, names, here,
+			g_str_equal(before, "L12S2.rfl") ? "L12S1.rfl" :
+			(returned && g_str_equal(before, "L12S1.rfl") ? "L13S1.rfl" : NULL), &index, &x, &y, &z)) {
 			lfx_session_set_feet(session, x + 40.0f, y - 0.9f, z);
 			lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
 			lfx_session_set_feet(session, x, y - 0.9f, z);
@@ -280,6 +283,12 @@ test_stored_exits_chain(void)
 				g_test_message("%s no stored forward exit, shot %s", before, lfx_session_get_shot(session));
 				break;
 			}
+		}
+		if (g_str_equal(before, "L12S2.rfl")) {
+			g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, "L12S1.rfl");
+			g_assert_false(returned);
+			returned = TRUE;
+			continue;
 		}
 		g_assert_cmpint(
 			campaign_index_of(names, lfx_level_get_file_name(lfx_session_get_level(session))),
@@ -835,10 +844,12 @@ walk_to_exit(
 	gboolean station;
 	gboolean lake;
 	gboolean pool;
+	gboolean catwalk;
 	const gfloat (*dive)[3] = NULL;
 	guint steps = 0;
 	guint point = 0;
 
+	catwalk = g_str_equal(from, "L12S2.rfl");
 	pool = g_str_equal(from, "L10S2.rfl");
 	lake = g_str_equal(from, "L9S2.rfl");
 	station = g_str_equal(from, "L5S4.rfl");
@@ -969,9 +980,16 @@ walk_to_exit(
 				continue;
 			}
 		}
+		/* Line up beneath the small opening before looking up. */
+		if (catwalk && z < 67.6f && x < 79.33f && y < -3.5f
+			&& lfx_level_climb_axis(level, x, y + 0.9f, z, NULL, NULL, NULL)) {
+			lfx_session_set_look(session, 0.0f, 1.0f);
+			control_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE);
+			continue;
+		}
 		/* Walk beyond the first of the paired door leaves at the lab. */
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == index
-			&& (!(g_str_equal(from, "L8S4.rfl") || g_str_equal(from, "L11S1.rfl"))
+			&& (!(catwalk || g_str_equal(from, "L8S4.rfl") || g_str_equal(from, "L11S1.rfl"))
 				|| hypotf(x - ex, z - ez) < 1.5f)) {
 			reached = TRUE;
 			break;
@@ -1029,7 +1047,7 @@ walk_to_exit(
 			continue;
 		}
 		while (corner < count && hypotf(route[corner][0] - x, route[corner][1] - z)
-			< (route == shaft && corner >= 6 ? 0.30f : 1.1f)) {
+			< (catwalk && z < 73.0f && y < -6.0f ? 0.16f : route == shaft && corner >= 6 ? 0.30f : 1.1f)) {
 			/* Line up with the hatch and descend before turning. */
 			if (station && corner == 5 && (y > -37.0f
 				|| hypotf(route[corner][0] - x, route[corner][1] - z) >= 0.12f)) {
@@ -1078,7 +1096,11 @@ walk_to_exit(
 		}
 		move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
 		/* Delay the takeoff at the junction until the edge of the platform. */
-		if (g_str_equal(from, "L10S4.rfl") && x > 450.0f && y < -41.65f) {
+		if (catwalk && frames >= 840 && frames < 1100) {
+			if (z < 136.4f && z > 135.7f && y < -27.9f) {
+				move |= LFX_MOVE_JUMP;
+			}
+		} else if (g_str_equal(from, "L10S4.rfl") && x > 450.0f && y < -41.65f) {
 			move |= LFX_MOVE_JUMP;
 		} else if (g_str_equal(from, "L8S4.rfl") && frames >= 420) {
 			if (frames % 60 == 27) {
@@ -2315,6 +2337,20 @@ test_campaign_reached(void)
 			{ 78, 172 }, { 82, 168 }, { 88, 168 }, { 96, 167 }
 		};
 
+		/* Jump the broken catwalk and climb to the upper return tunnel. */
+		static const gfloat upper_tunnel[][2] = {
+			{ 96, 166 }, { 99.5, 162 }, { 100, 158.5 }, { 96, 154.5 }, { 93.5, 148.5 },
+			{ 93.5, 143 }, { 93.5, 137.5 }, { 93.5, 131 }, { 98, 132 }, { 96, 126 },
+			{ 94, 126 }, { 90, 127 }, { 84, 134 }, { 82, 136 }, { 80, 140 },
+			{ 78.5, 142.5 }, { 78, 147 }, { 78.5, 149 }, { 81.5, 152.5 }, { 88, 154.5 },
+			{ 93, 150 }, { 94.5, 143.5 }, { 95.5, 138.5 }, { 96, 138 }, { 94, 138 },
+			{ 94, 129 }, { 94, 126 }, { 87, 126 }, { 85.5, 127 }, { 86, 120.5 },
+			{ 85.5, 118 }, { 83.5, 114.5 }, { 82, 110 }, { 82, 107.5 }, { 83, 106 },
+			{ 87.5, 101 }, { 88, 95 }, { 86.5, 91 }, { 83.5, 87 }, { 81, 85 },
+			{ 75.5, 81 }, { 75, 76.5 }, { 76, 74 }, { 78, 71 }, { 79, 67.3 },
+			{ 78, 63 }, { 78, 56 }, { 84, 49 }
+		};
+
 		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
@@ -2357,10 +2393,13 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L11S2.rfl", "L11S3.rfl", medical, G_N_ELEMENTS(medical));
 		walk_to_exit(menu, names, "L11S3.rfl", "L12S1.rfl", arena, G_N_ELEMENTS(arena));
 		walk_to_exit(menu, names, "L12S1.rfl", "L12S2.rfl", drive_road, G_N_ELEMENTS(drive_road));
+		walk_to_exit(menu, names, "L12S2.rfl", "L12S1.rfl", upper_tunnel, G_N_ELEMENTS(upper_tunnel));
+		lfx_session_get_feet(session, &x, &y, &z);
+		g_assert_cmpfloat(hypotf(x - 84.0f, z - 49.0f), <, 4.0f);
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
 	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L12S2.rfl");
+	g_assert_cmpstr(file, ==, "L12S1.rfl");
 }
 
 static void

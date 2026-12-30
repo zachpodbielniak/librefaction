@@ -3239,20 +3239,44 @@ campaign_stem_index(
 	return -1;
 }
 
-/*
- * TRUE when some trigger links a Load_Level that names a later
- * campaign file.  A same-file reload and a link back to an earlier
- * map are checkpoints.  A map with no later link finishes in campaign
- * order when the player uses.  The name list is enough; the file is
- * not loaded until the exit actually fires.
- */
-/*
- * TRUE when this volume's Load_Level names a later campaign file.
- * A same-file or earlier link is a checkpoint and must not finish
- * the map when the player only opened the door.
- */
+/* Some side passages return to an earlier map through a different
+ * entrance. Two boundaries to the same earlier file and no forward
+ * destination distinguish a return route from a spawn checkpoint. */
+static gint
+return_destination(
+	LfxLevel  *level,
+	GPtrArray *names,
+	gint       here
+){
+	gint earlier = -1;
+	guint count = 0;
+	guint i;
+
+	/* A scripted onward exit may have no direct trigger link. Count
+	 * distinct events so overlapping vehicle triggers count once. */
+	for (i = 0; i < lfx_level_get_n_events(level); i++) {
+		gint dest;
+		gchar linked[64];
+
+		if (g_strcmp0(lfx_level_event_kind(level, i), "Load_Level") != 0) {
+			continue;
+		}
+		stem_name(lfx_level_event_text(level, i), linked, sizeof(linked));
+		dest = campaign_stem_index(names, linked);
+		if (dest < 0 || dest == here) {
+			continue;
+		}
+		if (dest > here || (earlier >= 0 && earlier != dest)) {
+			return -1;
+		}
+		earlier = dest;
+		count++;
+	}
+	return count > 1 ? earlier : -1;
+}
+
 static gboolean
-link_is_later(
+link_advances(
 	LfxSession *self,
 	guint       index
 ){
@@ -3292,7 +3316,8 @@ link_is_later(
 		}
 		stem_name(text, linked, sizeof(linked));
 		dest = campaign_stem_index(names, linked);
-		if (dest > here) {
+		if (dest > here || (dest >= 0 && dest < here
+			&& dest == return_destination(self->level, names, here))) {
 			return TRUE;
 		}
 	}
@@ -3300,7 +3325,7 @@ link_is_later(
 }
 
 static gboolean
-level_has_later_load(LfxSession *self)
+level_has_route(LfxSession *self)
 {
 	gchar current[64];
 	gint here;
@@ -3352,7 +3377,7 @@ level_has_later_load(LfxSession *self)
 			}
 		}
 	}
-	return FALSE;
+	return return_destination(self->level, names, here) >= 0;
 }
 
 /*
@@ -3680,7 +3705,7 @@ apply_use(LfxSession *self)
 		guint faced;
 
 		if (switch_calls_lift(self->level, index)
-			|| (lfx_level_trigger_armed(self->level, index) && link_is_later(self, index))) {
+			|| (lfx_level_trigger_armed(self->level, index) && link_advances(self, index))) {
 			goto door_chosen;
 		}
 		look_vector(self, &dir[0], &dir[1], &dir[2]);
@@ -3830,7 +3855,7 @@ apply_use(LfxSession *self)
 		 * the capsule is inside that armed volume.  Use at the
 		 * L1S1 start must not skip the file.
 		 */
-		if (lfx_level_from_install(self->level) && !level_has_later_load(self)) {
+		if (lfx_level_from_install(self->level) && !level_has_route(self)) {
 			install = self->campaign != NULL ? self->campaign : self->install;
 			if (install != NULL && lfx_session_complete_exit(self, install, NULL)) {
 				note_shot(self, "next level");
@@ -4012,7 +4037,7 @@ door_chosen:
 			 * Load_Level finishes in campaign order.  L14S3's
 			 * start sits in that switch.
 			 */
-			if (level_has_later_load(self)) {
+			if (level_has_route(self)) {
 				return;
 			}
 		}
@@ -4020,7 +4045,7 @@ door_chosen:
 	}
 	if (lfx_level_trigger_is_door(self->level, index)
 		&& lfx_level_door_is_open(self->level, index)
-		&& !link_is_later(self, index)) {
+		&& !link_advances(self, index)) {
 		/*
 		 * The door is already open and its link is this file
 		 * or none.  A second use must not finish the map.
@@ -4093,7 +4118,7 @@ door_chosen:
 					break;
 				}
 			}
-			if (!link_is_later(self, index)) {
+			if (!link_advances(self, index)) {
 				/*
 				 * A door with no later Load_Level opens and
 				 * stays.  A same-file link is a checkpoint,
@@ -4104,7 +4129,7 @@ door_chosen:
 				 * finishes below, after the door note.
 				 */
 				note_shot(self, "door open");
-				if (loads || level_has_later_load(self)
+				if (loads || level_has_route(self)
 					|| lfx_level_trigger_is_exit(self->level, index)) {
 					return;
 				}
@@ -4125,7 +4150,7 @@ door_chosen:
 			self->door_closed = FALSE;
 			note_shot(self, "door open");
 		}
-		if (level_has_later_load(self)) {
+		if (level_has_route(self)) {
 			return;
 		}
 	}
@@ -4137,7 +4162,7 @@ door_chosen:
 	 * A door that just opened keeps that note when no install can
 	 * name the next file.
 	 */
-	if (lfx_level_from_install(self->level) && !level_has_later_load(self)) {
+	if (lfx_level_from_install(self->level) && !level_has_route(self)) {
 		install = self->campaign != NULL ? self->campaign : self->install;
 		if (install != NULL && lfx_session_complete_exit(self, install, NULL)) {
 			note_shot(self, "next level");
