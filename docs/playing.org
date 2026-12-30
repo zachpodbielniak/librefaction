@@ -50,6 +50,8 @@ The fighter HUD shows remaining hull as a percentage and rounds in the mounted g
 
 * What you should see
 
+The HUD displays health, magazine and reserve, or vehicle hull percentage and mounted ammunition. Reloads, empty magazines, saves and pickups have on-screen notices. The riot stick can be swung with an empty magazine.
+
 The segmented white reticle flashes red diagonals when an attack damages an enemy. A wall still stops the ray. Human targets use a standing cylinder, so a shot at the boots can connect and a shot clear of the shoulder misses. Friendly bystanders can run from nearby impacts. Their escape move uses local terrain and collision checks; it does not plan a route to safety.
 
 Automatic collection checks for a clear line within 1.65 m of the torso. At full health, healing items remain in the world and other items beside them can still be collected. Suit repair currently shares the health pool.

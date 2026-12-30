@@ -148,6 +148,8 @@ struct _LfxSession {
 	gfloat                  view_time;
 	gfloat                  shot_time;
 	gfloat                  hit_time;
+	gfloat                  notice_time;
+	gchar                   notice[128];
 	GPtrArray              *effects; /* borrowed only during a window tick */
 	gfloat                  pain_wait;
 	gfloat                  stride;
@@ -477,14 +479,16 @@ look_vector(
 static gchar *
 banner_text(LfxSession *self)
 {
-	return g_strdup_printf(
-		"%s  %dx%d  %s  %s",
-		self->level != NULL ? lfx_level_get_name(self->level) : "menu",
-		self->ran_width,
-		self->ran_height,
-		self->weapon_name != NULL ? self->weapon_name : "",
-		self->shot != NULL ? self->shot : ""
-	);
+	if (self->reload_wait > 0) {
+		return g_strdup("Reloading...");
+	}
+	if (self->notice_time > 0) {
+		return g_strdup(self->notice);
+	}
+	if (!self->in_vehicle && !self->ammo && g_ascii_strcasecmp(self->weapon_name, "Riot Stick")) {
+		return g_strdup(self->reserve ? "R  Reload" : "Out of ammunition");
+	}
+	return NULL;
 }
 
 /*
@@ -539,40 +543,25 @@ paint_rgba_into_mask(
 				sx = src_w - 1;
 			}
 			texel = src + ((gsize)sy * (gsize)src_w + (gsize)sx) * 4;
-			/*
-			 * Button members use alpha as a real mask.  The
-			 * title VBM stores the plate with the 1555 high
-			 * bit clear, so honoring that bit drops the logo.
-			 * Weapon icons are a black RGB plate with the
-			 * shape in alpha.  Ink those from the alpha.
-			 */
+			/* Keep black shading black. Blend translucent button
+			 * wells over the background and retain HUD transparency. */
 			if (honor_alpha && texel[3] < 16) {
 				continue;
 			}
-			if (honor_alpha && texel[0] + texel[1] + texel[2] < 8 && texel[3] > 16) {
-				guint8 ink[4];
-
-				ink[0] = 220;
-				ink[1] = 210;
-				ink[2] = 160;
-				ink[3] = 255;
-				memcpy(dest + ((gsize)dy * (gsize)dest_w + (gsize)dx) * 4, ink, 4);
-				continue;
-			}
-			/*
-			 * The window blends this buffer over the room.  A
-			 * title plate stores the metal with alpha 0.  A
-			 * painted texel is opaque here so the blend shows
-			 * it.  An unpainted texel stays 0 and leaves the room.
-			 */
 			{
-				guint8 ink[4];
+				guint8 *pixel;
+				guint alpha, j;
 
-				ink[0] = texel[0];
-				ink[1] = texel[1];
-				ink[2] = texel[2];
-				ink[3] = 255;
-				memcpy(dest + ((gsize)dy * (gsize)dest_w + (gsize)dx) * 4, ink, 4);
+				pixel = dest + ((gsize)dy * (gsize)dest_w + (gsize)dx) * 4;
+				alpha = honor_alpha ? texel[3] : 255;
+				if (alpha < 255 && pixel[3] == 255) {
+					for (j = 0; j < 3; j++) {
+						pixel[j] = (texel[j] * alpha + pixel[j] * (255 - alpha)) / 255;
+					}
+				} else {
+					memcpy(pixel, texel, 3);
+					pixel[3] = alpha;
+				}
 			}
 		}
 	}
@@ -704,12 +693,35 @@ composite_menu_art(
 			gint bh;
 			const gchar *button_name;
 
+			/* The selected member is only the illuminated insert.
+			 * The normal button supplies the bezel on every row. */
+			if ((gint)i == selected) {
+				button = lfx_shell_menu_art(self->shell, "button.tga", &button_size);
+				button_rgba = button ? lfx_image_decode_rgba(button, button_size, &bw, &bh, NULL) : NULL;
+				if (button_rgba) {
+					paint_rgba_into(rgba, width, height, button_rgba, bw, bh,
+						row_x, row_y, row_w, row_h);
+					g_free(button_rgba);
+				}
+			}
 			button_name = (gint)i == selected ? "button_selected.tga" : "button.tga";
 			button = lfx_shell_menu_art(self->shell, button_name, &button_size);
 			button_rgba = button != NULL
 				? lfx_image_decode_rgba(button, button_size, &bw, &bh, NULL)
 				: NULL;
 			if (button_rgba != NULL) {
+				/* The highlighted TGA has RGB only, with a black key. */
+				if (button_size >= 18 && button[16] == 24) {
+					gint p;
+
+					for (p = 0; p < bw * bh; p++) {
+						guint8 *pixel = button_rgba + p * 4;
+
+						if (!(pixel[0] | pixel[1] | pixel[2])) {
+							pixel[3] = 0;
+						}
+					}
+				}
 				paint_rgba_into(
 					rgba,
 					width,
@@ -800,11 +812,10 @@ composite_menu_art(
 				ink_b = 255;
 			}
 			/*
-			 * The black well of button.tga starts near 22% of the
-			 * bar and the lamp starts near 90%.  Stamp inside that
-			 * span so the words sit on the well, past the plate.
+			 * Keep labels inside the recessed well, clear of the
+			 * brushed metal strip to the left of the indicator.
 			 */
-			well = row_w * 62 / 100;
+			well = row_w * 56 / 100;
 			text_h_row = row_h * 10 / 20;
 			if (text_h_row < 10) {
 				text_h_row = 10;
@@ -814,7 +825,7 @@ composite_menu_art(
 				text_h_row--;
 				text_w = lfx_image_font_width(font, font_size, labels[i], text_h_row);
 			}
-			text_x = row_x + row_w * 26 / 100;
+			text_x = row_x + row_w * 21 / 100;
 			if (text_w < well) {
 				text_x += (well - text_w) / 2;
 			}
@@ -1197,7 +1208,10 @@ draw_view(
 		}
 		return;
 	}
-	grl_draw_text(banner, 16, 16, 20, hud);
+	grl_rlgl_disable_depth_test();
+	if (banner && *banner) {
+		grl_draw_text(banner, 16, 16, 20, hud);
+	}
 	if (self->dead) {
 		gint x, y;
 
@@ -1205,7 +1219,23 @@ draw_view(
 		y = MAX(16, self->ran_height / 2 - 30);
 		grl_draw_text("You died", x, y, 30, hud);
 		grl_draw_text("Enter to retry    F9 to load", x, y + 40, 20, hud);
+	} else {
+		gchar status[96];
+		gint y, size;
+
+		size = CLAMP(self->ran_height / 36, 16, 32);
+		y = self->ran_height - MAX(48, self->ran_height / 9) - size - 22;
+		if (self->driving || self->flying) {
+			g_snprintf(status, sizeof(status), "Hull %.0f%%     %d rounds",
+				lfx_session_get_health(self), self->cannon_ammo);
+		} else {
+			g_snprintf(status, sizeof(status), "HP %.0f     %d / %d     %s",
+				self->health, self->ammo, self->reserve, self->weapon_name);
+		}
+		grl_draw_text(status, 16, y, size, hud);
 	}
+	rlDrawRenderBatchActive();
+	grl_rlgl_enable_depth_test();
 }
 
 static void
@@ -2301,9 +2331,11 @@ lfx_session_fire(LfxSession *self)
 {
 	gfloat dir[3];
 	guint index;
+	gboolean melee;
 
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
-	if (self->dead || self->reload_wait > 0.0f || lfx_session_get_ammo(self) <= 0 || self->level == NULL) {
+	melee = !self->in_vehicle && !g_ascii_strcasecmp(self->weapon_name, "Riot Stick");
+	if (self->dead || self->reload_wait > 0.0f || (!melee && lfx_session_get_ammo(self) <= 0) || self->level == NULL) {
 		return FALSE;
 	}
 	if (self->flying || self->driving) {
@@ -2313,7 +2345,9 @@ lfx_session_fire(LfxSession *self)
 		self->cannon_ammo--;
 		self->cannon_wait = self->apc ? 0.08f : self->driving ? 0.12f : 0.05f;
 	} else {
-		self->ammo--;
+		if (!melee) {
+			self->ammo--;
+		}
 		self->shot_time = 0.2f;
 	}
 	look_vector(self, &dir[0], &dir[1], &dir[2]);
@@ -2331,7 +2365,7 @@ lfx_session_fire(LfxSession *self)
 		range = FIRE_RANGE;
 		if (self->flying || self->driving) {
 			damage = self->apc ? 150.0f : 100.0f;
-		} else if (self->weapon_name != NULL && g_ascii_strcasecmp(self->weapon_name, "Riot Stick") == 0) {
+		} else if (melee) {
 			damage = 15.0f;
 			range = 2.5f;
 			sound = LFX_STICK;
@@ -2842,6 +2876,8 @@ swap_level(
 	g_set_object(&self->level, loaded);
 	self->exit_delay = 0.0f;
 	self->train_event = -1;
+	self->notice_time = 0;
+	self->hit_time = 0;
 	self->shot_time = 0.0f;
 	self->repeat_wait = 0.0f;
 	self->cannon_wait = 0.0f;
@@ -3318,6 +3354,13 @@ note_shot(
 ){
 	g_free(self->shot);
 	self->shot = g_strdup(text);
+	/* Keep diagnostics available to callers; surface useful feedback
+	 * briefly without overwriting pickups during automatic fire. */
+	if (!strcmp(text, "saved") || !strcmp(text, "loaded") || !strcmp(text, "locked")
+		|| !strcmp(text, "need a vehicle") || !strcmp(text, "no vehicle nearby")) {
+		g_strlcpy(self->notice, text, sizeof(self->notice));
+		self->notice_time = 1.6f;
+	}
 }
 
 /*
@@ -3394,6 +3437,8 @@ apply_pickup(LfxSession *self)
 	if (!lfx_level_take_item(self->level, index)) {
 		return;
 	}
+	g_snprintf(self->notice, sizeof(self->notice), "%s  +%d", kind, count);
+	self->notice_time = 1.6f;
 	if (kind_is_kit(kind)) {
 		lfx_effect_play(self->effects, LFX_HEAL);
 		lfx_session_set_health(self, self->health + (gfloat)count);
@@ -4481,6 +4526,7 @@ lfx_session_tick(
 	self->walking = (move & (LFX_MOVE_FORWARD | LFX_MOVE_BACK | LFX_MOVE_LEFT | LFX_MOVE_RIGHT)) != 0;
 	self->shot_time = MAX(0.0f, self->shot_time - dt);
 	self->hit_time = MAX(0.0f, self->hit_time - dt);
+	self->notice_time = MAX(0.0f, self->notice_time - dt);
 	self->pain_wait = MAX(0.0f, self->pain_wait - dt);
 	/* The player can leave the volume after starting a timed exit. */
 	if (self->exit_delay > 0.0f) {

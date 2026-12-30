@@ -1601,6 +1601,14 @@ test_pickup_and_credits(void)
 	lfx_session_frame_loaded(menu, 1.0f / 60);
 	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, ammo - 1);
 
+	/* A melee swing cannot consume a cartridge. */
+	lfx_level_add_item(level, "Riot Stick", x, y + 0.9f, z, 1);
+	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Riot Stick");
+	ammo = lfx_session_get_ammo(loaded);
+	lfx_session_fire(loaded);
+	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, ammo);
+
 	lfx_level_add_item(level, "Remote Charges", x, y + 0.9f, z, 3);
 	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
 	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Remote Charges");

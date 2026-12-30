@@ -273,10 +273,10 @@ lfx_session_is_dead(LfxSession *self);
  * lfx_session_fire:
  * @self: an #LfxSession
  *
- * One rifle shot.  Consumes one round, hitscans, and subtracts 25
- * from a hostile the ray hits.  A target at or below zero is dead.
+ * Attacks with the equipped weapon. A melee swing needs no ammunition.
+ * Solid geometry limits the range of the attack.
  *
- * Returns: %TRUE when a round was fired and a solid was hit
+ * Returns: %TRUE when the attack damaged a hostile
  */
 gboolean
 lfx_session_fire(LfxSession *self);
