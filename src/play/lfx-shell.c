@@ -29,18 +29,71 @@ struct _LfxShell {
 	LfxServer  *server;
 	LfxClient  *local;
 	gchar      *status;
+	LfxVpp     *ui_pack;
+	LfxVpp     *tables;
+	guint8     *art_copy;
+	gsize       art_copy_size;
+	gboolean    sub_menu;
+	gint        sub_cursor;
+	gboolean    pending_start;
+	LfxShellMode pending_mode;
+	LfxDifficulty difficulty;
 };
 
 G_DEFINE_FINAL_TYPE(LfxShell, lfx_shell, G_TYPE_OBJECT)
 
 static void set_status(LfxShell *self, const gchar *text);
+static gboolean start_named_mode(LfxShell *self, LfxShellMode mode, GError **error);
 
+/*
+ * Front page of the 1.20 PC menu.  New opens Easy, Medium, and Hard,
+ * then L1S1.  Training is its own row and loads train01.  Multi opens
+ * Deathmatch and Capture the Flag.
+ */
+/*
+ * Rows the existing start calls use.  0 is New Game, which loads
+ * L1S1.  1 is Training.  2 and 3 host deathmatch and capture the
+ * flag.  The painted front page is New, Load, Multi, Training, Quit.
+ */
 static const gchar * const entry_labels[] = {
 	"New Game",
 	"Training",
 	"Deathmatch",
 	"Capture the Flag",
 	"Quit"
+};
+
+static const gchar * const front_labels[] = {
+	"New Game",
+	"Load Game",
+	"Multiplayer",
+	"Training",
+	"Quit Red Faction"
+};
+
+static const gint front_string_ids[] = {
+	42,
+	986,
+	845,
+	48,
+	791
+};
+
+static const gchar * const new_labels[] = {
+	"Easy",
+	"Medium",
+	"Hard"
+};
+
+static const gint new_string_ids[] = {
+	85,
+	86,
+	87
+};
+
+static const gchar * const multi_labels[] = {
+	"Deathmatch",
+	"Capture the Flag"
 };
 
 static void
@@ -67,6 +120,9 @@ lfx_shell_finalize(GObject *object)
 	if (self->maps != NULL) {
 		g_ptr_array_unref(self->maps);
 	}
+	g_clear_object(&self->ui_pack);
+	g_clear_object(&self->tables);
+	g_free(self->art_copy);
 	G_OBJECT_CLASS(lfx_shell_parent_class)->finalize(object);
 }
 
@@ -93,6 +149,13 @@ lfx_shell_init(LfxShell *self)
 	self->server = NULL;
 	self->local = NULL;
 	self->status = g_strdup("Red Faction");
+	self->ui_pack = NULL;
+	self->tables = NULL;
+	self->sub_menu = FALSE;
+	self->sub_cursor = 0;
+	self->pending_start = FALSE;
+	self->pending_mode = LFX_SHELL_MENU;
+	self->difficulty = LFX_DIFFICULTY_MEDIUM;
 }
 
 LfxShell *
@@ -201,6 +264,20 @@ lfx_shell_get_mode(LfxShell *self)
 	return self->mode;
 }
 
+gint
+lfx_shell_get_sub_cursor(LfxShell *self)
+{
+	g_return_val_if_fail(LFX_IS_SHELL(self), 0);
+	return self->sub_cursor;
+}
+
+LfxDifficulty
+lfx_shell_get_difficulty(LfxShell *self)
+{
+	g_return_val_if_fail(LFX_IS_SHELL(self), LFX_DIFFICULTY_MEDIUM);
+	return self->difficulty;
+}
+
 LfxSession *
 lfx_shell_session(LfxShell *self)
 {
@@ -286,6 +363,7 @@ load_current(
 	if (!lfx_session_prepare(session, error)) {
 		return FALSE;
 	}
+	lfx_session_set_difficulty(session, self->difficulty);
 	g_set_object(&self->session, session);
 	lfx_session_set_install(self->session, self->install);
 	set_status(self, lfx_level_get_name(level));
@@ -341,6 +419,7 @@ lfx_shell_select(
 	}
 	if (index == 4) {
 		self->mode = LFX_SHELL_MENU;
+		self->sub_menu = FALSE;
 		g_clear_object(&self->session);
 		return TRUE;
 	}
@@ -349,6 +428,7 @@ lfx_shell_select(
 		self->maps = NULL;
 	}
 	self->map_index = 0;
+	self->sub_menu = FALSE;
 	if (index == 0) {
 		self->mode = LFX_SHELL_CAMPAIGN;
 		self->maps = lfx_campaign_level_names(self->install);
@@ -381,6 +461,141 @@ lfx_shell_select(
 	}
 	g_clear_object(&self->server);
 	if (index == 2 || index == 3) {
+		return host_current(self, error);
+	}
+	return load_current(self, error);
+}
+
+gboolean
+lfx_shell_choose_front(
+	LfxShell *self,
+	guint     index,
+	GError  **error
+){
+	g_return_val_if_fail(LFX_IS_SHELL(self), FALSE);
+	if (index >= G_N_ELEMENTS(front_labels)) {
+		g_set_error(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "front row %u does not exist", index);
+		return FALSE;
+	}
+	self->cursor = (gint)index;
+	/*
+	 * 0 New opens the difficulty page.  1 Load stays.  2 Multi
+	 * opens Deathmatch and Capture the Flag.  3 Training loads
+	 * train01 after this frame.  4 Quit returns to the front page.
+	 */
+	if (index == 4) {
+		self->mode = LFX_SHELL_MENU;
+		self->sub_menu = FALSE;
+		g_clear_object(&self->session);
+		return TRUE;
+	}
+	if (index == 1) {
+		self->mode = LFX_SHELL_LOAD;
+		self->sub_menu = FALSE;
+		set_status(self, "Load");
+		return TRUE;
+	}
+	if (index == 3) {
+		/*
+		 * Do not load train01 inside the key read.  The run
+		 * loop presents this frame, then starts the mode that
+		 * was pending.  The visible mode stays the menu so the
+		 * next Enter is not read as a second start.
+		 */
+		self->pending_mode = LFX_SHELL_TRAINING;
+		self->pending_start = TRUE;
+		self->mode = LFX_SHELL_MENU;
+		self->sub_menu = FALSE;
+		return TRUE;
+	}
+	if (index == 0) {
+		self->mode = LFX_SHELL_DIFFICULTY;
+		self->sub_menu = TRUE;
+		self->sub_cursor = 1;
+		return TRUE;
+	}
+	self->mode = LFX_SHELL_MULTI;
+	self->sub_menu = TRUE;
+	self->sub_cursor = 0;
+	return TRUE;
+}
+
+gboolean
+lfx_shell_choose_sub(
+	LfxShell *self,
+	guint     index,
+	GError  **error
+){
+	g_return_val_if_fail(LFX_IS_SHELL(self), FALSE);
+	if (!self->sub_menu || index > 2) {
+		g_set_error(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "no submenu row");
+		return FALSE;
+	}
+	self->sub_cursor = (gint)index;
+	/*
+	 * Easy, Medium, Hard.  The mine is L1S1.  Training is the
+	 * front-page row, not a choice on this page.
+	 */
+	if (self->mode == LFX_SHELL_DIFFICULTY || self->mode == LFX_SHELL_NEW) {
+		if (index > 2) {
+			g_set_error(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "no difficulty row");
+			return FALSE;
+		}
+		self->difficulty = (LfxDifficulty)index;
+		return start_named_mode(self, LFX_SHELL_CAMPAIGN, error);
+	}
+	if (self->mode == LFX_SHELL_MULTI) {
+		return start_named_mode(
+			self,
+			index == 0 ? LFX_SHELL_DEATHMATCH : LFX_SHELL_CTF,
+			error
+		);
+	}
+	g_set_error(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "that page has no start");
+	return FALSE;
+}
+
+static gboolean
+start_named_mode(
+	LfxShell    *self,
+	LfxShellMode mode,
+	GError     **error
+){
+	if (self->maps != NULL) {
+		g_ptr_array_unref(self->maps);
+		self->maps = NULL;
+	}
+	self->map_index = 0;
+	self->sub_menu = FALSE;
+	self->mode = mode;
+	if (mode == LFX_SHELL_CAMPAIGN) {
+		self->maps = lfx_campaign_level_names(self->install);
+	} else if (mode == LFX_SHELL_TRAINING) {
+		self->maps = lfx_campaign_training_names(self->install);
+	} else if (mode == LFX_SHELL_DEATHMATCH) {
+		g_autofree gchar *name = NULL;
+
+		name = lfx_campaign_deathmatch_name(self->install);
+		self->maps = g_ptr_array_new_with_free_func(g_free);
+		if (name != NULL) {
+			g_ptr_array_add(self->maps, g_steal_pointer(&name));
+		}
+	} else if (mode == LFX_SHELL_CTF) {
+		g_autofree gchar *name = NULL;
+
+		name = lfx_campaign_ctf_name(self->install);
+		self->maps = g_ptr_array_new_with_free_func(g_free);
+		if (name != NULL) {
+			g_ptr_array_add(self->maps, g_steal_pointer(&name));
+		}
+	}
+	if (self->maps == NULL || self->maps->len == 0) {
+		self->mode = LFX_SHELL_MENU;
+		g_set_error(error, LFX_ERROR, LFX_ERROR_NOT_FOUND, "that mode has no maps in this install");
+		return FALSE;
+	}
+	g_clear_object(&self->server);
+	if (mode == LFX_SHELL_DEATHMATCH || mode == LFX_SHELL_CTF) {
 		return host_current(self, error);
 	}
 	return load_current(self, error);
@@ -420,8 +635,8 @@ quad(
  * The menu camera looks along +Z, and that view puts +X on the left
  * of the frame, so a stamp walks toward smaller X.
  */
-static const guint8 *
-glyph_rows(gchar ch)
+const guint8 *
+lfx_shell_glyph_rows(gchar ch)
 {
 	static const guint8 blank[7] = { 0, 0, 0, 0, 0, 0, 0 };
 	static const guint8 block[7] = { 0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F };
@@ -481,7 +696,7 @@ stamp(
 		gint row;
 		gint col;
 
-		rows = glyph_rows(text[i]);
+		rows = lfx_shell_glyph_rows(text[i]);
 		for (row = 0; row < 7; row++) {
 			for (col = 0; col < 5; col++) {
 				if ((rows[row] & (1u << (4 - col))) == 0) {
@@ -526,6 +741,338 @@ quad(
 	grl_draw_triangle_3d(a, c, d, color);
 }
 
+static gboolean
+ensure_packs(LfxShell *self)
+{
+	gchar *path;
+
+	if (self->install == NULL) {
+		return FALSE;
+	}
+	if (self->ui_pack == NULL) {
+		path = lfx_install_pack_path(self->install, "ui.vpp");
+		self->ui_pack = lfx_vpp_open(path, NULL);
+		g_free(path);
+	}
+	if (self->tables == NULL) {
+		path = lfx_install_pack_path(self->install, "tables.vpp");
+		self->tables = lfx_vpp_open(path, NULL);
+		g_free(path);
+	}
+	return self->ui_pack != NULL;
+}
+
+const guint8 *
+lfx_shell_menu_art(
+	LfxShell    *self,
+	const gchar *name,
+	gsize       *size
+){
+	gint index;
+
+	g_return_val_if_fail(LFX_IS_SHELL(self), NULL);
+	g_return_val_if_fail(name != NULL, NULL);
+	if (!ensure_packs(self)) {
+		return NULL;
+	}
+	index = lfx_vpp_find(self->ui_pack, name);
+	if (index >= 0) {
+		return lfx_vpp_get_member(self->ui_pack, index, size);
+	}
+	/*
+	 * Health and ammo live in ui.vpp.  $Weapon Icon names live in
+	 * maps1.vpp through maps4.vpp.  ws_assault.tga is in maps4.
+	 */
+	{
+		static const gchar * const packs[] = {
+			"maps_en.vpp",
+			"maps1.vpp",
+			"maps2.vpp",
+			"maps3.vpp",
+			"maps4.vpp",
+			NULL
+		};
+		guint i;
+
+		for (i = 0; packs[i] != NULL; i++) {
+			gchar *path;
+			g_autoptr(LfxVpp) pack = NULL;
+
+			path = lfx_install_pack_path(self->install, packs[i]);
+			pack = lfx_vpp_open(path, NULL);
+			g_free(path);
+			if (pack == NULL) {
+				continue;
+			}
+			index = lfx_vpp_find(pack, name);
+			if (index >= 0) {
+				const guint8 *bytes;
+				gsize n;
+				guint8 *copy;
+
+				bytes = lfx_vpp_get_member(pack, index, &n);
+				if (bytes == NULL) {
+					continue;
+				}
+				/*
+				 * The pack is closed when this function
+				 * returns.  The caller compares the bytes,
+				 * so the copy has to outlive the pack.
+				 * The shell keeps the last copy.
+				 */
+				copy = g_memdup2(bytes, n);
+				g_free(self->art_copy);
+				self->art_copy = copy;
+				self->art_copy_size = n;
+				if (size != NULL) {
+					*size = n;
+				}
+				return copy;
+			}
+		}
+	}
+	return NULL;
+}
+
+gchar *
+lfx_shell_menu_label(
+	LfxShell *self,
+	gint      id
+){
+	gint index;
+	const guint8 *bytes;
+	gsize size;
+	gchar marker[32];
+	const gchar *hit;
+	const gchar *en;
+	const gchar *quote;
+	const gchar *end;
+
+	g_return_val_if_fail(LFX_IS_SHELL(self), NULL);
+	if (!ensure_packs(self) || self->tables == NULL) {
+		return NULL;
+	}
+	index = lfx_vpp_find(self->tables, "strings.tbl");
+	if (index < 0) {
+		return NULL;
+	}
+	bytes = lfx_vpp_get_member(self->tables, index, &size);
+	g_snprintf(marker, sizeof(marker), "#%d\n", id);
+	hit = g_strstr_len((const gchar *)bytes, (gssize)size, marker);
+	if (hit == NULL) {
+		g_snprintf(marker, sizeof(marker), "#%d\r", id);
+		hit = g_strstr_len((const gchar *)bytes, (gssize)size, marker);
+	}
+	if (hit == NULL) {
+		return NULL;
+	}
+	en = g_strstr_len(hit, 200, "En: \"");
+	if (en == NULL) {
+		return NULL;
+	}
+	quote = en + 5;
+	end = strchr(quote, '"');
+	if (end == NULL) {
+		return NULL;
+	}
+	return g_strndup(quote, (gsize)(end - quote));
+}
+
+const guint8 *
+lfx_shell_hud_art(
+	LfxShell *self,
+	gint      health,
+	gint      ammo,
+	gsize    *size
+){
+	gint bucket;
+	gchar name[32];
+
+	g_return_val_if_fail(LFX_IS_SHELL(self), NULL);
+	(void)ammo;
+	if (health < 0) {
+		health = 0;
+	}
+	if (health > 100) {
+		health = 100;
+	}
+	bucket = (health / 10) * 10;
+	g_snprintf(name, sizeof(name), "health%d_0.tga", bucket);
+	return lfx_shell_menu_art(self, name, size);
+}
+
+const guint8 *
+lfx_shell_hud_ammo_art(
+	LfxShell *self,
+	gint      ammo,
+	gsize    *size
+){
+	g_return_val_if_fail(LFX_IS_SHELL(self), NULL);
+	if (ammo <= 0) {
+		return lfx_shell_menu_art(self, "ammo_signal_red_0.tga", size);
+	}
+	return lfx_shell_menu_art(self, "ammo_bar_0.tga", size);
+}
+
+/*
+ * A quoted token on a weapons.tbl line.  Empty quotes are not a
+ * member name.
+ */
+static gchar *
+quoted_field(const gchar *line, gsize length)
+{
+	const gchar *open;
+	const gchar *close;
+
+	open = memchr(line, '"', length);
+	if (open == NULL || open + 1 >= line + length) {
+		return NULL;
+	}
+	close = memchr(open + 1, '"', (gsize)((line + length) - (open + 1)));
+	if (close == NULL || close == open + 1) {
+		return NULL;
+	}
+	return g_strndup(open + 1, (gsize)(close - (open + 1)));
+}
+
+/*
+ * Item rows say "Handgun".  The table says "12mm handgun".  A match
+ * is that word bounded by a non-letter, so "gun" does not select
+ * the rail gun and "Rifle" does not select the sniper rifle.
+ */
+static gboolean
+quoted_has_word(
+	const gchar *quoted,
+	const gchar *word
+){
+	gchar *up_q;
+	gchar *up_w;
+	const gchar *hit;
+	gsize wlen;
+	gboolean match;
+
+	up_q = g_ascii_strup(quoted, -1);
+	up_w = g_ascii_strup(word, -1);
+	wlen = strlen(up_w);
+	hit = strstr(up_q, up_w);
+	match = FALSE;
+	while (hit != NULL) {
+		gboolean left;
+		gboolean right;
+		gchar after;
+
+		left = hit == up_q || !g_ascii_isalpha(hit[-1]);
+		after = hit[wlen];
+		right = after == '\0' || !g_ascii_isalpha(after);
+		if (left && right) {
+			match = TRUE;
+			break;
+		}
+		hit = strstr(hit + 1, up_w);
+	}
+	g_free(up_q);
+	g_free(up_w);
+	return match;
+}
+
+/*
+ * $Weapon Icon inside the $Name block.  $HUD Icon Filename is empty
+ * on every player weapon in this table.  The icon the install draws
+ * is the $Weapon Icon member of ui.vpp.
+ */
+static gchar *
+weapon_icon_in_table(
+	const gchar *table,
+	gsize        length,
+	const gchar *weapon
+){
+	const gchar *cursor;
+	const gchar *end;
+	gboolean in_block;
+	gsize wlen;
+
+	if (table == NULL || weapon == NULL || weapon[0] == '\0') {
+		return NULL;
+	}
+	wlen = strlen(weapon);
+	end = table + length;
+	cursor = table;
+	in_block = FALSE;
+	while (cursor < end) {
+		const gchar *nl;
+		const gchar *line;
+		gsize n;
+		gchar *quoted;
+
+		nl = memchr(cursor, '\n', (gsize)(end - cursor));
+		if (nl == NULL) {
+			nl = end;
+		}
+		line = cursor;
+		n = (gsize)(nl - line);
+		if (n > 0 && line[n - 1] == '\r') {
+			n--;
+		}
+		while (n > 0 && (line[0] == ' ' || line[0] == '\t')) {
+			line++;
+			n--;
+		}
+		if (n > 6 && g_ascii_strncasecmp(line, "$Name:", 6) == 0) {
+			quoted = quoted_field(line, n);
+			in_block = quoted != NULL && (
+				g_ascii_strcasecmp(quoted, weapon) == 0
+				|| (wlen >= 4 && quoted_has_word(quoted, weapon))
+			);
+			g_free(quoted);
+		} else if (in_block && n > 12 && g_ascii_strncasecmp(line, "$Weapon Icon:", 13) == 0) {
+			return quoted_field(line, n);
+		}
+		cursor = nl < end ? nl + 1 : end;
+	}
+	return NULL;
+}
+
+const guint8 *
+lfx_shell_hud_weapon_art(
+	LfxShell    *self,
+	const gchar *weapon,
+	gsize       *size
+){
+	const guint8 *table;
+	gsize table_size;
+	gint index;
+	gchar *icon;
+	const guint8 *bytes;
+
+	g_return_val_if_fail(LFX_IS_SHELL(self), NULL);
+	/*
+	 * weapons.tbl names the HUD frame in $Weapon Icon.  A new
+	 * campaign holds the assault rifle, whose row names
+	 * ws_assault.tga.  A pickup changes the held name, so the
+	 * icon changes with it.  bullet_icon_0.tga is a two-pixel
+	 * sliver and is not the weapon frame.  fifty_cal_0.tga is
+	 * the ammo glyph, not the weapon.
+	 */
+	if (weapon == NULL || weapon[0] == '\0') {
+		weapon = "Assault Rifle";
+	}
+	if (!ensure_packs(self) || self->tables == NULL) {
+		return NULL;
+	}
+	index = lfx_vpp_find(self->tables, "weapons.tbl");
+	if (index < 0) {
+		return NULL;
+	}
+	table = lfx_vpp_get_member(self->tables, index, &table_size);
+	icon = weapon_icon_in_table((const gchar *)table, table_size, weapon);
+	if (icon == NULL) {
+		return NULL;
+	}
+	bytes = lfx_shell_menu_art(self, icon, size);
+	g_free(icon);
+	return bytes;
+}
+
 void
 lfx_shell_paint(
 	LfxShell *self,
@@ -546,28 +1093,179 @@ lfx_shell_paint(
 	 */
 	panel = grl_color_new(90, 60, 28, 255);
 	bar = grl_color_new(210, 170, 70, 255);
-	quad(-1.6f, 0.4f, 1.6f, 2.8f, 2.0f, panel);
+	/*
+	 * The screenshot path draws into a 3D camera, not the window.
+	 * The install bitmap is sampled onto quads in that camera so
+	 * the offscreen read sees the member texels.
+	 */
+	{
+		const guint8 *bytes;
+		gsize size;
+		gint tw;
+		gint th;
+		guint8 *rgba;
+		gint y;
+		gint x;
+		gint step;
+
+		bytes = lfx_shell_menu_art(self, "mars_background.tga", &size);
+		rgba = NULL;
+		if (bytes != NULL) {
+			rgba = lfx_image_decode_rgba(bytes, size, &tw, &th, NULL);
+		}
+		if (rgba != NULL) {
+			step = tw / 96;
+			if (step < 1) {
+				step = 1;
+			}
+			for (y = 0; y < th; y += step) {
+				for (x = 0; x < tw; x += step) {
+					const guint8 *texel;
+					g_autoptr(GrlColor) ink = NULL;
+					gfloat x0;
+					gfloat x1;
+					gfloat y0;
+					gfloat y1;
+
+					texel = rgba + ((gsize)y * (gsize)tw + (gsize)x) * 4;
+					ink = grl_color_new(texel[0], texel[1], texel[2], 255);
+					x0 = 1.8f - ((gfloat)x / (gfloat)tw) * 3.6f;
+					x1 = 1.8f - ((gfloat)(x + step) / (gfloat)tw) * 3.6f;
+					y0 = 2.6f - ((gfloat)y / (gfloat)th) * 2.4f;
+					y1 = 2.6f - ((gfloat)(y + step) / (gfloat)th) * 2.4f;
+					quad(x1, y1, x0, y0, 2.05f, ink);
+				}
+			}
+			g_free(rgba);
+		} else {
+			quad(-1.6f, 0.4f, 1.6f, 2.8f, 2.0f, panel);
+		}
+		/*
+		 * The title is the install VBM, drawn as a texture above
+		 * the four rows.  The bytes are the pack member.
+		 */
+		bytes = lfx_shell_menu_art(self, "main_title.vbm", &size);
+		rgba = NULL;
+		if (bytes != NULL) {
+			rgba = lfx_image_decode_rgba(bytes, size, &tw, &th, NULL);
+		}
+		if (rgba != NULL) {
+			step = tw / 48;
+			if (step < 1) {
+				step = 1;
+			}
+			for (y = 0; y < th; y += step) {
+				for (x = 0; x < tw; x += step) {
+					const guint8 *texel;
+					g_autoptr(GrlColor) ink = NULL;
+					gfloat x0;
+					gfloat x1;
+					gfloat y0;
+					gfloat y1;
+
+					texel = rgba + ((gsize)y * (gsize)tw + (gsize)x) * 4;
+					if (texel[3] < 16) {
+						continue;
+					}
+					ink = grl_color_new(texel[0], texel[1], texel[2], 255);
+					x0 = 1.3f - ((gfloat)x / (gfloat)tw) * 2.6f;
+					x1 = 1.3f - ((gfloat)(x + step) / (gfloat)tw) * 2.6f;
+					y0 = 2.55f - ((gfloat)y / (gfloat)th) * 0.55f;
+					y1 = 2.55f - ((gfloat)(y + step) / (gfloat)th) * 0.55f;
+					quad(x1, y1, x0, y0, 1.9f, ink);
+				}
+			}
+			g_free(rgba);
+		}
+	}
 	{
 		g_autoptr(GrlColor) ink = NULL;
+		const gchar * const *labels;
+		gint n_labels;
+		gint cursor;
 
 		ink = grl_color_new(240, 220, 180, 255);
-		stamp(1.35f, 2.55f, 1.9f, "LIBREFACTION", ink);
-		for (i = 0; i < G_N_ELEMENTS(entry_labels); i++) {
+		labels = front_labels;
+		n_labels = (gint)G_N_ELEMENTS(front_labels);
+		cursor = self->cursor;
+		if (self->sub_menu && (self->mode == LFX_SHELL_DIFFICULTY || self->mode == LFX_SHELL_NEW)) {
+			labels = new_labels;
+			n_labels = (gint)G_N_ELEMENTS(new_labels);
+			cursor = self->sub_cursor;
+		} else if (self->sub_menu && self->mode == LFX_SHELL_MULTI) {
+			labels = multi_labels;
+			n_labels = (gint)G_N_ELEMENTS(multi_labels);
+			cursor = self->sub_cursor;
+		}
+		for (i = 0; i < (guint)n_labels; i++) {
 			gfloat y;
 			GrlColor *row_ink;
+			gchar *from_table;
 
 			y = 2.15f - (gfloat)i * 0.32f;
 			row_ink = ink;
-			if ((gint)i == self->cursor) {
-				g_autoptr(GrlColor) dark = NULL;
-
-				quad(-1.4f, y - 0.20f, 1.4f, y + 0.04f, 1.95f, bar);
-				dark = grl_color_new(40, 24, 8, 255);
-				row_ink = dark;
-				stamp(1.2f, y, 1.9f, entry_labels[i], row_ink);
-			} else {
-				stamp(1.2f, y, 1.9f, entry_labels[i], row_ink);
+			from_table = NULL;
+			if (self->sub_menu && (self->mode == LFX_SHELL_DIFFICULTY || self->mode == LFX_SHELL_NEW)) {
+				from_table = lfx_shell_menu_label(self, new_string_ids[i]);
+			} else if (!self->sub_menu && (gint)i < (gint)G_N_ELEMENTS(front_string_ids)) {
+				from_table = lfx_shell_menu_label(self, front_string_ids[i]);
 			}
+			{
+				g_autoptr(GrlColor) dark = NULL;
+				const guint8 *button;
+				gsize button_size;
+				gint bw;
+				gint bh;
+				guint8 *button_rgba;
+				const gchar *button_name;
+
+				/*
+				 * Every row is the install button.  The
+				 * highlight is the selected member.  The
+				 * other rows are the plain button.
+				 */
+				button_name = (gint)i == cursor ? "button_selected.tga" : "button.tga";
+				button = lfx_shell_menu_art(self, button_name, &button_size);
+				button_rgba = NULL;
+				if (button != NULL) {
+					button_rgba = lfx_image_decode_rgba(button, button_size, &bw, &bh, NULL);
+				}
+				if (button_rgba != NULL) {
+					gint sx;
+					gint sstep;
+
+					/*
+					 * A strip of the button member, not one
+					 * texel stretched across the row.  The
+					 * selected row uses the selected member.
+					 */
+					sstep = bw / 24;
+					if (sstep < 1) {
+						sstep = 1;
+					}
+					for (sx = 0; sx < bw; sx += sstep) {
+						const guint8 *texel;
+						g_autoptr(GrlColor) face = NULL;
+						gfloat x0;
+						gfloat x1;
+						gint mid;
+
+						mid = bh / 2;
+						texel = button_rgba + ((gsize)mid * (gsize)bw + (gsize)sx) * 4;
+						face = grl_color_new(texel[0], texel[1], texel[2], 255);
+						x0 = -1.4f + ((gfloat)sx / (gfloat)bw) * 2.8f;
+						x1 = -1.4f + ((gfloat)(sx + sstep) / (gfloat)bw) * 2.8f;
+						quad(x0, y - 0.20f, x1, y + 0.04f, 1.95f, face);
+					}
+					g_free(button_rgba);
+				} else {
+					quad(-1.4f, y - 0.20f, 1.4f, y + 0.04f, 1.95f, (gint)i == cursor ? bar : panel);
+				}
+				dark = grl_color_new(40, 24, 8, 255);
+				row_ink = (gint)i == cursor ? dark : ink;
+				stamp(1.2f, y, 1.9f, from_table != NULL ? from_table : labels[i], row_ink);
+			}
+			g_free(from_table);
 		}
 	}
 }
@@ -575,19 +1273,79 @@ lfx_shell_paint(
 static void
 shell_input(LfxShell *self)
 {
-	if (self->mode == LFX_SHELL_MENU) {
+	if (self->mode == LFX_SHELL_MENU || self->sub_menu) {
 		if (grl_input_is_key_pressed(GRL_KEY_UP) || grl_input_is_key_pressed(GRL_KEY_W)) {
-			lfx_shell_move_cursor(self, -1);
+			if (self->sub_menu) {
+				gint n_sub;
+
+				n_sub = self->mode == LFX_SHELL_DIFFICULTY || self->mode == LFX_SHELL_NEW
+					? (gint)G_N_ELEMENTS(new_labels)
+					: (gint)G_N_ELEMENTS(multi_labels);
+				self->sub_cursor--;
+				if (self->sub_cursor < 0) {
+					self->sub_cursor = n_sub - 1;
+				}
+			} else {
+				lfx_shell_move_cursor(self, -1);
+			}
 		}
 		if (grl_input_is_key_pressed(GRL_KEY_DOWN) || grl_input_is_key_pressed(GRL_KEY_S)) {
-			lfx_shell_move_cursor(self, 1);
+			if (self->sub_menu) {
+				gint n_sub;
+
+				n_sub = self->mode == LFX_SHELL_DIFFICULTY || self->mode == LFX_SHELL_NEW
+					? (gint)G_N_ELEMENTS(new_labels)
+					: (gint)G_N_ELEMENTS(multi_labels);
+				self->sub_cursor++;
+				if (self->sub_cursor >= n_sub) {
+					self->sub_cursor = 0;
+				}
+			} else {
+				lfx_shell_move_cursor(self, 1);
+			}
+		}
+		if (grl_input_is_key_pressed(GRL_KEY_ESCAPE) && self->sub_menu) {
+			/*
+			 * Escape on Easy, Medium, Hard, or the multi page
+			 * returns to the front page.  It does not start a map.
+			 */
+			self->sub_menu = FALSE;
+			self->mode = LFX_SHELL_MENU;
+			self->pending_start = FALSE;
+			return;
 		}
 		if (grl_input_is_key_pressed(GRL_KEY_ENTER)) {
 			g_autoptr(GError) error = NULL;
 
-			if (!lfx_shell_activate(self, &error)) {
+			/*
+			 * Loading the map here blocks the frame that just
+			 * read the key.  The window looks frozen, then a
+			 * compositor that stopped presenting closes it.
+			 * Remember the row and load after this frame ends.
+			 */
+			if (self->pending_start) {
+				return;
+			}
+			if (self->sub_menu && (
+				self->mode == LFX_SHELL_DIFFICULTY
+				|| self->mode == LFX_SHELL_NEW
+				|| self->mode == LFX_SHELL_MULTI
+			)) {
+				self->pending_mode = self->mode;
+				self->pending_start = TRUE;
+				return;
+			}
+			if (!lfx_shell_choose_front(self, (guint)self->cursor, &error)) {
+				/*
+				 * Front-page Enter uses New, Load, Multi, and
+				 * Quit.  New opens Easy, Medium, and Hard.
+				 * Training is its own row and loads train01.
+				 * The five-row select path stays for callers
+				 * that already name a mode.
+				 */
 				set_status(self, error != NULL ? error->message : "could not start");
 				self->mode = LFX_SHELL_MENU;
+				self->sub_menu = FALSE;
 			}
 		}
 		return;
@@ -604,10 +1362,115 @@ shell_input(LfxShell *self)
 }
 
 void
+lfx_shell_apply_script(
+	LfxShell *self,
+	gint      frame
+){
+	const gchar *script;
+	gchar **tokens;
+	gint n_tokens;
+
+	g_return_if_fail(LFX_IS_SHELL(self));
+	if (frame < 0) {
+		return;
+	}
+	script = g_getenv("LIBREFACTION_KEYS");
+	if (script == NULL || script[0] == '\0') {
+		return;
+	}
+	tokens = g_strsplit(script, ",", 16);
+	n_tokens = (gint)g_strv_length(tokens);
+	if (frame >= n_tokens || tokens[frame] == NULL || tokens[frame][0] == '\0') {
+		g_strfreev(tokens);
+		return;
+	}
+	/*
+	 * A headless proof cannot press keys on the session display.
+	 * One token per frame matches the menu: enter opens New,
+	 * down moves to Campaign, enter starts it after present.
+	 */
+	if (g_ascii_strcasecmp(tokens[frame], "down") == 0) {
+		if (self->sub_menu) {
+			gint n_sub;
+
+			n_sub = self->mode == LFX_SHELL_DIFFICULTY || self->mode == LFX_SHELL_NEW
+				? (gint)G_N_ELEMENTS(new_labels)
+				: (gint)G_N_ELEMENTS(multi_labels);
+			self->sub_cursor++;
+			if (self->sub_cursor >= n_sub) {
+				self->sub_cursor = 0;
+			}
+		} else {
+			lfx_shell_move_cursor(self, 1);
+		}
+	} else if (g_ascii_strcasecmp(tokens[frame], "up") == 0) {
+		if (self->sub_menu) {
+			gint n_sub;
+
+			n_sub = self->mode == LFX_SHELL_DIFFICULTY || self->mode == LFX_SHELL_NEW
+				? (gint)G_N_ELEMENTS(new_labels)
+				: (gint)G_N_ELEMENTS(multi_labels);
+			self->sub_cursor--;
+			if (self->sub_cursor < 0) {
+				self->sub_cursor = n_sub - 1;
+			}
+		} else {
+			lfx_shell_move_cursor(self, -1);
+		}
+	} else if (g_ascii_strcasecmp(tokens[frame], "enter") == 0) {
+		/*
+		 * The first Enter on New opens Easy, Medium, and Hard.
+		 * A second Enter while that start is already pending must
+		 * not open the page again or load the mine twice.
+		 */
+		if (self->pending_start) {
+			g_strfreev(tokens);
+			return;
+		}
+		if (self->sub_menu && (
+			self->mode == LFX_SHELL_DIFFICULTY
+			|| self->mode == LFX_SHELL_NEW
+			|| self->mode == LFX_SHELL_MULTI
+		)) {
+			self->pending_mode = self->mode;
+			self->pending_start = TRUE;
+		} else {
+			(void)lfx_shell_choose_front(self, (guint)self->cursor, NULL);
+		}
+	}
+	g_strfreev(tokens);
+}
+
+void
 lfx_shell_input(LfxShell *self)
 {
 	g_return_if_fail(LFX_IS_SHELL(self));
 	shell_input(self);
+}
+
+gboolean
+lfx_shell_has_pending_start(LfxShell *self)
+{
+	g_return_val_if_fail(LFX_IS_SHELL(self), FALSE);
+	return self->pending_start;
+}
+
+LfxShellMode
+lfx_shell_get_pending_mode(LfxShell *self)
+{
+	g_return_val_if_fail(LFX_IS_SHELL(self), LFX_SHELL_MENU);
+	return self->pending_mode;
+}
+
+gboolean
+lfx_shell_take_pending_start(LfxShell *self)
+{
+	gboolean pending;
+
+	g_return_val_if_fail(LFX_IS_SHELL(self), FALSE);
+	pending = self->pending_start;
+	self->pending_start = FALSE;
+	return pending;
 }
 
 void

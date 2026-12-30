@@ -17,10 +17,19 @@
  * wall triangles only.  A blast that does not hit one still cuts a
  * sphere.  Movers (section 0x2000) are door slabs.  Their geometry is
  * local to the brush origin.  A linked use slides the slab to the
- * group's open keyframe.  Clutter and textures are later work.
+ * group's open keyframe.  Texture names, face UVs, lightmaps, and
+ * placed clutter stay with the level so the draw path can sample the
+ * install packs.  The bytes are not copied into the repository.
  */
 
 #include "librefaction.h"
+
+/*
+ * rlSetTexture is the batch-shader bind.  It lives in rlgl.h, which
+ * the umbrella header does not include.  The signature matches that
+ * header.  A zero id restores the default white texture.
+ */
+extern void rlSetTexture(unsigned int id);
 
 #include <math.h>
 #include <string.h>
@@ -35,14 +44,130 @@
 #define LFX_SECTION_ITEMS ((gint32)0x00040000)
 #define LFX_SECTION_TRIGGERS ((gint32)0x00060000)
 #define LFX_SECTION_PLAYER ((gint32)0x00070000)
+#define LFX_SECTION_LIGHTMAPS ((gint32)0x00001200)
+#define LFX_SECTION_LIGHTS ((gint32)0x00000300)
+#define LFX_SECTION_PROPS ((gint32)0x00000900)
 #define LFX_SECTION_MOVERS ((gint32)0x00002000)
 #define LFX_SECTION_MOVING_GROUPS ((gint32)0x00003000)
+#define LFX_SECTION_CLUTTERS ((gint32)0x00050000)
 
 typedef struct {
 	gfloat x;
 	gfloat y;
 	gfloat z;
 } LfxVec3;
+
+/*
+ * One drawn triangle's sample.  tex is an index into the level's
+ * texture-name list.  uv is the face's texture coordinates.  lm is
+ * the lightmap index, or -1 when the face stores no lightmap UV.
+ * lmuv is that UV.  The collision soup stays positions only.
+ */
+typedef struct {
+	gint tex;
+	gfloat uv[6];
+	gint lm;
+	gfloat lmuv[6];
+	/*
+	 * The surface names a rectangle inside the lightmap.  The
+	 * stored UV is that rectangle, not the whole bitmap.  A surface
+	 * that pads four zero bytes before x y w h still names the
+	 * rectangle.  uv_add starts 68 bytes after the fragment word.
+	 */
+	gint frag_x;
+	gint frag_y;
+	gint frag_w;
+	gint frag_h;
+	/*
+	 * Surface lighting coefficients.  uv_scale then uv_add turn a
+	 * stored lightmap UV into the UV the engine samples.
+	 */
+	gfloat uv_add[2];
+	gfloat uv_scale[2];
+} LfxFacePaint;
+
+typedef struct {
+	gint width;
+	gint height;
+	guint8 *rgb;
+} LfxLightmap;
+
+/*
+ * One runtime lamp from section 0x300.  The lightmap is the baked
+ * term.  A lamp that is on adds the yellow the start room shows
+ * around each fixture.  Editor-only lights are a different section
+ * and are not stored here.
+ */
+typedef struct {
+	gfloat x;
+	gfloat y;
+	gfloat z;
+	gfloat range;
+	gfloat on_intensity;
+	guint8 r;
+	guint8 g;
+	guint8 b;
+	gboolean enabled;
+	gboolean on;
+} LfxLamp;
+
+typedef struct {
+	gint width;
+	gint height;
+	guint8 *rgba;
+} LfxDecoded;
+
+static void
+sample_lightmap(
+	LfxLevel *self,
+	gint      index,
+	gfloat    u,
+	gfloat    v,
+	gint      frag_x,
+	gint      frag_y,
+	gint      frag_w,
+	gint      frag_h,
+	gfloat    add_u,
+	gfloat    add_v,
+	gfloat    scale_u,
+	gfloat    scale_v,
+	guint8   *r,
+	guint8   *g,
+	guint8   *b
+);
+
+static void
+decoded_free(gpointer data)
+{
+	LfxDecoded *decoded;
+
+	decoded = data;
+	if (decoded == NULL) {
+		return;
+	}
+	g_free(decoded->rgba);
+	g_free(decoded);
+}
+
+/*
+ * A placed clutter object.  class_name is the table key.  mesh_name
+ * is the install model the table names for that class, filled when
+ * the level is bound to an install.  skin is the file's skin string.
+ */
+typedef struct {
+	gchar *klass;
+	gchar *mesh_name;
+	gchar *skin;
+	gfloat x;
+	gfloat y;
+	gfloat z;
+	/*
+	 * Nine floats from the clutter record.  Three rows, stored
+	 * in order 2, 3, 1.  Row 0 is up.  place_point puts authored
+	 * mesh Y on that row.
+	 */
+	gfloat rot[9];
+} LfxClutter;
 
 struct _LfxLevel {
 	GObject           parent_instance;
@@ -115,6 +240,75 @@ struct _LfxLevel {
 	 */
 	GArray           *movers;
 	gboolean          mover_moved;
+	/*
+	 * Texture names from the static geometry section, in file order.
+	 * A drawn face stores the index.  Resolution against maps*.vpp
+	 * happens when an install is bound, not while the file is read.
+	 */
+	GPtrArray        *textures;
+	GArray           *paints;
+	GArray           *lightmaps;
+	GArray           *lamps;
+	/*
+	 * Level-properties fog.  L1S1 stores a warm haze that starts
+	 * at the eye and reaches 64 m.  The bake mixes that colour
+	 * in by distance so the tunnel matches the install haze.
+	 */
+	guint8            fog_r;
+	guint8            fog_g;
+	guint8            fog_b;
+	gfloat            fog_near;
+	gfloat            fog_far;
+	gboolean          fog_set;
+	gfloat            fog_eye_x;
+	gfloat            fog_eye_y;
+	gfloat            fog_eye_z;
+	gboolean          fog_eye_set;
+	/*
+	 * Lamp indices within 8 m of the eye.  Rebuilt when the eye
+	 * moves.  A corner only walks this list.  Walking all 231
+	 * lamps on every subdivided corner stalled the first frame.
+	 */
+	GArray           *near_lamps;
+	gfloat            near_lamp_x;
+	gfloat            near_lamp_y;
+	gfloat            near_lamp_z;
+	gboolean          near_lamp_set;
+	GArray           *clutter;
+	gchar            *install_root;
+	/*
+	 * Decoded maps*.vpp members, keyed by the texture name.  Built
+	 * on the first sample so a test can read a texel without a
+	 * window.  The pack mapping is not kept.
+	 */
+	GHashTable       *decoded;
+	/*
+	 * maps_en, maps1-4, ui, and meshes, opened once when the
+	 * install is bound.  A texture miss used to open every pack
+	 * again, which is the pause between each first-frame upload.
+	 * Member pointers stay valid for the life of the level.
+	 */
+	GPtrArray        *image_packs;
+	LfxVpp           *held_pack;
+	gchar            *held_path;
+	/*
+	 * GPU ids for the decoded members.  The key is the texture
+	 * name.  The value is a guint id from grl_rlgl_load_texture.
+	 * A draw binds that id and emits the face UV.
+	 */
+	GHashTable       *gpu_ids;
+	/*
+	 * How many LOD headers past the first one emitted triangles
+	 * on the last nearby draw.  A mesh with one LOD stays at 0.
+	 */
+	guint             later_lods;
+	/*
+	 * Bitmap names the last nearby draw bound, one per chunk of
+	 * each emitted LOD, in draw order.  An empty clutter skin
+	 * stores that chunk's own record.  A bitmap skin stores the
+	 * override on every chunk of that mesh.
+	 */
+	GPtrArray        *bound_skins;
 };
 
 /*
@@ -181,6 +375,7 @@ typedef struct {
  */
 typedef struct {
 	gchar *kind;
+	gchar *mesh_name;
 	gfloat x;
 	gfloat y;
 	gfloat z;
@@ -271,6 +466,7 @@ lfx_level_finalize(GObject *object)
 
 			item = &g_array_index(self->items, LfxItem, i);
 			g_free(item->kind);
+			g_free(item->mesh_name);
 		}
 		g_array_unref(self->items);
 	}
@@ -311,6 +507,69 @@ lfx_level_finalize(GObject *object)
 		}
 		g_array_unref(self->movers);
 	}
+	if (self->textures != NULL) {
+		g_ptr_array_unref(self->textures);
+	}
+	if (self->paints != NULL) {
+		g_array_unref(self->paints);
+	}
+	if (self->lightmaps != NULL) {
+		guint i;
+
+		for (i = 0; i < self->lightmaps->len; i++) {
+			LfxLightmap *map;
+
+			map = &g_array_index(self->lightmaps, LfxLightmap, i);
+			g_free(map->rgb);
+		}
+		g_array_unref(self->lightmaps);
+	}
+	if (self->lamps != NULL) {
+		g_array_unref(self->lamps);
+	}
+	if (self->near_lamps != NULL) {
+		g_array_unref(self->near_lamps);
+	}
+	if (self->clutter != NULL) {
+		guint i;
+
+		for (i = 0; i < self->clutter->len; i++) {
+			LfxClutter *clutter;
+
+			clutter = &g_array_index(self->clutter, LfxClutter, i);
+			g_free(clutter->klass);
+			g_free(clutter->mesh_name);
+			g_free(clutter->skin);
+		}
+		g_array_unref(self->clutter);
+	}
+	g_free(self->install_root);
+	if (self->image_packs != NULL) {
+		g_ptr_array_unref(self->image_packs);
+	}
+	if (self->decoded != NULL) {
+		g_hash_table_unref(self->decoded);
+	}
+	if (self->bound_skins != NULL) {
+		g_ptr_array_unref(self->bound_skins);
+	}
+	if (self->gpu_ids != NULL) {
+		GHashTableIter iter;
+		gpointer value;
+
+		g_hash_table_iter_init(&iter, self->gpu_ids);
+		while (g_hash_table_iter_next(&iter, NULL, &value)) {
+			guint id;
+
+			id = GPOINTER_TO_UINT(value);
+			if (id != 0) {
+				grl_rlgl_unload_texture(id);
+			}
+		}
+		g_hash_table_unref(self->gpu_ids);
+	}
+	g_clear_object(&self->held_pack);
+	g_free(self->held_path);
 	G_OBJECT_CLASS(lfx_level_parent_class)->finalize(object);
 }
 
@@ -337,6 +596,25 @@ lfx_level_init(LfxLevel *self)
 	self->triggers = g_array_new(FALSE, FALSE, sizeof(LfxTrigger));
 	self->items = g_array_new(FALSE, FALSE, sizeof(LfxItem));
 	self->events = g_array_new(FALSE, FALSE, sizeof(LfxEvent));
+	self->textures = g_ptr_array_new_with_free_func(g_free);
+	self->paints = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
+	self->lightmaps = g_array_new(FALSE, FALSE, sizeof(LfxLightmap));
+	self->lamps = g_array_new(FALSE, FALSE, sizeof(LfxLamp));
+	self->near_lamps = g_array_new(FALSE, FALSE, sizeof(guint));
+	self->near_lamp_set = FALSE;
+	self->fog_r = 0;
+	self->fog_g = 0;
+	self->fog_b = 0;
+	self->fog_near = 0.0f;
+	self->fog_far = 0.0f;
+	self->fog_set = FALSE;
+	self->clutter = g_array_new(FALSE, FALSE, sizeof(LfxClutter));
+	self->install_root = NULL;
+	self->decoded = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)decoded_free);
+	self->image_packs = NULL;
+	self->gpu_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	self->held_pack = NULL;
+	self->held_path = NULL;
 	self->movers = g_array_new(FALSE, FALSE, sizeof(LfxMover));
 }
 
@@ -1348,11 +1626,17 @@ add_triangle(
 	LfxLevel      *level,
 	const LfxVec3 *a,
 	const LfxVec3 *b,
-	const LfxVec3 *c
+	const LfxVec3 *c,
+	gint           tex,
+	const gfloat  *uv,
+	gint           lm,
+	const gfloat  *lmuv
 );
 
 static void inject_closed_movers(LfxLevel *level);
 static void rebuild_mesh_from_collision(LfxLevel *self);
+static void append_blank_paint(LfxLevel *level);
+static LfxFacePaint paint_at(LfxLevel *level, guint tri_index);
 
 static gboolean
 read_mover_local(
@@ -1892,23 +2176,103 @@ covered_by_portal(
 
 static void
 add_triangle(
-	LfxLevel     *level,
-	const LfxVec3 *a,
-	const LfxVec3 *b,
-	const LfxVec3 *c
+	LfxLevel       *level,
+	const LfxVec3  *a,
+	const LfxVec3  *b,
+	const LfxVec3  *c,
+	gint            tex,
+	const gfloat   *uv,
+	gint            lm,
+	const gfloat   *lmuv
 ){
 	guint ia;
 	guint ib;
 	guint ic;
+	gfloat uv_a[2];
+	gfloat uv_b[2];
+	gfloat uv_c[2];
+	LfxFacePaint paint;
 
 	ia = lrg_mesh_data_add_vertex(level->mesh, a->x, a->y, a->z);
 	ib = lrg_mesh_data_add_vertex(level->mesh, b->x, b->y, b->z);
 	ic = lrg_mesh_data_add_vertex(level->mesh, c->x, c->y, c->z);
+	uv_a[0] = uv != NULL ? uv[0] : 0.0f;
+	uv_a[1] = uv != NULL ? uv[1] : 0.0f;
+	uv_b[0] = uv != NULL ? uv[2] : 0.0f;
+	uv_b[1] = uv != NULL ? uv[3] : 0.0f;
+	uv_c[0] = uv != NULL ? uv[4] : 0.0f;
+	uv_c[1] = uv != NULL ? uv[5] : 0.0f;
+	lrg_mesh_data_set_vertex(level->mesh, LRG_MESH_ATTRIBUTE_UV, ia, uv_a);
+	lrg_mesh_data_set_vertex(level->mesh, LRG_MESH_ATTRIBUTE_UV, ib, uv_b);
+	lrg_mesh_data_set_vertex(level->mesh, LRG_MESH_ATTRIBUTE_UV, ic, uv_c);
+	if (lmuv != NULL && lm >= 0) {
+		gfloat lm_a[2];
+		gfloat lm_b[2];
+		gfloat lm_c[2];
+
+		lm_a[0] = lmuv[0];
+		lm_a[1] = lmuv[1];
+		lm_b[0] = lmuv[2];
+		lm_b[1] = lmuv[3];
+		lm_c[0] = lmuv[4];
+		lm_c[1] = lmuv[5];
+		lrg_mesh_data_set_vertex(level->mesh, LRG_MESH_ATTRIBUTE_UV2, ia, lm_a);
+		lrg_mesh_data_set_vertex(level->mesh, LRG_MESH_ATTRIBUTE_UV2, ib, lm_b);
+		lrg_mesh_data_set_vertex(level->mesh, LRG_MESH_ATTRIBUTE_UV2, ic, lm_c);
+	}
 	lrg_mesh_data_add_triangle(level->mesh, ia, ib, ic);
 	g_array_append_vals(level->collision, a, 1);
 	g_array_append_vals(level->collision, b, 1);
 	g_array_append_vals(level->collision, c, 1);
+	if (level->paints == NULL) {
+		level->paints = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
+	}
+	paint.tex = tex;
+	paint.lm = lm;
+	paint.frag_x = 0;
+	paint.frag_y = 0;
+	paint.frag_w = 0;
+	paint.frag_h = 0;
+	if (uv != NULL) {
+		memcpy(paint.uv, uv, sizeof(paint.uv));
+	} else {
+		memset(paint.uv, 0, sizeof(paint.uv));
+	}
+	if (lmuv != NULL) {
+		memcpy(paint.lmuv, lmuv, sizeof(paint.lmuv));
+	} else {
+		memset(paint.lmuv, 0, sizeof(paint.lmuv));
+	}
+	g_array_append_val(level->paints, paint);
 	level->n_triangles++;
+}
+
+static LfxFacePaint
+paint_at(LfxLevel *level, guint tri_index)
+{
+	LfxFacePaint paint;
+
+	if (level->paints != NULL && tri_index < level->paints->len) {
+		return g_array_index(level->paints, LfxFacePaint, tri_index);
+	}
+	memset(&paint, 0, sizeof(paint));
+	paint.tex = -1;
+	paint.lm = -1;
+	return paint;
+}
+
+static void
+append_blank_paint(LfxLevel *level)
+{
+	LfxFacePaint paint;
+
+	memset(&paint, 0, sizeof(paint));
+	paint.tex = -1;
+	paint.lm = -1;
+	if (level->paints == NULL) {
+		level->paints = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
+	}
+	g_array_append_val(level->paints, paint);
 }
 
 static gboolean
@@ -1952,7 +2316,7 @@ parse_static(
 		if (!read_vstr(reader, &tex)) {
 			goto out;
 		}
-		g_free(tex);
+		g_ptr_array_add(level->textures, tex);
 	}
 	if (!read_i32(reader, &unknown) || unknown < 0 || unknown > 100000) {
 		g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "bad geometry prefix");
@@ -2096,6 +2460,8 @@ parse_static(
 			gint32 portal_plus;
 			gint32 n_face_verts;
 			gint32 indices[64];
+			gfloat face_uv[64 * 2];
+			gfloat face_lm[64 * 2];
 			gint k;
 
 			if (!skip(reader, 16) ||
@@ -2115,6 +2481,8 @@ parse_static(
 			}
 			for (k = 0; k < n_face_verts; k++) {
 				gint32 index;
+				gfloat u;
+				gfloat v;
 
 				if (!read_i32(reader, &index) || index < 0 || index >= n_verts) {
 					g_free(portal_verts);
@@ -2124,11 +2492,24 @@ parse_static(
 					goto out;
 				}
 				indices[k] = index;
-				if (!skip(reader, 8) || (surface != -1 && !skip(reader, 8))) {
+				if (!read_f32(reader, &u) || !read_f32(reader, &v)) {
 					g_free(portal_verts);
 					g_free(portal_count);
 					g_free(portal_start);
 					goto out;
+				}
+				face_uv[k * 2] = u;
+				face_uv[k * 2 + 1] = v;
+				face_lm[k * 2] = 0.0f;
+				face_lm[k * 2 + 1] = 0.0f;
+				if (surface != -1) {
+					if (!read_f32(reader, &face_lm[k * 2]) ||
+					    !read_f32(reader, &face_lm[k * 2 + 1])) {
+						g_free(portal_verts);
+						g_free(portal_count);
+						g_free(portal_start);
+						goto out;
+					}
 				}
 			}
 			/*
@@ -2140,6 +2521,7 @@ parse_static(
 			if (texture < 0 || portal_plus != 0) {
 				continue;
 			}
+
 			for (k = 1; k < n_face_verts - 1; k++) {
 				gboolean hole;
 				LfxVec3 tri[3];
@@ -2152,40 +2534,194 @@ parse_static(
 				tri[0] = verts[indices[0]];
 				tri[1] = verts[indices[k]];
 				tri[2] = verts[indices[k + 1]];
-				if (triangle_is_floor(tri)) {
-					add_triangle(level, &tri[0], &tri[1], &tri[2]);
-					continue;
-				}
-				hole = FALSE;
-				for (p = 0; p < n_portals; p++) {
-					if (portal_count[p] < 3) {
+				{
+					gfloat uv[6];
+					gfloat lmuv[6];
+					gint tex;
+
+					uv[0] = face_uv[0];
+					uv[1] = face_uv[1];
+					uv[2] = face_uv[k * 2];
+					uv[3] = face_uv[k * 2 + 1];
+					uv[4] = face_uv[(k + 1) * 2];
+					uv[5] = face_uv[(k + 1) * 2 + 1];
+					lmuv[0] = face_lm[0];
+					lmuv[1] = face_lm[1];
+					lmuv[2] = face_lm[k * 2];
+					lmuv[3] = face_lm[k * 2 + 1];
+					lmuv[4] = face_lm[(k + 1) * 2];
+					lmuv[5] = face_lm[(k + 1) * 2 + 1];
+					tex = (texture >= 0 && texture < n_tex) ? (gint)texture : -1;
+					if (triangle_is_floor(tri)) {
+						add_triangle(
+							level,
+							&tri[0],
+							&tri[1],
+							&tri[2],
+							tex,
+							uv,
+							surface == -1 ? -1 : (gint)surface,
+							surface == -1 ? NULL : lmuv
+						);
 						continue;
 					}
-					if (covered_by_portal(
+					hole = FALSE;
+					for (p = 0; p < n_portals; p++) {
+						if (portal_count[p] < 3) {
+							continue;
+						}
+						if (covered_by_portal(
+							&verts[indices[0]],
+							&verts[indices[k]],
+							&verts[indices[k + 1]],
+							&portal_verts[portal_start[p]],
+							portal_count[p]
+						)) {
+							hole = TRUE;
+							break;
+						}
+					}
+					if (hole) {
+						continue;
+					}
+					add_triangle(
+						level,
 						&verts[indices[0]],
 						&verts[indices[k]],
 						&verts[indices[k + 1]],
-						&portal_verts[portal_start[p]],
-						portal_count[p]
-					)) {
-						hole = TRUE;
-						break;
-					}
+						tex,
+						uv,
+						surface == -1 ? -1 : (gint)surface,
+						surface == -1 ? NULL : lmuv
+					);
 				}
-				if (hole) {
-					continue;
-				}
-				add_triangle(
-					level,
-					&verts[indices[0]],
-					&verts[indices[k]],
-					&verts[indices[k + 1]]
-				);
 			}
 		}
 		g_free(portal_verts);
 		g_free(portal_count);
 		g_free(portal_start);
+	}
+
+	/*
+	 * Surfaces follow the faces.  The first field is the lightmap
+	 * index.  Face records stored the surface index; rewrite that
+	 * to the lightmap so a draw samples the bitmap the file names.
+	 */
+	{
+		gint32 n_surf;
+		gint32 *surf_lm;
+		gint s;
+
+		if (!read_i32(reader, &n_surf) || n_surf < 0 || n_surf > 100000) {
+			g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "bad surface count");
+			goto out;
+		}
+		surf_lm = g_new(gint32, (gsize)n_surf + 1);
+		{
+			guint8 *frag;
+
+			frag = g_new(guint8, ((gsize)n_surf + 1) * 4);
+			{
+				gfloat *coeff;
+
+				/*
+				 * One surface is 96 bytes: the lightmap index,
+				 * then x y w h, two density floats, an AABB, a
+				 * plane, four s4 words, uv_add, uv_scale, and
+				 * the room index.  uv_add starts 68 bytes after
+				 * x.  The next surface's index is the word
+				 * after room_index, so the stride stays 96.
+				 */
+				coeff = g_new(gfloat, ((gsize)n_surf + 1) * 4);
+				for (s = 0; s < n_surf; s++) {
+					gint32 word;
+					gfloat discard;
+
+					if (!read_i32(reader, &surf_lm[s]) || !need(reader, 92)) {
+						g_free(surf_lm);
+						g_free(frag);
+						g_free(coeff);
+						goto out;
+					}
+					/*
+					 * Most surfaces store four zero bytes, then
+					 * x y w h.  Surface 0 stores x y w h in the
+					 * first four bytes.  An empty first rectangle
+					 * is the padding, so the fragment is the next
+					 * four.  A fitting first rectangle is the
+					 * fragment itself.  Using the padding as the
+					 * rectangle makes the sample fall through to
+					 * the whole atlas, and a small stored UV then
+					 * hits the dark corner.
+					 */
+					{
+						const guint8 *tail;
+						gboolean first_fits;
+						guint off;
+
+						tail = reader->bytes + reader->pos;
+						first_fits = tail[2] >= 1 && tail[3] >= 1 &&
+							tail[2] <= 128 && tail[3] <= 128 &&
+							(gint)tail[0] + (gint)tail[2] <= 128 &&
+							(gint)tail[1] + (gint)tail[3] <= 128;
+						off = first_fits ? 0 : 4;
+						frag[s * 4] = tail[off];
+						frag[s * 4 + 1] = tail[off + 1];
+						frag[s * 4 + 2] = tail[off + 2];
+						frag[s * 4 + 3] = tail[off + 3];
+					}
+					/*
+					 * uv_add is the two floats at byte 68 of the
+					 * tail, uv_scale the next two.  Byte 72 is the
+					 * second add component.  Surface 0 starts that
+					 * pair at 58 f3 47 bf.
+					 */
+					memcpy(&coeff[s * 4], reader->bytes + reader->pos + 68, sizeof(gfloat) * 4);
+
+					if (!skip(reader, 68)) {
+						g_free(surf_lm);
+						g_free(frag);
+						g_free(coeff);
+						goto out;
+					}
+					if (!read_f32(reader, &discard) ||
+					    !read_f32(reader, &discard) ||
+					    !read_f32(reader, &discard) ||
+					    !read_f32(reader, &discard) ||
+					    !read_i32(reader, &word)) {
+						g_free(surf_lm);
+						g_free(frag);
+						g_free(coeff);
+						goto out;
+					}
+					(void)word;
+				}
+				for (s = 0; s < (gint)level->paints->len; s++) {
+					LfxFacePaint *paint;
+					gint surf;
+
+					paint = &g_array_index(level->paints, LfxFacePaint, s);
+					surf = paint->lm;
+					if (surf < 0 || surf >= n_surf) {
+						paint->lm = -1;
+						continue;
+					}
+					paint->lm = (gint)surf_lm[surf];
+					paint->frag_x = frag[surf * 4];
+					paint->frag_y = frag[surf * 4 + 1];
+					paint->frag_w = frag[surf * 4 + 2];
+					paint->frag_h = frag[surf * 4 + 3];
+					paint->uv_add[0] = coeff[surf * 4];
+					paint->uv_add[1] = coeff[surf * 4 + 1];
+					paint->uv_scale[0] = coeff[surf * 4 + 2];
+					paint->uv_scale[1] = coeff[surf * 4 + 3];
+
+				}
+				g_free(coeff);
+			}
+			g_free(frag);
+		}
+		g_free(surf_lm);
 	}
 
 	if (reader->pos > section_end) {
@@ -2202,6 +2738,328 @@ parse_static(
 out:
 	g_free(verts);
 	return ok;
+}
+
+static gboolean
+parse_lightmaps(
+	LfxLevel *level,
+	Reader   *reader,
+	gsize     section_end
+){
+	gint32 count;
+	gint32 i;
+
+	if (!read_i32(reader, &count) || count < 0 || count > 8192) {
+		g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "bad lightmap count");
+		return FALSE;
+	}
+	for (i = 0; i < count; i++) {
+		gint32 w;
+		gint32 h;
+		gsize pixels;
+		LfxLightmap map;
+
+		if (!read_i32(reader, &w) || !read_i32(reader, &h) ||
+		    w <= 0 || h <= 0 || w > 2048 || h > 2048) {
+			g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "bad lightmap size");
+			return FALSE;
+		}
+		pixels = (gsize)w * (gsize)h * 3;
+		if (reader->pos + pixels > section_end || !need(reader, pixels)) {
+			g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "lightmap runs past its section");
+			return FALSE;
+		}
+		map.width = (gint)w;
+		map.height = (gint)h;
+		map.rgb = g_malloc(pixels);
+		memcpy(map.rgb, reader->bytes + reader->pos, pixels);
+		reader->pos += pixels;
+		g_array_append_val(level->lightmaps, map);
+	}
+	return TRUE;
+}
+
+/*
+ * Section 0x300 is the runtime lamps.  Each record is a uid, a class
+ * name, a position, nine orientation floats, a script name, a hidden
+ * byte, a flag word, an RGB colour, then the range and the on
+ * intensity.  A lamp that is enabled and whose initial state is on
+ * adds light at draw time.  A record that does not fit is skipped so
+ * a later section still loads.
+ */
+static gboolean
+parse_lights(
+	LfxLevel *level,
+	Reader   *reader,
+	gsize     section_end
+){
+	gint32 count;
+	gint32 i;
+
+	(void)section_end;
+	if (!read_i32(reader, &count) || count < 0 || count > 4096) {
+		g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "bad light count");
+		return FALSE;
+	}
+	for (i = 0; i < count; i++) {
+		gint32 uid;
+		gchar *klass;
+		gchar *script;
+		gfloat pos[3];
+		guint8 hidden;
+		guint32 flags;
+		guint8 rgba[4];
+		gfloat range;
+		gfloat fov;
+		gfloat fov_drop;
+		gfloat intensity_at_max;
+		gint32 dropoff;
+		gfloat tube;
+		gfloat on_intensity;
+		gfloat on_time;
+		gfloat on_var;
+		gfloat off_intensity;
+		gfloat off_time;
+		gfloat off_var;
+		guint light_type;
+		guint initial;
+		LfxLamp lamp;
+		gint axis;
+
+		if (!read_i32(reader, &uid) || !read_vstr(reader, &klass)) {
+			return FALSE;
+		}
+		g_free(klass);
+		(void)uid;
+		for (axis = 0; axis < 3; axis++) {
+			if (!read_f32(reader, &pos[axis])) {
+				return FALSE;
+			}
+		}
+		if (!skip(reader, 36) || !read_vstr(reader, &script)) {
+			return FALSE;
+		}
+		g_free(script);
+		if (!read_u8(reader, &hidden)) {
+			return FALSE;
+		}
+		(void)hidden;
+		if (!need(reader, 4)) {
+			return FALSE;
+		}
+		flags = (guint32)reader->bytes[reader->pos]
+			| ((guint32)reader->bytes[reader->pos + 1] << 8)
+			| ((guint32)reader->bytes[reader->pos + 2] << 16)
+			| ((guint32)reader->bytes[reader->pos + 3] << 24);
+		reader->pos += 4;
+		if (!need(reader, 4)) {
+			return FALSE;
+		}
+		rgba[0] = reader->bytes[reader->pos];
+		rgba[1] = reader->bytes[reader->pos + 1];
+		rgba[2] = reader->bytes[reader->pos + 2];
+		rgba[3] = reader->bytes[reader->pos + 3];
+		reader->pos += 4;
+		if (!read_f32(reader, &range) || !read_f32(reader, &fov) ||
+		    !read_f32(reader, &fov_drop) || !read_f32(reader, &intensity_at_max) ||
+		    !read_i32(reader, &dropoff) || !read_f32(reader, &tube) ||
+		    !read_f32(reader, &on_intensity) || !read_f32(reader, &on_time) ||
+		    !read_f32(reader, &on_var) || !read_f32(reader, &off_intensity) ||
+		    !read_f32(reader, &off_time) || !read_f32(reader, &off_var)) {
+			return FALSE;
+		}
+		(void)fov;
+		(void)fov_drop;
+		(void)intensity_at_max;
+		(void)dropoff;
+		(void)tube;
+		(void)on_time;
+		(void)on_var;
+		(void)off_intensity;
+		(void)off_time;
+		(void)off_var;
+		/*
+		 * Bit 3 is enabled.  Bits 8-11 are the initial state.
+		 * 2 and 4 are the on states.  A spotlight still lights
+		 * the room it faces; the cone is the fixture's own mesh.
+		 */
+		light_type = (flags >> 4) & 0x3u;
+		initial = (flags >> 8) & 0xfu;
+		(void)light_type;
+		lamp.x = pos[0];
+		lamp.y = pos[1];
+		lamp.z = pos[2];
+		/*
+		 * A missing range is a few metres, not the whole room.
+		 * Stretching every short range to 18 m stacked the start
+		 * alcove's lamps and washed the rock white.  The stored
+		 * range is the pool.
+		 */
+		lamp.range = range > 0.5f ? range : 8.0f;
+		if (lamp.range > 80.0f) {
+			lamp.range = 80.0f;
+		}
+		lamp.on_intensity = on_intensity > 0.0f ? on_intensity : 1.0f;
+		lamp.r = rgba[0];
+		lamp.g = rgba[1];
+		lamp.b = rgba[2];
+		lamp.enabled = (flags & 0x8u) != 0;
+		lamp.on = initial == 2 || initial == 4;
+		if (lamp.enabled && lamp.on) {
+			g_array_append_val(level->lamps, lamp);
+		}
+	}
+	return TRUE;
+}
+
+/*
+ * Section 0x900.  The fog colour and the two planes are what the
+ * tunnel haze is.  Ambient stays unused: the lightmap already
+ * carries that term.
+ */
+static gboolean
+parse_level_props(
+	LfxLevel *level,
+	Reader   *reader,
+	gsize     section_end
+){
+	gchar *geomod;
+	gint32 hardness;
+	guint8 ambient[4];
+	guint8 directional;
+	guint8 fog[4];
+	gfloat near_plane;
+	gfloat far_plane;
+
+	(void)section_end;
+	if (!read_vstr(reader, &geomod)) {
+		return FALSE;
+	}
+	g_free(geomod);
+	if (!read_i32(reader, &hardness)) {
+		return FALSE;
+	}
+	/*
+	 * This hardness is the level-properties field.  Geo-Mod uses
+	 * the per-box hardness from section 0x200.  Writing it here
+	 * would mark a destructible level as solid.
+	 */
+	(void)hardness;
+	if (!need(reader, 4)) {
+		return FALSE;
+	}
+	ambient[0] = reader->bytes[reader->pos];
+	ambient[1] = reader->bytes[reader->pos + 1];
+	ambient[2] = reader->bytes[reader->pos + 2];
+	ambient[3] = reader->bytes[reader->pos + 3];
+	reader->pos += 4;
+	(void)ambient;
+	if (!read_u8(reader, &directional)) {
+		return FALSE;
+	}
+	(void)directional;
+	if (!need(reader, 4)) {
+		return FALSE;
+	}
+	fog[0] = reader->bytes[reader->pos];
+	fog[1] = reader->bytes[reader->pos + 1];
+	fog[2] = reader->bytes[reader->pos + 2];
+	fog[3] = reader->bytes[reader->pos + 3];
+	reader->pos += 4;
+	if (!read_f32(reader, &near_plane) || !read_f32(reader, &far_plane)) {
+		return FALSE;
+	}
+	level->fog_r = fog[0];
+	level->fog_g = fog[1];
+	level->fog_b = fog[2];
+	level->fog_near = near_plane;
+	level->fog_far = far_plane;
+	level->fog_set = far_plane > near_plane;
+	return TRUE;
+}
+
+static gboolean
+parse_clutters(
+	LfxLevel *level,
+	Reader   *reader,
+	gsize     section_end
+){
+	gint32 count;
+	gint32 i;
+
+	(void)section_end;
+	if (!read_i32(reader, &count) || count < 0 || count > 100000) {
+		g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "bad clutter count");
+		return FALSE;
+	}
+	for (i = 0; i < count; i++) {
+		gint32 uid;
+		gchar *klass;
+		gchar *script;
+		gchar *skin;
+		guint8 hidden;
+		gint32 unknown;
+		gint32 n_links;
+		gint k;
+		gfloat pos[3];
+		LfxClutter clutter;
+
+		if (!read_i32(reader, &uid) || !read_vstr(reader, &klass)) {
+			return FALSE;
+		}
+		(void)uid;
+		if (!read_f32(reader, &pos[0]) || !read_f32(reader, &pos[1]) || !read_f32(reader, &pos[2])) {
+			g_free(klass);
+			return FALSE;
+		}
+		/*
+		 * Nine floats, three rows stored in order 2, 3, 1.
+		 * Row 0 is up.  Authored mesh Y rides that row.
+		 */
+		{
+			gint r;
+
+			for (r = 0; r < 9; r++) {
+				if (!read_f32(reader, &clutter.rot[r])) {
+					g_free(klass);
+					return FALSE;
+				}
+			}
+		}
+		if (!read_vstr(reader, &script)) {
+			g_free(klass);
+			return FALSE;
+		}
+		g_free(script);
+		if (!read_u8(reader, &hidden) || !read_i32(reader, &unknown) || !read_vstr(reader, &skin)) {
+			g_free(klass);
+			return FALSE;
+		}
+		(void)hidden;
+		(void)unknown;
+		if (!read_i32(reader, &n_links) || n_links < 0 || n_links > 64) {
+			g_free(klass);
+			g_free(skin);
+			return FALSE;
+		}
+		for (k = 0; k < n_links; k++) {
+			gint32 link;
+
+			if (!read_i32(reader, &link)) {
+				g_free(klass);
+				g_free(skin);
+				return FALSE;
+			}
+		}
+		clutter.klass = klass;
+		clutter.mesh_name = NULL;
+		clutter.skin = skin;
+		clutter.x = pos[0];
+		clutter.y = pos[1];
+		clutter.z = pos[2];
+		g_array_append_val(level->clutter, clutter);
+	}
+	return TRUE;
 }
 
 static gboolean
@@ -2331,6 +3189,22 @@ lfx_level_load(
 				return NULL;
 			}
 			saw_static = TRUE;
+		} else if (type == LFX_SECTION_LIGHTMAPS) {
+			if (!parse_lightmaps(level, &reader, section_end)) {
+				return NULL;
+			}
+		} else if (type == LFX_SECTION_LIGHTS) {
+			if (!parse_lights(level, &reader, section_end)) {
+				return NULL;
+			}
+		} else if (type == LFX_SECTION_PROPS) {
+			if (!parse_level_props(level, &reader, section_end)) {
+				return NULL;
+			}
+		} else if (type == LFX_SECTION_CLUTTERS) {
+			if (!parse_clutters(level, &reader, section_end)) {
+				return NULL;
+			}
 		} else if (type == LFX_SECTION_ENTITIES) {
 			if (!parse_entities(level, &reader, section_end)) {
 				return NULL;
@@ -2453,6 +3327,7 @@ lfx_level_load_named(
 				g_free(loaded->file_name);
 				loaded->file_name = g_strdup(name);
 				loaded->from_install = TRUE;
+				lfx_level_bind_install(loaded, install);
 			}
 			return loaded;
 		}
@@ -2497,6 +3372,13 @@ lfx_level_from_install(LfxLevel *self)
 {
 	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
 	return self->from_install;
+}
+
+const gchar *
+lfx_level_install_root(LfxLevel *self)
+{
+	g_return_val_if_fail(LFX_IS_LEVEL(self), NULL);
+	return self->install_root;
 }
 
 void
@@ -4711,6 +5593,18 @@ lfx_level_item_kind(
 	return g_array_index(self->items, LfxItem, index).kind;
 }
 
+const gchar *
+lfx_level_item_mesh(
+	LfxLevel *self,
+	guint     index
+){
+	g_return_val_if_fail(LFX_IS_LEVEL(self), NULL);
+	if (self->items == NULL || index >= self->items->len) {
+		return NULL;
+	}
+	return g_array_index(self->items, LfxItem, index).mesh_name;
+}
+
 void
 lfx_level_item_position(
 	LfxLevel *self,
@@ -5308,6 +6202,7 @@ inject_closed_movers(LfxLevel *level)
 				continue;
 			}
 			g_array_append_vals(level->collision, tri, 3);
+			append_blank_paint(level);
 			added = TRUE;
 		}
 	}
@@ -5378,13 +6273,25 @@ slide_mover(LfxLevel *self, LfxMover *mover)
 		return TRUE;
 	}
 	kept = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
+	{
+		GArray *kept_paint;
+
+		kept_paint = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
 	removed = FALSE;
 	for (i = 0; i + 2 < self->collision->len; i += 3) {
 		LfxVec3 *tri;
 		gboolean mine;
 		gint v;
+		LfxFacePaint paint;
 
 		tri = &g_array_index(self->collision, LfxVec3, i);
+		if (self->paints != NULL && i / 3 < self->paints->len) {
+			paint = g_array_index(self->paints, LfxFacePaint, i / 3);
+		} else {
+			memset(&paint, 0, sizeof(paint));
+			paint.tex = -1;
+			paint.lm = -1;
+		}
 		/*
 		 * The closed slab was appended from this brush.  A room
 		 * triangle near the origin is not one of those verts.
@@ -5418,11 +6325,18 @@ slide_mover(LfxLevel *self, LfxMover *mover)
 			continue;
 		}
 		g_array_append_vals(kept, tri, 3);
+		g_array_append_val(kept_paint, paint);
 	}
 	if (!removed) {
 		g_array_unref(kept);
+		g_array_unref(kept_paint);
 		mover->open = TRUE;
 		return FALSE;
+	}
+	if (self->paints != NULL) {
+		g_array_unref(self->paints);
+	}
+	self->paints = kept_paint;
 	}
 	for (k = 0; k + 2 < (gint)mover->local->len; k += 3) {
 		LfxVec3 tri[3];
@@ -5450,6 +6364,7 @@ slide_mover(LfxLevel *self, LfxMover *mover)
 			);
 		}
 		g_array_append_vals(kept, tri, 3);
+		append_blank_paint(self);
 	}
 	g_array_unref(self->collision);
 	self->collision = kept;
@@ -5493,6 +6408,10 @@ cut_door_walls(
 		return FALSE;
 	}
 	kept = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
+	{
+		GArray *kept_paint;
+
+		kept_paint = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
 	r2 = radius * radius;
 	changed = FALSE;
 	for (i = 0; i + 2 < self->collision->len; i += 3) {
@@ -5503,8 +6422,16 @@ cut_door_walls(
 		gfloat dx;
 		gfloat dy;
 		gfloat dz;
+		LfxFacePaint paint;
 
 		tri = &g_array_index(self->collision, LfxVec3, i);
+		if (self->paints != NULL && i / 3 < self->paints->len) {
+			paint = g_array_index(self->paints, LfxFacePaint, i / 3);
+		} else {
+			memset(&paint, 0, sizeof(paint));
+			paint.tex = -1;
+			paint.lm = -1;
+		}
 		cx = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
 		cy = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
 		cz = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
@@ -5572,6 +6499,7 @@ cut_door_walls(
 				span = span_x > span_z ? span_x : span_z;
 				if (span > 2.5f || dx * dx + dz * dz > 2.25f) {
 					g_array_append_vals(kept, tri, 3);
+					g_array_append_val(kept_paint, paint);
 					continue;
 				}
 			}
@@ -5579,13 +6507,20 @@ cut_door_walls(
 			continue;
 		}
 		g_array_append_vals(kept, tri, 3);
+		g_array_append_val(kept_paint, paint);
 	}
 	if (!changed) {
 		g_array_unref(kept);
+		g_array_unref(kept_paint);
 		return FALSE;
 	}
 	g_array_unref(self->collision);
 	self->collision = kept;
+	if (self->paints != NULL) {
+		g_array_unref(self->paints);
+	}
+	self->paints = kept_paint;
+	}
 	g_clear_object(&self->nav);
 	if (self->floor_centres != NULL) {
 		g_array_unref(self->floor_centres);
@@ -5617,13 +6552,19 @@ nudge_mover(
 		return FALSE;
 	}
 	kept = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
+	{
+		GArray *kept_paint;
+
+		kept_paint = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
 	removed = FALSE;
 	for (i = 0; i + 2 < self->collision->len; i += 3) {
 		LfxVec3 *tri;
 		gboolean mine;
 		gint v;
+		LfxFacePaint paint;
 
 		tri = &g_array_index(self->collision, LfxVec3, i);
+		paint = paint_at(self, i / 3);
 		mine = FALSE;
 		for (v = 0; v < 3 && !mine; v++) {
 			gint s;
@@ -5651,9 +6592,11 @@ nudge_mover(
 			continue;
 		}
 		g_array_append_vals(kept, tri, 3);
+		g_array_append_val(kept_paint, paint);
 	}
 	if (!removed) {
 		g_array_unref(kept);
+		g_array_unref(kept_paint);
 		return FALSE;
 	}
 	mover->origin[1] += dy;
@@ -5671,10 +6614,16 @@ nudge_mover(
 				mover_world_vert(mover, src->x, src->y, src->z, 0.0f, 0.0f, 0.0f, &tri[v]);
 			}
 			g_array_append_vals(kept, tri, 3);
+			append_blank_paint(self);
 		}
 	}
 	g_array_unref(self->collision);
 	self->collision = kept;
+	if (self->paints != NULL) {
+		g_array_unref(self->paints);
+	}
+	self->paints = kept_paint;
+	}
 	/*
 	 * Collision is dropped so the next query rebuilds from the
 	 * moved slab.  The drawn mesh waits until the ride ends.
@@ -5787,12 +6736,18 @@ lfx_level_ride_movers(
 				guint ti;
 
 				kept = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
+				{
+					GArray *kept_paint;
+
+					kept_paint = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
 				for (ti = 0; ti + 2 < self->collision->len; ti += 3) {
 					LfxVec3 *tri;
 					gboolean mine;
 					gint v;
+					LfxFacePaint paint;
 
 					tri = &g_array_index(self->collision, LfxVec3, ti);
+					paint = paint_at(self, ti / 3);
 					mine = FALSE;
 					for (v = 0; v < 3 && !mine; v++) {
 						gint s;
@@ -5824,9 +6779,15 @@ lfx_level_ride_movers(
 						continue;
 					}
 					g_array_append_vals(kept, tri, 3);
+					g_array_append_val(kept_paint, paint);
 				}
 				g_array_unref(self->collision);
 				self->collision = kept;
+				if (self->paints != NULL) {
+					g_array_unref(self->paints);
+				}
+				self->paints = kept_paint;
+				}
 			}
 			mover->open = TRUE;
 			mover->riding = FALSE;
@@ -6455,6 +7416,59 @@ lfx_level_requires_vehicle(LfxLevel *self)
 }
 
 guint
+lfx_level_get_n_lamps(LfxLevel *self)
+{
+	g_return_val_if_fail(LFX_IS_LEVEL(self), 0);
+	if (self->lamps == NULL) {
+		return 0;
+	}
+	return self->lamps->len;
+}
+
+gboolean
+lfx_level_get_lamp(
+	LfxLevel *self,
+	guint     index,
+	gfloat   *x,
+	gfloat   *y,
+	gfloat   *z,
+	gfloat   *range,
+	guint8   *r,
+	guint8   *g,
+	guint8   *b
+){
+	LfxLamp *lamp;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	if (self->lamps == NULL || index >= self->lamps->len) {
+		return FALSE;
+	}
+	lamp = &g_array_index(self->lamps, LfxLamp, index);
+	if (x != NULL) {
+		*x = lamp->x;
+	}
+	if (y != NULL) {
+		*y = lamp->y;
+	}
+	if (z != NULL) {
+		*z = lamp->z;
+	}
+	if (range != NULL) {
+		*range = lamp->range;
+	}
+	if (r != NULL) {
+		*r = lamp->r;
+	}
+	if (g != NULL) {
+		*g = lamp->g;
+	}
+	if (b != NULL) {
+		*b = lamp->b;
+	}
+	return TRUE;
+}
+
+guint
 lfx_level_get_n_triangles(LfxLevel *self)
 {
 	g_return_val_if_fail(LFX_IS_LEVEL(self), 0);
@@ -6569,6 +7583,1412 @@ shade_face(
 	*b = (guint8)(base_b * light);
 }
 
+guint
+lfx_level_get_n_textures(LfxLevel *self)
+{
+	g_return_val_if_fail(LFX_IS_LEVEL(self), 0);
+	return self->textures != NULL ? self->textures->len : 0;
+}
+
+const gchar *
+lfx_level_get_texture_name(
+	LfxLevel *self,
+	guint     index
+){
+	g_return_val_if_fail(LFX_IS_LEVEL(self), NULL);
+	if (self->textures == NULL || index >= self->textures->len) {
+		return NULL;
+	}
+	return g_ptr_array_index(self->textures, index);
+}
+
+gboolean
+lfx_level_face_texture(
+	LfxLevel     *self,
+	guint         triangle,
+	const gchar **name,
+	gfloat       *u0,
+	gfloat       *v0,
+	gfloat       *u1,
+	gfloat       *v1,
+	gfloat       *u2,
+	gfloat       *v2
+){
+	LfxFacePaint *paint;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	if (self->paints == NULL || triangle >= self->paints->len) {
+		return FALSE;
+	}
+	paint = &g_array_index(self->paints, LfxFacePaint, triangle);
+	if (name != NULL) {
+		*name = NULL;
+		if (paint->tex >= 0 && self->textures != NULL &&
+		    (guint)paint->tex < self->textures->len) {
+			*name = g_ptr_array_index(self->textures, paint->tex);
+		}
+	}
+	if (u0 != NULL) {
+		*u0 = paint->uv[0];
+	}
+	if (v0 != NULL) {
+		*v0 = paint->uv[1];
+	}
+	if (u1 != NULL) {
+		*u1 = paint->uv[2];
+	}
+	if (v1 != NULL) {
+		*v1 = paint->uv[3];
+	}
+	if (u2 != NULL) {
+		*u2 = paint->uv[4];
+	}
+	if (v2 != NULL) {
+		*v2 = paint->uv[5];
+	}
+	return TRUE;
+}
+
+gboolean
+lfx_level_face_lightmap(
+	LfxLevel *self,
+	guint     triangle,
+	gfloat   *u0,
+	gfloat   *v0,
+	gfloat   *u1,
+	gfloat   *v1,
+	gfloat   *u2,
+	gfloat   *v2
+){
+	LfxFacePaint *paint;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	if (self->paints == NULL || triangle >= self->paints->len) {
+		return FALSE;
+	}
+	paint = &g_array_index(self->paints, LfxFacePaint, triangle);
+	if (paint->lm < 0) {
+		return FALSE;
+	}
+	if (u0 != NULL) {
+		*u0 = paint->lmuv[0];
+	}
+	if (v0 != NULL) {
+		*v0 = paint->lmuv[1];
+	}
+	if (u1 != NULL) {
+		*u1 = paint->lmuv[2];
+	}
+	if (v1 != NULL) {
+		*v1 = paint->lmuv[3];
+	}
+	if (u2 != NULL) {
+		*u2 = paint->lmuv[4];
+	}
+	if (v2 != NULL) {
+		*v2 = paint->lmuv[5];
+	}
+	return TRUE;
+}
+
+gboolean
+lfx_level_sample_lightmap(
+	LfxLevel *self,
+	guint     triangle,
+	gfloat    u,
+	gfloat    v,
+	guint8   *r,
+	guint8   *g,
+	guint8   *b
+){
+	LfxFacePaint *paint;
+	guint8 lr;
+	guint8 lg;
+	guint8 lb;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	if (self->paints == NULL || triangle >= self->paints->len) {
+		return FALSE;
+	}
+	paint = &g_array_index(self->paints, LfxFacePaint, triangle);
+	sample_lightmap(
+		self, paint->lm, u, v,
+		paint->frag_x, paint->frag_y, paint->frag_w, paint->frag_h,
+		paint->uv_add[0], paint->uv_add[1], paint->uv_scale[0], paint->uv_scale[1],
+		&lr, &lg, &lb
+	);
+	if (r != NULL) {
+		*r = lr;
+	}
+	if (g != NULL) {
+		*g = lg;
+	}
+	if (b != NULL) {
+		*b = lb;
+	}
+	return TRUE;
+}
+
+/*
+ * Open the bitmap packs once.  decode_named used to call
+ * lfx_vpp_open on every cache miss, and that read maps1.vpp
+ * through maps4.vpp from disk for each new face.  That is the
+ * pause between the first uploads.  The array lives with the
+ * level so a member pointer stays valid after the decode.
+ */
+static void
+ensure_image_packs(LfxLevel *self)
+{
+	static const gchar * const packs[] = {
+		"maps_en.vpp",
+		"maps1.vpp",
+		"maps2.vpp",
+		"maps3.vpp",
+		"maps4.vpp",
+		"ui.vpp",
+		NULL
+	};
+	guint i;
+
+	if (self->image_packs != NULL || self->install_root == NULL) {
+		return;
+	}
+	self->image_packs = g_ptr_array_new_with_free_func(g_object_unref);
+	for (i = 0; packs[i] != NULL; i++) {
+		gchar *path;
+		LfxVpp *pack;
+
+		path = g_build_filename(self->install_root, packs[i], NULL);
+		if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+			g_free(path);
+			continue;
+		}
+		pack = lfx_vpp_open(path, NULL);
+		g_free(path);
+		if (pack == NULL) {
+			continue;
+		}
+		g_ptr_array_add(self->image_packs, pack);
+	}
+}
+
+static LfxDecoded *
+decode_named(LfxLevel *self, const gchar *name)
+{
+	LfxDecoded *found;
+	guint i;
+	gchar *with_ext;
+
+	if (self->install_root == NULL || name == NULL || name[0] == '\0') {
+		return NULL;
+	}
+	found = g_hash_table_lookup(self->decoded, name);
+	if (found != NULL) {
+		return found->rgba != NULL ? found : NULL;
+	}
+	ensure_image_packs(self);
+	with_ext = NULL;
+	if (strchr(name, '.') == NULL) {
+		with_ext = g_strdup_printf("%s.tga", name);
+	}
+	for (i = 0; self->image_packs != NULL && i < self->image_packs->len; i++) {
+		LfxVpp *pack;
+		gint index;
+		const guint8 *bytes;
+		gsize size;
+		gint width;
+		gint height;
+		guint8 *rgba;
+		g_autoptr(GError) error = NULL;
+		const gchar *try_name;
+
+		pack = g_ptr_array_index(self->image_packs, i);
+		try_name = with_ext != NULL ? with_ext : name;
+		index = lfx_vpp_find(pack, try_name);
+		if (index < 0 && with_ext != NULL) {
+			g_free(with_ext);
+			with_ext = g_strdup_printf("%s.vbm", name);
+			index = lfx_vpp_find(pack, with_ext);
+		}
+		if (index < 0) {
+			index = lfx_vpp_find(pack, name);
+		}
+		if (index < 0) {
+			continue;
+		}
+		bytes = lfx_vpp_get_member(pack, index, &size);
+		rgba = lfx_image_decode_rgba(bytes, size, &width, &height, &error);
+		found = g_new0(LfxDecoded, 1);
+		if (rgba == NULL) {
+			g_hash_table_insert(self->decoded, g_strdup(name), found);
+			g_free(with_ext);
+			return NULL;
+		}
+		found->width = width;
+		found->height = height;
+		found->rgba = rgba;
+		g_hash_table_insert(self->decoded, g_strdup(name), found);
+		g_free(with_ext);
+		return found;
+	}
+	g_free(with_ext);
+	found = g_new0(LfxDecoded, 1);
+	g_hash_table_insert(self->decoded, g_strdup(name), found);
+	return NULL;
+}
+
+/*
+ * Lamps that can reach a corner of this view.  The pool is 3.5 m,
+ * so a lamp more than 8 m from the eye cannot light a face we draw
+ * for this camera.  The list is rebuilt when the eye moves.
+ * add_lamps still runs before the triangle is emitted: the batch
+ * copies the colour at emit time.
+ */
+static void
+refresh_near_lamps(LfxLevel *self)
+{
+	guint i;
+
+	if (self->near_lamps == NULL) {
+		self->near_lamps = g_array_new(FALSE, FALSE, sizeof(guint));
+	}
+	if (self->near_lamp_set
+		&& self->near_lamp_x == self->fog_eye_x
+		&& self->near_lamp_y == self->fog_eye_y
+		&& self->near_lamp_z == self->fog_eye_z) {
+		return;
+	}
+	g_array_set_size(self->near_lamps, 0);
+	self->near_lamp_x = self->fog_eye_x;
+	self->near_lamp_y = self->fog_eye_y;
+	self->near_lamp_z = self->fog_eye_z;
+	self->near_lamp_set = TRUE;
+	if (self->lamps == NULL) {
+		return;
+	}
+	for (i = 0; i < self->lamps->len; i++) {
+		LfxLamp *lamp;
+		gfloat dx;
+		gfloat dy;
+		gfloat dz;
+
+		lamp = &g_array_index(self->lamps, LfxLamp, i);
+		dx = lamp->x - self->fog_eye_x;
+		dy = lamp->y - self->fog_eye_y;
+		dz = lamp->z - self->fog_eye_z;
+		if (dx * dx + dy * dy + dz * dz <= 8.0f * 8.0f) {
+			g_array_append_val(self->near_lamps, i);
+		}
+	}
+}
+
+static void
+add_lamps(
+	LfxLevel *self,
+	gfloat    x,
+	gfloat    y,
+	gfloat    z,
+	gint     *r,
+	gint     *g,
+	gint     *b
+){
+	guint n;
+	guint i;
+
+	if (self->lamps == NULL || r == NULL || g == NULL || b == NULL) {
+		return;
+	}
+	if (self->fog_eye_set) {
+		gfloat ex;
+		gfloat ey;
+		gfloat ez;
+
+		ex = x - self->fog_eye_x;
+		ey = y - self->fog_eye_y;
+		ez = z - self->fog_eye_z;
+		/*
+		 * A corner more than 12 m from the eye is past the pool
+		 * of every lamp we kept.  Skip the list entirely.
+		 */
+		if (ex * ex + ey * ey + ez * ez > 12.0f * 12.0f) {
+			return;
+		}
+		refresh_near_lamps(self);
+	}
+	n = self->fog_eye_set && self->near_lamps != NULL
+		? self->near_lamps->len
+		: self->lamps->len;
+	for (i = 0; i < n; i++) {
+		LfxLamp *lamp;
+		guint index;
+		gfloat dx;
+		gfloat dy;
+		gfloat dz;
+		gfloat dist;
+		gfloat atten;
+		gfloat gain;
+
+		index = self->fog_eye_set && self->near_lamps != NULL
+			? g_array_index(self->near_lamps, guint, i)
+			: i;
+		lamp = &g_array_index(self->lamps, LfxLamp, index);
+		dx = x - lamp->x;
+		dy = y - lamp->y;
+		dz = z - lamp->z;
+		dist = sqrtf(dx * dx + dy * dy + dz * dz);
+		/*
+		 * The pool is a few metres around the fixture.  A stored
+		 * range of 13 m covers the alcove and washes the floor.
+		 * Past 5 m the lightmap is the light.
+		 */
+		if (dist >= 3.5f) {
+			continue;
+		}
+		atten = 1.0f - dist / 3.5f;
+		gain = atten * atten * lamp->on_intensity;
+		/*
+		 * The rock product is already in *r *g *b.  A short
+		 * warm add is the pool under the fixture.  A longer
+		 * add lifts the whole alcove past the reference.
+		 */
+		*r += (gint)((gfloat)lamp->r * gain * 0.28f);
+		*g += (gint)((gfloat)lamp->g * gain * 0.18f);
+		*b += (gint)((gfloat)lamp->b * gain * 0.04f);
+	}
+}
+
+static void
+sample_lightmap(
+	LfxLevel *self,
+	gint      index,
+	gfloat    u,
+	gfloat    v,
+	gint      frag_x,
+	gint      frag_y,
+	gint      frag_w,
+	gint      frag_h,
+	gfloat    add_u,
+	gfloat    add_v,
+	gfloat    scale_u,
+	gfloat    scale_v,
+	guint8   *r,
+	guint8   *g,
+	guint8   *b
+){
+	LfxLightmap *map;
+	gint x;
+	gint y;
+	const guint8 *texel;
+
+	*r = 255;
+	*g = 255;
+	*b = 255;
+	if (self->lightmaps == NULL || index < 0 || (guint)index >= self->lightmaps->len) {
+		return;
+	}
+	map = &g_array_index(self->lightmaps, LfxLightmap, index);
+	if (map->rgb == NULL || map->width <= 0 || map->height <= 0) {
+		return;
+	}
+	/*
+	 * The engine samples (uv * uv_scale + uv_add), then wraps.
+	 * A zero scale leaves that axis on the stored UV.  Wrapping
+	 * a negative result is what puts a small stored UV onto a
+	 * lit texel instead of the dark corner of the bitmap.
+	 */
+	if (scale_u != 0.0f) {
+		u = u * scale_u + add_u;
+	}
+	if (scale_v != 0.0f) {
+		v = v * scale_v + add_v;
+	}
+	u = u - floorf(u);
+	v = v - floorf(v);
+	if (u < 0.0f) {
+		u += 1.0f;
+	}
+	if (v < 0.0f) {
+		v += 1.0f;
+	}
+	/*
+	 * The fragment is the rectangle this surface owns inside the
+	 * atlas.  The transformed UV addresses that rectangle.  A
+	 * rectangle that does not fit the bitmap is not a fragment,
+	 * so the sample uses the whole atlas instead of the corner.
+	 */
+	if (frag_w > 1 && frag_h > 1 && frag_x >= 0 && frag_y >= 0 &&
+	    frag_x + frag_w <= map->width && frag_y + frag_h <= map->height) {
+		x = frag_x + (gint)(u * (gfloat)frag_w);
+		y = frag_y + (gint)(v * (gfloat)frag_h);
+		if (x >= frag_x + frag_w) {
+			x = frag_x + frag_w - 1;
+		}
+		if (y >= frag_y + frag_h) {
+			y = frag_y + frag_h - 1;
+		}
+	} else {
+		x = (gint)(u * (gfloat)map->width);
+		y = (gint)(v * (gfloat)map->height);
+	}
+	if (x >= map->width) {
+		x = map->width - 1;
+	}
+	if (y >= map->height) {
+		y = map->height - 1;
+	}
+	if (x < 0) {
+		x = 0;
+	}
+	if (y < 0) {
+		y = 0;
+	}
+	texel = map->rgb + ((gsize)y * (gsize)map->width + (gsize)x) * 3;
+	/*
+	 * The engine multiplies the lightmap sample by 2 before it
+	 * modulates the albedo.  The stored byte is the unscaled map.
+	 * A floor of 210 is a different lift and is not this scale.
+	 * The public sampler returns that product.  The draw path
+	 * adds the lamp after the rock multiply, because the batch
+	 * shader can only multiply.
+	 */
+	*r = (guint8)MIN(255, (gint)texel[0] * 2);
+	*g = (guint8)MIN(255, (gint)texel[1] * 2);
+	*b = (guint8)MIN(255, (gint)texel[2] * 2);
+}
+
+gboolean
+lfx_level_sample_face(
+	LfxLevel *self,
+	guint     triangle,
+	gfloat    u,
+	gfloat    v,
+	guint8   *r,
+	guint8   *g,
+	guint8   *b
+){
+	LfxFacePaint *paint;
+	const gchar *name;
+	LfxDecoded *image;
+	guint8 tr;
+	guint8 tg;
+	guint8 tb;
+	guint8 ta;
+	guint8 lr;
+	guint8 lg;
+	guint8 lb;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	if (self->paints == NULL || triangle >= self->paints->len) {
+		return FALSE;
+	}
+	paint = &g_array_index(self->paints, LfxFacePaint, triangle);
+	if (paint->tex < 0 || self->textures == NULL ||
+	    (guint)paint->tex >= self->textures->len) {
+		return FALSE;
+	}
+	name = g_ptr_array_index(self->textures, paint->tex);
+	image = decode_named(self, name);
+	if (image == NULL) {
+		return FALSE;
+	}
+	/*
+	 * A caller that passes 0,0 wants the face centroid, including
+	 * the lightmap.  An explicit UV is the member texel alone so
+	 * the draw path can apply a different lightmap UV per cell.
+	 */
+	if (u == 0.0f && v == 0.0f) {
+		u = (paint->uv[0] + paint->uv[2] + paint->uv[4]) / 3.0f;
+		v = (paint->uv[1] + paint->uv[3] + paint->uv[5]) / 3.0f;
+		lfx_image_sample(image->rgba, image->width, image->height, u, v, &tr, &tg, &tb, &ta);
+		{
+			gfloat lu;
+			gfloat lv;
+
+			lu = (paint->lmuv[0] + paint->lmuv[2] + paint->lmuv[4]) / 3.0f;
+			lv = (paint->lmuv[1] + paint->lmuv[3] + paint->lmuv[5]) / 3.0f;
+			sample_lightmap(
+				self, paint->lm, lu, lv,
+				paint->frag_x, paint->frag_y, paint->frag_w, paint->frag_h,
+				paint->uv_add[0], paint->uv_add[1], paint->uv_scale[0], paint->uv_scale[1],
+				&lr, &lg, &lb
+			);
+		}
+		tr = (guint8)((tr * lr) / 255);
+		tg = (guint8)((tg * lg) / 255);
+		tb = (guint8)((tb * lb) / 255);
+	} else {
+		lfx_image_sample(image->rgba, image->width, image->height, u, v, &tr, &tg, &tb, &ta);
+	}
+	if (r != NULL) {
+		*r = tr;
+	}
+	if (g != NULL) {
+		*g = tg;
+	}
+	if (b != NULL) {
+		*b = tb;
+	}
+	(void)ta;
+	return TRUE;
+}
+
+/*
+ * clutter.tbl is a text table.  A $Name line names the class.  The
+ * following $V3DFilename is the model in meshes.vpp.  Matching is
+ * case-insensitive and stops at the next $Name.
+ */
+static gchar *
+clutter_mesh_name(
+	const gchar *table,
+	gsize        length,
+	const gchar *klass
+){
+	const gchar *cursor;
+	const gchar *end;
+	gsize klen;
+
+	if (table == NULL || klass == NULL) {
+		return NULL;
+	}
+	klen = strlen(klass);
+	end = table + length;
+	cursor = table;
+	while (cursor + 6 < end) {
+		const gchar *line;
+		const gchar *nl;
+
+		line = cursor;
+		nl = memchr(cursor, '\n', (gsize)(end - cursor));
+		if (nl == NULL) {
+			nl = end;
+		}
+		if ((gsize)(nl - line) > 11 &&
+		    (g_ascii_strncasecmp(line, "$Class Name:", 12) == 0 ||
+		     g_ascii_strncasecmp(line, "$Name:", 6) == 0)) {
+			const gchar *q;
+			const gchar *body;
+			gsize n;
+
+			q = memchr(line, '"', (gsize)(nl - line));
+			if (q != NULL && q + 1 + klen < nl &&
+			    g_ascii_strncasecmp(q + 1, klass, klen) == 0 &&
+			    (q[1 + klen] == '"' || q[1 + klen] == ' ')) {
+				body = nl + 1;
+				while (body < end) {
+					const gchar *next;
+
+					next = memchr(body, '\n', (gsize)(end - body));
+					if (next == NULL) {
+						next = end;
+					}
+					if ((gsize)(next - body) > 11 &&
+					    (g_ascii_strncasecmp(body, "$Class Name:", 12) == 0 ||
+					     g_ascii_strncasecmp(body, "$Name:", 6) == 0)) {
+						break;
+					}
+					if ((gsize)(next - body) > 13 &&
+					    (g_ascii_strncasecmp(body, "$V3D Filename:", 14) == 0 ||
+					     g_ascii_strncasecmp(body, "$V3DFilename:", 13) == 0)) {
+						const gchar *mq;
+
+						mq = memchr(body, '"', (gsize)(next - body));
+						if (mq != NULL) {
+							const gchar *close;
+
+							close = memchr(mq + 1, '"', (gsize)(next - (mq + 1)));
+							if (close != NULL) {
+								n = (gsize)(close - (mq + 1));
+								return g_strndup(mq + 1, n);
+							}
+						}
+					}
+					if (next == end) {
+						break;
+					}
+					body = next + 1;
+				}
+			}
+		}
+		if (nl == end) {
+			break;
+		}
+		cursor = nl + 1;
+	}
+	return NULL;
+}
+
+/*
+ * A clutter skin label is not a bitmap name.  The class row lists
+ * $Skin: "Yellowish" ("RunwayLight01_P01_Yellowish.tga").  The name
+ * in the second pair of quotes is the maps member.  A label with no
+ * row stays as the caller stored it.
+ */
+static gchar *
+clutter_skin_bitmap(
+	const gchar *table,
+	gsize        length,
+	const gchar *klass,
+	const gchar *label
+){
+	const gchar *cursor;
+	const gchar *end;
+	gsize klen;
+	gsize llen;
+
+	if (table == NULL || klass == NULL || label == NULL || label[0] == '\0') {
+		return NULL;
+	}
+	if (strchr(label, '.') != NULL) {
+		return g_strdup(label);
+	}
+	klen = strlen(klass);
+	llen = strlen(label);
+	end = table + length;
+	cursor = table;
+	while (cursor + 6 < end) {
+		const gchar *line;
+		const gchar *nl;
+
+		line = cursor;
+		nl = memchr(cursor, '\n', (gsize)(end - cursor));
+		if (nl == NULL) {
+			nl = end;
+		}
+		if ((gsize)(nl - line) > 11 &&
+		    g_ascii_strncasecmp(line, "$Class Name:", 12) == 0) {
+			const gchar *q;
+
+			q = memchr(line, '"', (gsize)(nl - line));
+			if (q != NULL && q + 1 + klen < nl &&
+			    g_ascii_strncasecmp(q + 1, klass, klen) == 0 &&
+			    (q[1 + klen] == '"' || q[1 + klen] == ' ')) {
+				const gchar *body;
+
+				body = nl + 1;
+				while (body < end) {
+					const gchar *next;
+					const gchar *skin_q;
+					const gchar *skin_end;
+					const gchar *file_q;
+					const gchar *file_end;
+
+					next = memchr(body, '\n', (gsize)(end - body));
+					if (next == NULL) {
+						next = end;
+					}
+					if ((gsize)(next - body) > 11 &&
+					    g_ascii_strncasecmp(body, "$Class Name:", 12) == 0) {
+						return NULL;
+					}
+					if ((gsize)(next - body) > 6 &&
+					    g_ascii_strncasecmp(body, "$Skin:", 6) == 0) {
+						skin_q = memchr(body, '"', (gsize)(next - body));
+						if (skin_q != NULL) {
+							skin_end = memchr(skin_q + 1, '"', (gsize)(next - (skin_q + 1)));
+							if (skin_end != NULL &&
+							    (gsize)(skin_end - (skin_q + 1)) == llen &&
+							    g_ascii_strncasecmp(skin_q + 1, label, llen) == 0) {
+								file_q = memchr(skin_end + 1, '"', (gsize)(next - (skin_end + 1)));
+								if (file_q != NULL) {
+									file_end = memchr(file_q + 1, '"', (gsize)(next - (file_q + 1)));
+									if (file_end != NULL && file_end > file_q + 1) {
+										return g_strndup(file_q + 1, (gsize)(file_end - (file_q + 1)));
+									}
+								}
+							}
+						}
+					}
+					if (next == end) {
+						break;
+					}
+					body = next + 1;
+				}
+				return NULL;
+			}
+		}
+		if (nl == end) {
+			break;
+		}
+		cursor = nl + 1;
+	}
+	return NULL;
+}
+
+void
+lfx_level_bind_install(
+	LfxLevel   *self,
+	LfxInstall *install
+){
+	gchar *path;
+	g_autoptr(LfxVpp) tables = NULL;
+	gint index;
+	const guint8 *bytes;
+	gsize size;
+	guint i;
+
+	g_return_if_fail(LFX_IS_LEVEL(self));
+	g_return_if_fail(LFX_IS_INSTALL(install));
+	g_free(self->install_root);
+	self->install_root = g_strdup(lfx_install_get_path(install));
+	/*
+	 * Open the bitmap packs before the first frame.  Doing it
+	 * here means New Game does not pause on the first face.
+	 */
+	if (self->image_packs != NULL) {
+		g_ptr_array_unref(self->image_packs);
+		self->image_packs = NULL;
+	}
+	ensure_image_packs(self);
+	/*
+	 * Decode every named face bitmap now.  The first campaign
+	 * frame used to open, decode, and upload one member at a
+	 * time while the window sat on the menu.  A name that is
+	 * not in the packs is cached as a miss so the draw does
+	 * not search again.
+	 */
+	if (self->textures != NULL) {
+		for (i = 0; i < self->textures->len; i++) {
+			const gchar *tex_name;
+
+			tex_name = g_ptr_array_index(self->textures, i);
+			if (tex_name == NULL || g_ascii_strcasecmp(tex_name, "USERBMAP") == 0) {
+				continue;
+			}
+			(void)decode_named(self, tex_name);
+		}
+	}
+	path = g_build_filename(self->install_root, "tables.vpp", NULL);
+	tables = lfx_vpp_open(path, NULL);
+	g_free(path);
+	if (tables == NULL) {
+		return;
+	}
+	if (self->clutter != NULL && self->clutter->len > 0) {
+		index = lfx_vpp_find(tables, "clutter.tbl");
+		if (index >= 0) {
+			bytes = lfx_vpp_get_member(tables, index, &size);
+			for (i = 0; i < self->clutter->len; i++) {
+				LfxClutter *clutter;
+
+				clutter = &g_array_index(self->clutter, LfxClutter, i);
+				if (clutter->mesh_name != NULL) {
+					continue;
+				}
+				clutter->mesh_name = clutter_mesh_name((const gchar *)bytes, size, clutter->klass);
+				if (clutter->skin != NULL && strchr(clutter->skin, '.') == NULL) {
+					gchar *bitmap;
+
+					bitmap = clutter_skin_bitmap(
+						(const gchar *)bytes,
+						size,
+						clutter->klass,
+						clutter->skin
+					);
+					if (bitmap != NULL) {
+						g_free(clutter->skin);
+						clutter->skin = bitmap;
+					}
+				}
+			}
+		}
+	}
+	/*
+	 * Pickups use the same $Class Name / $V3D Filename rows in
+	 * items.tbl.  The model is drawn at the stored position.
+	 */
+	if (self->items != NULL && self->items->len > 0) {
+		index = lfx_vpp_find(tables, "items.tbl");
+		if (index >= 0) {
+			bytes = lfx_vpp_get_member(tables, index, &size);
+			for (i = 0; i < self->items->len; i++) {
+				LfxItem *item;
+
+				item = &g_array_index(self->items, LfxItem, i);
+				if (item->mesh_name != NULL) {
+					continue;
+				}
+				item->mesh_name = clutter_mesh_name((const gchar *)bytes, size, item->kind);
+			}
+		}
+	}
+}
+
+gboolean
+lfx_level_actor_pose(
+	LfxLevel     *self,
+	guint         index,
+	const gchar **klass,
+	gfloat       *x,
+	gfloat       *y,
+	gfloat       *z
+){
+	LfxActor *actor;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	if (self->actors == NULL || index >= self->actors->len) {
+		return FALSE;
+	}
+	actor = &g_array_index(self->actors, LfxActor, index);
+	if (klass != NULL) {
+		*klass = actor->klass;
+	}
+	if (x != NULL) {
+		*x = actor->x;
+	}
+	if (y != NULL) {
+		*y = actor->y;
+	}
+	if (z != NULL) {
+		*z = actor->z;
+	}
+	return TRUE;
+}
+
+const guint8 *
+lfx_level_resolve_member(
+	LfxLevel    *self,
+	const gchar *pack_name,
+	const gchar *member,
+	gsize       *size
+){
+	gchar *path;
+	gint index;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), NULL);
+	g_return_val_if_fail(pack_name != NULL, NULL);
+	g_return_val_if_fail(member != NULL, NULL);
+	if (self->install_root == NULL) {
+		return NULL;
+	}
+	/*
+	 * Nearby clutter asks for meshes.vpp once per prop.  Reopening
+	 * that pack for each prop is the same stall as the bitmaps.
+	 * A different path still replaces the held pack.
+	 */
+	path = g_build_filename(self->install_root, pack_name, NULL);
+	if (self->held_pack == NULL || g_strcmp0(self->held_path, path) != 0) {
+		g_clear_object(&self->held_pack);
+		g_free(self->held_path);
+		self->held_path = g_strdup(path);
+		self->held_pack = lfx_vpp_open(path, NULL);
+	}
+	g_free(path);
+	if (self->held_pack == NULL) {
+		return NULL;
+	}
+	index = lfx_vpp_find(self->held_pack, member);
+	if (index < 0) {
+		return NULL;
+	}
+	return lfx_vpp_get_member(self->held_pack, index, size);
+}
+
+guint
+lfx_level_get_n_clutter(LfxLevel *self)
+{
+	g_return_val_if_fail(LFX_IS_LEVEL(self), 0);
+	return self->clutter != NULL ? self->clutter->len : 0;
+}
+
+gboolean
+lfx_level_clutter_at(
+	LfxLevel     *self,
+	guint         index,
+	const gchar **klass,
+	const gchar **mesh,
+	gfloat       *x,
+	gfloat       *y,
+	gfloat       *z
+){
+	LfxClutter *clutter;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	if (self->clutter == NULL || index >= self->clutter->len) {
+		return FALSE;
+	}
+	clutter = &g_array_index(self->clutter, LfxClutter, index);
+	if (klass != NULL) {
+		*klass = clutter->klass;
+	}
+	if (mesh != NULL) {
+		*mesh = clutter->mesh_name;
+	}
+	if (x != NULL) {
+		*x = clutter->x;
+	}
+	if (y != NULL) {
+		*y = clutter->y;
+	}
+	if (z != NULL) {
+		*z = clutter->z;
+	}
+	return TRUE;
+}
+
+const gchar *
+lfx_level_clutter_skin(
+	LfxLevel *self,
+	guint     index
+){
+	LfxClutter *clutter;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), NULL);
+	if (self->clutter == NULL || index >= self->clutter->len) {
+		return NULL;
+	}
+	clutter = &g_array_index(self->clutter, LfxClutter, index);
+	return clutter->skin;
+}
+
+gboolean
+lfx_level_clutter_facing(
+	LfxLevel *self,
+	guint     index,
+	gfloat   *x,
+	gfloat   *y,
+	gfloat   *z
+){
+	LfxClutter *clutter;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	if (self->clutter == NULL || index >= self->clutter->len) {
+		return FALSE;
+	}
+	clutter = &g_array_index(self->clutter, LfxClutter, index);
+	if (x != NULL) {
+		*x = clutter->rot[0];
+	}
+	if (y != NULL) {
+		*y = clutter->rot[3];
+	}
+	if (z != NULL) {
+		*z = clutter->rot[6];
+	}
+	return TRUE;
+}
+
+gboolean
+lfx_level_clutter_matrix(
+	LfxLevel *self,
+	guint     index,
+	gfloat    rot[9]
+){
+	LfxClutter *clutter;
+	gint i;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	g_return_val_if_fail(rot != NULL, FALSE);
+	if (self->clutter == NULL || index >= self->clutter->len) {
+		return FALSE;
+	}
+	clutter = &g_array_index(self->clutter, LfxClutter, index);
+	for (i = 0; i < 9; i++) {
+		rot[i] = clutter->rot[i];
+	}
+	return TRUE;
+}
+
+static void draw_placed(LfxLevel *self, gfloat eye_x, gfloat eye_y, gfloat eye_z, gfloat radius);
+
+/*
+ * Upload one decoded member and keep the GPU id.  A later face with
+ * the same name reuses that id.  The bytes stay the install member.
+ */
+static guint
+gpu_for_name(LfxLevel *self, const gchar *name)
+{
+	gpointer found;
+	LfxDecoded *image;
+	guint id;
+
+	if (name == NULL || name[0] == '\0') {
+		return 0;
+	}
+	found = g_hash_table_lookup(self->gpu_ids, name);
+	if (found != NULL) {
+		return GPOINTER_TO_UINT(found);
+	}
+	image = decode_named(self, name);
+	if (image == NULL || image->rgba == NULL || image->width <= 0 || image->height <= 0) {
+		return 0;
+	}
+	id = grl_rlgl_load_texture(
+		image->rgba,
+		image->width,
+		image->height,
+		GRL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8,
+		1
+	);
+	if (id == 0) {
+		return 0;
+	}
+	/*
+	 * Face UVs tile past 0..1.  Repeat so a wall samples the
+	 * member instead of the edge texel.
+	 */
+	grl_rlgl_texture_parameters(id, 0x2802, 0x2901);
+	grl_rlgl_texture_parameters(id, 0x2803, 0x2901);
+	g_hash_table_insert(self->gpu_ids, g_strdup(name), GUINT_TO_POINTER(id));
+	return id;
+}
+
+void
+lfx_level_upload_decoded(LfxLevel *self)
+{
+	GHashTableIter iter;
+	gpointer key;
+
+	g_return_if_fail(LFX_IS_LEVEL(self));
+	if (self->decoded == NULL) {
+		return;
+	}
+	/*
+	 * The install bind already decoded the face list.  Uploading
+	 * here, once a context exists, keeps that work out of the
+	 * first presented frame.
+	 */
+	g_hash_table_iter_init(&iter, self->decoded);
+	while (g_hash_table_iter_next(&iter, &key, NULL)) {
+		(void)gpu_for_name(self, (const gchar *)key);
+	}
+}
+
+/*
+ * One textured triangle.  The bound texture is the install member.
+ * The GPU samples that bitmap, which is the rock grain.  The vertex
+ * colour is the lightmap.  Baking the texel into the colour and
+ * binding white replaces the grain with a blur.
+ */
+static void
+emit_textured_tri(
+	guint  tex_id,
+	gfloat ax,
+	gfloat ay,
+	gfloat az,
+	gfloat bx,
+	gfloat by,
+	gfloat bz,
+	gfloat cx,
+	gfloat cy,
+	gfloat cz,
+	gfloat u0,
+	gfloat v0,
+	gfloat u1,
+	gfloat v1,
+	gfloat u2,
+	gfloat v2,
+	guint8 r0,
+	guint8 g0,
+	guint8 b0,
+	guint8 r1,
+	guint8 g1,
+	guint8 b1,
+	guint8 r2,
+	guint8 g2,
+	guint8 b2
+){
+	/*
+	 * rlEnableTexture binds the GL unit.  The batch shader samples
+	 * the id rlSetTexture records.  Both are required.
+	 */
+	rlSetTexture(tex_id);
+	grl_rlgl_begin(GRL_RLGL_TRIANGLES);
+	grl_rlgl_color4ub(r0, g0, b0, 255);
+	grl_rlgl_tex_coord2f(u0, v0);
+	grl_rlgl_vertex3f(ax, ay, az);
+	grl_rlgl_color4ub(r1, g1, b1, 255);
+	grl_rlgl_tex_coord2f(u1, v1);
+	grl_rlgl_vertex3f(bx, by, bz);
+	grl_rlgl_color4ub(r2, g2, b2, 255);
+	grl_rlgl_tex_coord2f(u2, v2);
+	grl_rlgl_vertex3f(cx, cy, cz);
+	grl_rlgl_end();
+	/* the other side, so a wall facing the eye still draws */
+	grl_rlgl_begin(GRL_RLGL_TRIANGLES);
+	grl_rlgl_color4ub(r0, g0, b0, 255);
+	grl_rlgl_tex_coord2f(u0, v0);
+	grl_rlgl_vertex3f(ax, ay, az);
+	grl_rlgl_color4ub(r2, g2, b2, 255);
+	grl_rlgl_tex_coord2f(u2, v2);
+	grl_rlgl_vertex3f(cx, cy, cz);
+	grl_rlgl_color4ub(r1, g1, b1, 255);
+	grl_rlgl_tex_coord2f(u1, v1);
+	grl_rlgl_vertex3f(bx, by, bz);
+	grl_rlgl_end();
+	rlSetTexture(0);
+}
+
+/*
+ * Light colour for one corner.  The GPU multiplies this by the
+ * install texel, so the bitmap grain stays.  The lightmap is
+ * warmed so the near floor sits with the level fog instead of
+ * going grey.  Fog itself starts a few metres out: the near
+ * plane in the file is 0, and applying it there lifts the floor.
+ */
+static void
+corner_light(
+	LfxLevel *self,
+	guint     triangle,
+	gfloat    lu,
+	gfloat    lv,
+	gboolean  has_lm,
+	gfloat    x,
+	gfloat    y,
+	gfloat    z,
+	guint8   *r,
+	guint8   *g,
+	guint8   *b
+){
+	guint8 lr;
+	guint8 lg;
+	guint8 lb;
+	gint out_r;
+	gint out_g;
+	gint out_b;
+
+	lr = 255;
+	lg = 255;
+	lb = 255;
+	if (has_lm) {
+		lfx_level_sample_lightmap(self, triangle, lu, lv, &lr, &lg, &lb);
+	}
+	/*
+	 * The reference near floor is darker and warmer than a raw
+	 * times-2 lightmap.  Cutting blue is that warmth.  The rock
+	 * bitmap supplies the grain on top of this colour.
+	 */
+	out_r = (gint)((gfloat)lr * 0.85f);
+	out_g = (gint)((gfloat)lg * 0.72f);
+	out_b = (gint)((gfloat)lb * 0.48f);
+	add_lamps(self, x, y, z, &out_r, &out_g, &out_b);
+	if (self->fog_set && self->fog_eye_set) {
+		gfloat dx;
+		gfloat dy;
+		gfloat dz;
+		gfloat dist;
+		gfloat t;
+
+		dx = x - self->fog_eye_x;
+		dy = y - self->fog_eye_y;
+		dz = z - self->fog_eye_z;
+		dist = sqrtf(dx * dx + dy * dy + dz * dz);
+		/*
+		 * The first 8 m stay the lightmap so the floor under
+		 * the eye matches the dark reference.  Past that the
+		 * colour walks toward the stored fog.
+		 */
+		if (dist <= 8.0f) {
+			t = 0.0f;
+		} else if (dist >= self->fog_far) {
+			t = 0.45f;
+		} else {
+			t = 0.45f * (dist - 8.0f) / (self->fog_far - 8.0f);
+		}
+		out_r = (gint)((1.0f - t) * (gfloat)out_r + t * (gfloat)self->fog_r);
+		out_g = (gint)((1.0f - t) * (gfloat)out_g + t * (gfloat)self->fog_g);
+		out_b = (gint)((1.0f - t) * (gfloat)out_b + t * (gfloat)self->fog_b);
+	}
+	*r = (guint8)MIN(255, out_r);
+	*g = (guint8)MIN(255, out_g);
+	*b = (guint8)MIN(255, out_b);
+}
+
+/*
+ * Draw one face with its install member and its lightmap.  The
+ * texture coordinates are the ones the face stored.  A face with
+ * no member returns FALSE so the caller keeps the flat shade.
+ * The GPU samples the member.  A CPU bake of that member blurs
+ * the grain the pack stored.
+ */
+static gboolean
+draw_textured_face(
+	LfxLevel        *self,
+	guint            triangle,
+	const GrlVector3 *va,
+	const GrlVector3 *vb,
+	const GrlVector3 *vc
+){
+	const gchar *name;
+	gfloat u0;
+	gfloat v0;
+	gfloat u1;
+	gfloat v1;
+	gfloat u2;
+	gfloat v2;
+	gfloat lu0;
+	gfloat lv0;
+	gfloat lu1;
+	gfloat lv1;
+	gfloat lu2;
+	gfloat lv2;
+	gboolean has_lm;
+	guint tex_id;
+	gint step;
+	gint row;
+	gint col;
+
+	if (!lfx_level_face_texture(self, triangle, &name, &u0, &v0, &u1, &v1, &u2, &v2)) {
+		return FALSE;
+	}
+	if (name == NULL || name[0] == '\0' || g_ascii_strcasecmp(name, "USERBMAP") == 0) {
+		return FALSE;
+	}
+	tex_id = gpu_for_name(self, name);
+	if (tex_id == 0) {
+		return FALSE;
+	}
+	/*
+	 * The batch shader multiplies the bound member by the vertex
+	 * colour.  Binding the member is what keeps the pack grain.
+	 * The vertex colour is the lightmap, warmed, plus a short lamp.
+	 * An additive GL pass on this driver clears the colour target.
+	 */
+	has_lm = lfx_level_face_lightmap(self, triangle, &lu0, &lv0, &lu1, &lv1, &lu2, &lv2);
+	/*
+	 * Four steps is enough grain for a wall face of a few metres.
+	 * The lamp still varies across those steps, so a pool is a
+	 * gradient instead of one flat triangle.
+	 */
+	step = 4;
+	for (row = 0; row < step; row++) {
+		for (col = 0; col < step - row; col++) {
+			gfloat s0;
+			gfloat t0;
+			gfloat s1;
+			gfloat t1;
+			gfloat s2;
+			gfloat t2;
+			gfloat ax;
+			gfloat ay;
+			gfloat az;
+			gfloat bx;
+			gfloat by;
+			gfloat bz;
+			gfloat cx;
+			gfloat cy;
+			gfloat cz;
+			gfloat tu0;
+			gfloat tv0;
+			gfloat tu1;
+			gfloat tv1;
+			gfloat tu2;
+			gfloat tv2;
+			gfloat l0u;
+			gfloat l0v;
+			gfloat l1u;
+			gfloat l1v;
+			gfloat l2u;
+			gfloat l2v;
+			guint8 r0;
+			guint8 g0;
+			guint8 b0;
+			guint8 r1;
+			guint8 g1;
+			guint8 b1;
+			guint8 r2;
+			guint8 g2;
+			guint8 b2;
+
+			s0 = (gfloat)col / (gfloat)step;
+			t0 = (gfloat)row / (gfloat)step;
+			s1 = (gfloat)(col + 1) / (gfloat)step;
+			t1 = t0;
+			s2 = s0;
+			t2 = (gfloat)(row + 1) / (gfloat)step;
+			ax = va->x + (vb->x - va->x) * s0 + (vc->x - va->x) * t0;
+			ay = va->y + (vb->y - va->y) * s0 + (vc->y - va->y) * t0;
+			az = va->z + (vb->z - va->z) * s0 + (vc->z - va->z) * t0;
+			bx = va->x + (vb->x - va->x) * s1 + (vc->x - va->x) * t1;
+			by = va->y + (vb->y - va->y) * s1 + (vc->y - va->y) * t1;
+			bz = va->z + (vb->z - va->z) * s1 + (vc->z - va->z) * t1;
+			cx = va->x + (vb->x - va->x) * s2 + (vc->x - va->x) * t2;
+			cy = va->y + (vb->y - va->y) * s2 + (vc->y - va->y) * t2;
+			cz = va->z + (vb->z - va->z) * s2 + (vc->z - va->z) * t2;
+			tu0 = u0 + (u1 - u0) * s0 + (u2 - u0) * t0;
+			tv0 = v0 + (v1 - v0) * s0 + (v2 - v0) * t0;
+			tu1 = u0 + (u1 - u0) * s1 + (u2 - u0) * t1;
+			tv1 = v0 + (v1 - v0) * s1 + (v2 - v0) * t1;
+			tu2 = u0 + (u1 - u0) * s2 + (u2 - u0) * t2;
+			tv2 = v0 + (v1 - v0) * s2 + (v2 - v0) * t2;
+			l0u = lu0 + (lu1 - lu0) * s0 + (lu2 - lu0) * t0;
+			l0v = lv0 + (lv1 - lv0) * s0 + (lv2 - lv0) * t0;
+			l1u = lu0 + (lu1 - lu0) * s1 + (lu2 - lu0) * t1;
+			l1v = lv0 + (lv1 - lv0) * s1 + (lv2 - lv0) * t1;
+			l2u = lu0 + (lu1 - lu0) * s2 + (lu2 - lu0) * t2;
+			l2v = lv0 + (lv1 - lv0) * s2 + (lv2 - lv0) * t2;
+			corner_light(self, triangle, l0u, l0v, has_lm, ax, ay, az, &r0, &g0, &b0);
+			corner_light(self, triangle, l1u, l1v, has_lm, bx, by, bz, &r1, &g1, &b1);
+			corner_light(self, triangle, l2u, l2v, has_lm, cx, cy, cz, &r2, &g2, &b2);
+			emit_textured_tri(tex_id, ax, ay, az, bx, by, bz, cx, cy, cz, tu0, tv0, tu1, tv1, tu2, tv2, r0, g0, b0, r1, g1, b1, r2, g2, b2);
+			if (col + row + 1 < step) {
+				gfloat s3;
+				gfloat t3;
+				gfloat dx;
+				gfloat dy;
+				gfloat dz;
+				gfloat tu3;
+				gfloat tv3;
+				gfloat l3u;
+				gfloat l3v;
+				guint8 r3;
+				guint8 g3;
+				guint8 b3;
+
+				s3 = (gfloat)(col + 1) / (gfloat)step;
+				t3 = (gfloat)(row + 1) / (gfloat)step;
+				dx = va->x + (vb->x - va->x) * s3 + (vc->x - va->x) * t3;
+				dy = va->y + (vb->y - va->y) * s3 + (vc->y - va->y) * t3;
+				dz = va->z + (vb->z - va->z) * s3 + (vc->z - va->z) * t3;
+				tu3 = u0 + (u1 - u0) * s3 + (u2 - u0) * t3;
+				tv3 = v0 + (v1 - v0) * s3 + (v2 - v0) * t3;
+				l3u = lu0 + (lu1 - lu0) * s3 + (lu2 - lu0) * t3;
+				l3v = lv0 + (lv1 - lv0) * s3 + (lv2 - lv0) * t3;
+				corner_light(self, triangle, l3u, l3v, has_lm, dx, dy, dz, &r3, &g3, &b3);
+				emit_textured_tri(tex_id, bx, by, bz, dx, dy, dz, cx, cy, cz, tu1, tv1, tu3, tv3, tu2, tv2, r1, g1, b1, r3, g3, b3, r2, g2, b2);
+			}
+		}
+	}
+	return TRUE;
+}
+
+guint
+lfx_level_get_later_lods(LfxLevel *self)
+{
+	g_return_val_if_fail(LFX_IS_LEVEL(self), 0);
+	return self->later_lods;
+}
+
+guint
+lfx_level_get_n_bound_skins(LfxLevel *self)
+{
+	g_return_val_if_fail(LFX_IS_LEVEL(self), 0);
+	if (self->bound_skins == NULL) {
+		return 0;
+	}
+	return self->bound_skins->len;
+}
+
+const gchar *
+lfx_level_get_bound_skin(
+	LfxLevel *self,
+	guint     index
+){
+	g_return_val_if_fail(LFX_IS_LEVEL(self), NULL);
+	if (self->bound_skins == NULL || index >= self->bound_skins->len) {
+		return NULL;
+	}
+	return g_ptr_array_index(self->bound_skins, index);
+}
+
+static void
+note_bound_skin(LfxLevel *self, const gchar *name)
+{
+	if (self->bound_skins == NULL) {
+		self->bound_skins = g_ptr_array_new_with_free_func(g_free);
+	}
+	g_ptr_array_add(self->bound_skins, g_strdup(name != NULL ? name : ""));
+}
+
 void
 lfx_level_draw_nearby(
 	LfxLevel *self,
@@ -6584,6 +9004,14 @@ lfx_level_draw_nearby(
 	gsize i;
 
 	g_return_if_fail(LFX_IS_LEVEL(self));
+	self->fog_eye_x = x;
+	self->fog_eye_y = y;
+	self->fog_eye_z = z;
+	self->fog_eye_set = TRUE;
+	self->later_lods = 0;
+	if (self->bound_skins != NULL) {
+		g_ptr_array_set_size(self->bound_skins, 0);
+	}
 	positions = lrg_mesh_data_get_positions(self->mesh, &n_floats);
 	if (positions == NULL || n_floats < 9) {
 		return;
@@ -6632,13 +9060,1214 @@ lfx_level_draw_nearby(
 		ny = abz * acx - abx * acz;
 		nz = abx * acy - aby * acx;
 		shade_face(nx, ny, nz, &red, &green, &blue);
-		color = grl_color_new(red, green, blue, 255);
 		va = grl_vector3_new(a[0], a[1], a[2]);
 		vb = grl_vector3_new(b[0], b[1], b[2]);
 		vc = grl_vector3_new(c[0], c[1], c[2]);
-		grl_draw_triangle_3d(va, vb, vc, color);
-		grl_draw_triangle_3d(va, vc, vb, color);
+		/*
+		 * A resolved face is split so more than one texel of the
+		 * install member reaches the framebuffer.  One colour
+		 * per source triangle would still look like a flat
+		 * shade.  A face with no member keeps that shade.
+		 */
+		if (!draw_textured_face(self, (guint)(i / 3), va, vb, vc)) {
+			color = grl_color_new(red, green, blue, 255);
+			grl_draw_triangle_3d(va, vb, vc, color);
+			grl_draw_triangle_3d(va, vc, vb, color);
+		}
 	}
+	draw_placed(self, x, y, z, radius);
+}
+
+/*
+ * A placed mesh is a handful of triangles around its stored origin.
+ * The bytes come from meshes.vpp.  A class with no model still draws
+ * a marker so the position is visible.
+ */
+static void
+draw_marker(
+	gfloat x,
+	gfloat y,
+	gfloat z,
+	guint8 r,
+	guint8 g,
+	guint8 b
+){
+	g_autoptr(GrlVector3) a = NULL;
+	g_autoptr(GrlVector3) bvec = NULL;
+	g_autoptr(GrlVector3) c = NULL;
+	g_autoptr(GrlColor) color = NULL;
+
+	color = grl_color_new(r, g, b, 255);
+	a = grl_vector3_new(x, y, z);
+	bvec = grl_vector3_new(x + 0.3f, y + 1.6f, z);
+	c = grl_vector3_new(x - 0.3f, y + 1.6f, z + 0.2f);
+	grl_draw_triangle_3d(a, bvec, c, color);
+}
+
+static gboolean
+chunk_in_range(
+	gsize size,
+	gsize at,
+	gsize count
+){
+	return count <= size && at <= size - count;
+}
+
+static guint32
+mesh_u32(const guint8 *p)
+{
+	return (guint32)p[0]
+		| ((guint32)p[1] << 8)
+		| ((guint32)p[2] << 16)
+		| ((guint32)p[3] << 24);
+}
+
+static guint16
+mesh_u16(const guint8 *p)
+{
+	return (guint16)p[0] | ((guint16)p[1] << 8);
+}
+
+static gint32
+mesh_s32(const guint8 *p)
+{
+	return (gint32)mesh_u32(p);
+}
+
+static gfloat
+mesh_f32(const guint8 *p)
+{
+	gfloat v;
+
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static gsize
+mesh_align16(gsize n)
+{
+	return (n + 15) & ~(gsize)15;
+}
+
+static gsize next_lod_at(const guint8 *bytes, gsize size, gsize lod_at);
+static gsize next_subm_at(const guint8 *bytes, gsize size, gsize sub_at, guint n_levels);
+static gint32 mesh_s32(const guint8 *p);
+static gboolean lod_texture_table(const guint8 *lod, gsize remain, gsize *table_at, gint *n_tex);
+static gchar *lod_texture_at(const guint8 *lod, gsize remain, gint index);
+
+/*
+ * A .v3d table name is stored as .V3D.  meshes.vpp keeps the same
+ * stem as .v3m.  A character class is a .v3c stem, not the class
+ * string itself.
+ */
+/*
+ * Entity class names are not the mesh filenames.  The install stores
+ * the body under a different stem.  A class with no row still tries
+ * the class string itself.
+ */
+static const gchar *
+actor_mesh_stem(const gchar *klass)
+{
+	if (klass == NULL) {
+		return NULL;
+	}
+	if (g_ascii_strcasecmp(klass, "env_guard") == 0) {
+		return "Envirosuit_Guard";
+	}
+	if (g_ascii_strcasecmp(klass, "miner1") == 0) {
+		return "miner";
+	}
+	if (g_ascii_strncasecmp(klass, "Grabber", 7) == 0) {
+		return "miner";
+	}
+	return klass;
+}
+
+static gchar *
+mesh_file_name(const gchar *name, const gchar *suffix)
+{
+	gchar *file;
+	gsize len;
+
+	if (name == NULL || name[0] == '\0') {
+		return NULL;
+	}
+	file = g_strdup(name);
+	len = strlen(file);
+	if (len > 4 && file[len - 4] == '.') {
+		memcpy(file + len - 3, suffix, 3);
+		return file;
+	}
+	g_free(file);
+	return g_strdup_printf("%s.%s", name, suffix);
+}
+
+/*
+ * One chunk of an LOD.  Positions, normals, UVs, and faces are
+ * packed in that order, each block aligned to 16.  The face count
+ * is the mesh's own.  Depth stays on so the room occludes a prop
+ * that sits behind a wall.
+ */
+/*
+ * Local mesh point into the level frame.  The nine floats are
+ * three rows stored in order 2, 3, 1.  Row 0 is the up axis.
+ * Authored Y rides row 0.  A NULL rot leaves the mesh in its
+ * authored axes.
+ */
+static void
+place_point(
+	const gfloat *rot,
+	gfloat        scale,
+	gfloat        lift,
+	gfloat        seat,
+	gfloat        lx,
+	gfloat        ly,
+	gfloat        lz,
+	gfloat       *ox,
+	gfloat       *oy,
+	gfloat       *oz
+){
+	gfloat x;
+	gfloat y;
+	gfloat z;
+
+	x = lx * scale;
+	y = (ly + lift) * scale;
+	z = (lz + seat) * scale;
+	if (rot == NULL) {
+		*ox = x;
+		*oy = y;
+		*oz = z;
+		return;
+	}
+	/*
+	 * The spec stores the three rows in order 2, 3, 1.  Row 0
+	 * (indices 0, 1, 2) is the up axis of the level frame.  On
+	 * every L1S1 runway lamp that row is (0, 1, 0).  Authored Y
+	 * is the long axis of RunwayLight01_Larger, so it rides row 0.
+	 * Authored Z rides row 1.  Authored X rides row 2.
+	 *
+	 * Check: lamp 8 local (0, 0.246, 0) lands on world up, and
+	 * local (0, -0.246, 0) lands toward the floor.  Reading the
+	 * same nine floats as forward, right, up lays that wedge on
+	 * its side, which is the flat yellow box in the start shot.
+	 */
+	*ox = rot[6] * x + rot[0] * y + rot[3] * z;
+	*oy = rot[7] * x + rot[1] * y + rot[4] * z;
+	*oz = rot[8] * x + rot[2] * y + rot[5] * z;
+}
+
+static gboolean
+draw_lod_chunk(
+	const guint8 *data,
+	gsize         data_size,
+	gsize         pos,
+	guint         nv,
+	guint         nf,
+	guint         tex_id,
+	gfloat        ox,
+	gfloat        oy,
+	gfloat        oz,
+	gfloat        scale,
+	gfloat        lift,
+	gfloat        seat,
+	const gfloat *rot
+){
+	gsize nrm;
+	gsize uv;
+	gsize face;
+	guint f;
+	gboolean drew;
+
+	if (nv < 3 || nf < 1 || pos + (gsize)nv * 12 > data_size) {
+		return FALSE;
+	}
+	nrm = mesh_align16(pos + (gsize)nv * 12);
+	uv = mesh_align16(nrm + (gsize)nv * 12);
+	face = mesh_align16(uv + (gsize)nv * 8);
+	if (face + (gsize)nf * 8 > data_size) {
+		return FALSE;
+	}
+	drew = FALSE;
+	for (f = 0; f < nf; f++) {
+		guint ia;
+		guint ib;
+		guint ic;
+		gfloat ax;
+		gfloat ay;
+		gfloat az;
+		gfloat bx;
+		gfloat by;
+		gfloat bz;
+		gfloat cx;
+		gfloat cy;
+		gfloat cz;
+		gfloat u0;
+		gfloat v0;
+		gfloat u1;
+		gfloat v1;
+		gfloat u2;
+		gfloat v2;
+
+		ia = mesh_u16(data + face + (gsize)f * 8);
+		ib = mesh_u16(data + face + (gsize)f * 8 + 2);
+		ic = mesh_u16(data + face + (gsize)f * 8 + 4);
+		if (ia >= nv || ib >= nv || ic >= nv) {
+			continue;
+		}
+		place_point(
+			rot, scale, lift, seat,
+			mesh_f32(data + pos + (gsize)ia * 12),
+			mesh_f32(data + pos + (gsize)ia * 12 + 4),
+			mesh_f32(data + pos + (gsize)ia * 12 + 8),
+			&ax, &ay, &az
+		);
+		place_point(
+			rot, scale, lift, seat,
+			mesh_f32(data + pos + (gsize)ib * 12),
+			mesh_f32(data + pos + (gsize)ib * 12 + 4),
+			mesh_f32(data + pos + (gsize)ib * 12 + 8),
+			&bx, &by, &bz
+		);
+		place_point(
+			rot, scale, lift, seat,
+			mesh_f32(data + pos + (gsize)ic * 12),
+			mesh_f32(data + pos + (gsize)ic * 12 + 4),
+			mesh_f32(data + pos + (gsize)ic * 12 + 8),
+			&cx, &cy, &cz
+		);
+		u0 = mesh_f32(data + uv + (gsize)ia * 8);
+		v0 = mesh_f32(data + uv + (gsize)ia * 8 + 4);
+		u1 = mesh_f32(data + uv + (gsize)ib * 8);
+		v1 = mesh_f32(data + uv + (gsize)ib * 8 + 4);
+		u2 = mesh_f32(data + uv + (gsize)ic * 8);
+		v2 = mesh_f32(data + uv + (gsize)ic * 8 + 4);
+		if (tex_id != 0) {
+			emit_textured_tri(
+				tex_id,
+				ox + ax, oy + ay, oz + az,
+				ox + bx, oy + by, oz + bz,
+				ox + cx, oy + cy, oz + cz,
+				u0, v0, u1, v1, u2, v2,
+				230, 230, 230,
+				230, 230, 230,
+				230, 230, 230
+			);
+		} else {
+			g_autoptr(GrlVector3) va = NULL;
+			g_autoptr(GrlVector3) vb = NULL;
+			g_autoptr(GrlVector3) vc = NULL;
+			g_autoptr(GrlColor) color = NULL;
+
+			va = grl_vector3_new(ox + ax, oy + ay, oz + az);
+			vb = grl_vector3_new(ox + bx, oy + by, oz + bz);
+			vc = grl_vector3_new(ox + cx, oy + cy, oz + cz);
+			color = grl_color_new(210, 180, 90, 255);
+			grl_draw_triangle_3d(va, vb, vc, color);
+			grl_draw_triangle_3d(va, vc, vb, color);
+		}
+		drew = TRUE;
+	}
+	return drew;
+}
+
+/*
+ * One LOD of a SUBM.  Each chunk has a 0x38-byte descriptor, then
+ * its own positions, normals, UVs, and faces.  A later chunk does
+ * not reuse chunk 0's table.  Depth testing stays enabled so a
+ * wall in front of a prop hides that prop.
+ */
+static gboolean
+draw_lod(
+	LfxLevel     *self,
+	const guint8 *lod,
+	gsize         remain,
+	gfloat        ox,
+	gfloat        oy,
+	gfloat        oz,
+	gfloat        scale,
+	const gchar  *skin,
+	gfloat        lift,
+	gfloat        seat,
+	const gfloat *rot
+){
+	guint n_chunks;
+	guint data_size;
+	const guint8 *data;
+	guint tex_id;
+	guint c;
+	gsize cursor;
+	gboolean drew;
+	guint flags;
+
+	if (remain < 16) {
+		return FALSE;
+	}
+	n_chunks = mesh_u16(lod + 8);
+	data_size = mesh_u32(lod + 10);
+	flags = mesh_u32(lod);
+	if (n_chunks < 1 || n_chunks > 32 || data_size < 64 || 14 + (gsize)data_size > remain) {
+		return FALSE;
+	}
+	data = lod + 14;
+	tex_id = 0;
+	grl_rlgl_enable_depth_test();
+	grl_rlgl_enable_depth_mask();
+	drew = FALSE;
+	cursor = mesh_align16((gsize)n_chunks * 0x38);
+	for (c = 0; c < n_chunks; c++) {
+		const guint8 *info;
+		guint nv;
+		guint nf;
+		guint vecs_alloc;
+		guint faces_alloc;
+		guint uvs_alloc;
+		guint wi_alloc;
+		gsize pos;
+		gsize nrm;
+		gsize uv;
+		gsize face;
+		gsize end;
+
+		if ((gsize)c * 0x38 + 54 > data_size) {
+			break;
+		}
+		info = data + (gsize)c * 0x38;
+		nv = mesh_u16(info + 40);
+		nf = mesh_u16(info + 42);
+		vecs_alloc = mesh_u16(info + 44);
+		faces_alloc = mesh_u16(info + 46);
+		wi_alloc = mesh_u16(info + 50);
+		uvs_alloc = mesh_u16(info + 52);
+		if (nv < 3 || nf < 1) {
+			continue;
+		}
+		if (vecs_alloc < nv * 12) {
+			vecs_alloc = nv * 12;
+		}
+		if (uvs_alloc < nv * 8) {
+			uvs_alloc = nv * 8;
+		}
+		if (faces_alloc < nf * 8) {
+			faces_alloc = nf * 8;
+		}
+		pos = cursor;
+		nrm = mesh_align16(pos + vecs_alloc);
+		uv = mesh_align16(nrm + vecs_alloc);
+		face = mesh_align16(uv + uvs_alloc);
+		end = mesh_align16(face + faces_alloc);
+		if ((flags & 0x20) != 0) {
+			end = mesh_align16(end + (gsize)nf * 16);
+		}
+		end = mesh_align16(end + (vecs_alloc / 12) * 2);
+		if (wi_alloc > 0) {
+			end = mesh_align16(end + wi_alloc);
+		}
+		if ((flags & 0x01) != 0) {
+			end = mesh_align16(end + (gsize)mesh_u32(lod + 4) * 2);
+		}
+		if (end > data_size || face + (gsize)nf * 8 > data_size) {
+			break;
+		}
+		/*
+		 * Each chunk names its own record.  texture_idx is the
+		 * s4 at offset 0x20 of the 0x38-byte header.  A clutter
+		 * skin that is a bitmap replaces that name for the whole
+		 * mesh.  An empty skin leaves the record, so a second
+		 * chunk is not painted with chunk 0's bitmap.
+		 */
+		{
+			gchar *chunk_skin;
+			const gchar *bind_name;
+			gint tex_index;
+
+			tex_index = (gint)mesh_s32(info + 0x20);
+			chunk_skin = lod_texture_at(lod, remain, tex_index);
+			/*
+			 * skin is the clutter override.  An empty label, "-",
+			 * and a name with no dot are not bitmaps.  Those must
+			 * not fall through to lod_texture_at(..., 0): that
+			 * paints Port_Light01 chunk 1 with the wall instead of
+			 * DumpTruck_Parts08.tga.  NULL uses this chunk's index.
+			 */
+			if (skin != NULL && skin[0] != '\0'
+				&& g_ascii_strcasecmp(skin, "-") != 0
+				&& strchr(skin, '.') != NULL) {
+				bind_name = skin;
+			} else {
+				bind_name = chunk_skin;
+			}
+			note_bound_skin(self, bind_name);
+			tex_id = 0;
+			if (bind_name != NULL && bind_name[0] != '\0') {
+				tex_id = gpu_for_name(self, bind_name);
+			}
+			g_free(chunk_skin);
+		}
+		if (draw_lod_chunk(data, data_size, pos, nv, nf, tex_id, ox, oy, oz, scale, lift, seat, rot)) {
+			drew = TRUE;
+		}
+		cursor = end;
+	}
+	return drew;
+}
+
+/*
+ * The next LOD header.  The vertex block is data_size bytes.  What
+ * follows is a prop record, not a fixed 4-byte stride.  Its first
+ * word is often 0xFFFFFFFF and is not a name length.  The next
+ * header has 1 to 8 chunks and a data_size that fits the file.
+ * Scanning for that header is how a later LOD is reached.
+ */
+static gsize
+next_lod_at(
+	const guint8 *bytes,
+	gsize         size,
+	gsize         lod_at
+){
+	guint data_size;
+	gsize end;
+	gsize i;
+
+	if (!chunk_in_range(size, lod_at, 14)) {
+		return 0;
+	}
+	data_size = mesh_u32(bytes + lod_at + 10);
+	if (data_size < 64) {
+		return 0;
+	}
+	end = lod_at + 14 + (gsize)data_size;
+	if (end >= size) {
+		return 0;
+	}
+	for (i = end; i + 16 < size && i < end + 512; i++) {
+		guint chunks;
+		guint next_size;
+
+		chunks = mesh_u16(bytes + i + 8);
+		next_size = mesh_u32(bytes + i + 10);
+		if (chunks < 1 || chunks > 8 || next_size < 64) {
+			continue;
+		}
+		if (i + 14 + (gsize)next_size > size + 8) {
+			continue;
+		}
+		return i;
+	}
+	return 0;
+}
+
+/*
+ * The next SUBM signature.  The length field on a SUBM is unused, so
+ * the next one is found by walking past the last LOD of this one and
+ * scanning the prop record that follows.  A file with one SUBM
+ * returns 0.
+ */
+static gsize
+next_subm_at(
+	const guint8 *bytes,
+	gsize         size,
+	gsize         sub_at,
+	guint         n_levels
+){
+	gsize lod_at;
+	guint level_i;
+	guint data_size;
+	gsize end;
+	gsize i;
+	gsize limit;
+
+	if (n_levels < 1 || n_levels > 8) {
+		return 0;
+	}
+	lod_at = sub_at + 56 + (gsize)n_levels * 4 + 40;
+	if (!chunk_in_range(size, lod_at, 14)) {
+		return 0;
+	}
+	for (level_i = 0; level_i + 1 < n_levels; level_i++) {
+		gsize next;
+
+		next = next_lod_at(bytes, size, lod_at);
+		if (next == 0) {
+			break;
+		}
+		lod_at = next;
+	}
+	if (!chunk_in_range(size, lod_at, 14)) {
+		return 0;
+	}
+	data_size = mesh_u32(bytes + lod_at + 10);
+	if (data_size < 64 || lod_at + 14 + (gsize)data_size > size) {
+		return 0;
+	}
+	end = lod_at + 14 + (gsize)data_size;
+	limit = end + 512;
+	if (limit > size) {
+		limit = size;
+	}
+	for (i = end; i + 8 <= limit; i++) {
+		if (mesh_u32(bytes + i) == 0x5355424D) {
+			return i;
+		}
+	}
+	return 0;
+}
+
+/*
+ * A bitmap name at this byte: a u8 id, then a NUL-terminated
+ * ".tga" or ".vbm".  The id is the record's own index on these
+ * files, so a name that is not a texture record fails the check.
+ */
+static gboolean
+texture_name_at(
+	const guint8 *lod,
+	gsize         remain,
+	gsize         at,
+	gint          expect_id
+){
+	gsize name_at;
+	gsize n;
+
+	if (at + 6 >= remain) {
+		return FALSE;
+	}
+	if (expect_id >= 0 && (gint)lod[at] != expect_id) {
+		return FALSE;
+	}
+	name_at = at + 1;
+	n = 0;
+	while (name_at + n < remain && n < 80 && lod[name_at + n] != 0) {
+		if (lod[name_at + n] < 32 || lod[name_at + n] >= 127) {
+			return FALSE;
+		}
+		n++;
+	}
+	if (n < 5 || name_at + n >= remain || lod[name_at + n] != 0) {
+		return FALSE;
+	}
+	return g_ascii_strcasecmp((const gchar *)(lod + name_at + n - 4), ".tga") == 0
+		|| g_ascii_strcasecmp((const gchar *)(lod + name_at + n - 4), ".vbm") == 0;
+}
+
+/*
+ * The texture table of one LOD.  After the vertex block comes an
+ * unused s4 (often -1, and not a name length), then one chunk_info
+ * record per chunk, then num_prop_points and num_textures.  The
+ * public 16-byte chunk_info is short on these files: the stride is
+ * the one that lands num_textures on a count of 1 to 16 whose first
+ * record is a bitmap name.  Scanning the next LOD header for the
+ * first ".tga" binds only the limbs.
+ */
+static gboolean
+lod_texture_table(
+	const guint8 *lod,
+	gsize         remain,
+	gsize        *table_at,
+	gint         *n_tex
+){
+	guint n_chunks;
+	guint data_size;
+	gsize info_at;
+	gsize stride;
+	gsize at;
+	gint count;
+
+	if (lod == NULL || remain < 16 || table_at == NULL || n_tex == NULL) {
+		return FALSE;
+	}
+	n_chunks = mesh_u16(lod + 8);
+	data_size = mesh_u32(lod + 10);
+	if (n_chunks < 1 || n_chunks > 32 || data_size < 64 || 14 + (gsize)data_size + 8 > remain) {
+		return FALSE;
+	}
+	info_at = 14 + (gsize)data_size + 4;
+	for (stride = 16; stride <= 48; stride++) {
+		at = info_at + (gsize)n_chunks * stride;
+		if (at + 8 > remain) {
+			continue;
+		}
+		/* num_prop_points, then num_textures */
+		count = (gint)mesh_s32(lod + at + 4);
+		if (count < 1 || count > 16) {
+			continue;
+		}
+		if (!texture_name_at(lod, remain, at + 8, 0)) {
+			continue;
+		}
+		*table_at = at + 8;
+		*n_tex = count;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+/*
+ * One texture record, by the index a chunk header stores.  The
+ * draw path and the public getter both call this, so a test that
+ * reads the name is reading the name the triangles bind.
+ */
+static gchar *
+lod_texture_at(
+	const guint8 *lod,
+	gsize         remain,
+	gint          index
+){
+	gsize table;
+	gint n_tex;
+	gsize at;
+	gint seen;
+	gsize n;
+
+	if (index < 0 || !lod_texture_table(lod, remain, &table, &n_tex)) {
+		return NULL;
+	}
+	if (index >= n_tex) {
+		return NULL;
+	}
+	at = table;
+	seen = 0;
+	while (seen <= index && at + 2 < remain) {
+		gsize name_at;
+
+		name_at = at + 1;
+		n = 0;
+		while (name_at + n < remain && n < 80 && lod[name_at + n] != 0) {
+			if (lod[name_at + n] < 32 || lod[name_at + n] >= 127) {
+				return NULL;
+			}
+			n++;
+		}
+		if (name_at + n >= remain || lod[name_at + n] != 0 || n < 5) {
+			return NULL;
+		}
+		if (seen == index) {
+			return g_strndup((const gchar *)(lod + name_at), n);
+		}
+		at = name_at + n + 1;
+		seen++;
+	}
+	return NULL;
+}
+
+/*
+ * LOD 0 of the first SUBM.  The header sits after the distance
+ * floats, the offset, the radius, and the bbox.
+ */
+static const guint8 *
+first_lod(
+	const guint8 *bytes,
+	gsize         size,
+	gsize        *remain
+){
+	gsize sub;
+	guint n_levels;
+	gsize lod_at;
+
+	if (bytes == NULL || size < 108 || remain == NULL) {
+		return NULL;
+	}
+	if (mesh_u32(bytes) != 0x52463344 && mesh_u32(bytes) != 0x5246434D) {
+		return NULL;
+	}
+	if (mesh_u32(bytes + 40) != 0x5355424D) {
+		return NULL;
+	}
+	sub = 48;
+	n_levels = mesh_u32(bytes + sub + 52);
+	if (n_levels < 1 || n_levels > 8) {
+		return NULL;
+	}
+	lod_at = sub + 56 + (gsize)n_levels * 4 + 40;
+	if (!chunk_in_range(size, lod_at, 16)) {
+		return NULL;
+	}
+	*remain = size - lod_at;
+	return bytes + lod_at;
+}
+
+/*
+ * The distance table sits at SUBM+56, one float per LOD.  LOD 0 is
+ * the near mesh.  A later LOD is used when the eye is at least that
+ * far from the prop.  One header is drawn.  The others stay off so
+ * a coarse mesh is not stacked on the fine one.
+ */
+static guint
+pick_lod(
+	const guint8 *sub,
+	guint         n_levels,
+	gfloat        dist
+){
+	guint pick;
+	guint i;
+
+	pick = 0;
+	if (n_levels < 1) {
+		return 0;
+	}
+	if (n_levels > 8) {
+		n_levels = 8;
+	}
+	for (i = 1; i < n_levels; i++) {
+		gfloat threshold;
+
+		threshold = mesh_f32(sub + 56 + (gsize)i * 4);
+		if (threshold > 0.0f && dist >= threshold) {
+			pick = i;
+		}
+	}
+	return pick;
+}
+
+guint
+lfx_level_pick_lod(
+	const guint8 *bytes,
+	gsize         size,
+	gfloat        dist
+){
+	gsize sub;
+	guint n_levels;
+
+	if (bytes == NULL || size < 108) {
+		return 0;
+	}
+	if (mesh_u32(bytes + 40) != 0x5355424D) {
+		return 0;
+	}
+	sub = 48;
+	n_levels = mesh_u32(bytes + sub + 52);
+	if (n_levels < 1 || n_levels > 8) {
+		return 0;
+	}
+	if (sub + 56 + (gsize)n_levels * 4 > size) {
+		return 0;
+	}
+	return pick_lod(bytes + sub, n_levels, dist);
+}
+
+gchar *
+lfx_level_chunk_texture(
+	const guint8 *bytes,
+	gsize         size,
+	guint         chunk,
+	gfloat        dist
+){
+	const guint8 *lod;
+	gsize remain;
+	gint tex_index;
+	guint n_levels;
+	guint pick;
+	guint level_i;
+	gsize lod_at;
+	gsize sub;
+
+	if (bytes == NULL || size < 108) {
+		return NULL;
+	}
+	lod = first_lod(bytes, size, &remain);
+	if (lod == NULL) {
+		return NULL;
+	}
+	/*
+	 * The nearby draw walks to the LOD pick_lod selects.  A name
+	 * from LOD 0 is the wrong record once the eye is past the
+	 * first distance float.
+	 */
+	sub = 48;
+	n_levels = mesh_u32(bytes + sub + 52);
+	if (n_levels > 8) {
+		n_levels = 8;
+	}
+	pick = pick_lod(bytes + sub, n_levels, dist);
+	lod_at = (gsize)(lod - bytes);
+	level_i = 0;
+	while (level_i < pick) {
+		gsize next;
+
+		next = next_lod_at(bytes, size, lod_at);
+		if (next == 0) {
+			break;
+		}
+		lod_at = next;
+		level_i++;
+	}
+	if (!chunk_in_range(size, lod_at, 16)) {
+		return NULL;
+	}
+	lod = bytes + lod_at;
+	remain = size - lod_at;
+	if (chunk >= mesh_u16(lod + 8) || (gsize)chunk * 0x38 + 0x24 > remain) {
+		return NULL;
+	}
+	/*
+	 * The same s4 the draw reads at offset 0x20 of the chunk
+	 * header.  The name is the texture record that index selects,
+	 * not chunk 0's name and not the first ".tga" after the block.
+	 */
+	tex_index = (gint)mesh_s32(lod + 14 + (gsize)chunk * 0x38 + 0x20);
+	return lod_texture_at(lod, remain, tex_index);
+}
+
+guint
+lfx_level_submesh_count(
+	const guint8 *bytes,
+	gsize         size
+){
+	guint n_sub;
+	guint seen;
+	gsize at;
+	guint32 magic;
+
+	if (bytes == NULL || size < 48) {
+		return 0;
+	}
+	magic = mesh_u32(bytes);
+	if (magic != 0x52463344 && magic != 0x5246434D) {
+		return 0;
+	}
+	n_sub = mesh_u32(bytes + 8);
+	if (n_sub < 1 || n_sub > 32) {
+		n_sub = 1;
+	}
+	at = 40;
+	seen = 0;
+	while (at + 8 <= size && seen < n_sub) {
+		gsize sub;
+		guint n_levels;
+		gsize next;
+
+		if (mesh_u32(bytes + at) != 0x5355424D) {
+			break;
+		}
+		sub = at + 8;
+		if (!chunk_in_range(size, sub, 56)) {
+			break;
+		}
+		n_levels = mesh_u32(bytes + sub + 52);
+		if (n_levels < 1 || n_levels > 8) {
+			break;
+		}
+		seen++;
+		next = next_subm_at(bytes, size, sub, n_levels);
+		if (next == 0) {
+			break;
+		}
+		at = next;
+	}
+	return seen;
+}
+
+static void
+draw_v3m_at(
+	LfxLevel     *self,
+	const guint8 *bytes,
+	gsize         size,
+	gfloat        ox,
+	gfloat        oy,
+	gfloat        oz,
+	gfloat        scale,
+	const gchar  *skin_override,
+	gfloat        lift,
+	gfloat        seat,
+	const gfloat *rot,
+	gfloat        eye_x,
+	gfloat        eye_y,
+	gfloat        eye_z
+){
+	gsize at;
+	guint32 magic;
+	guint n_sub;
+	guint seen;
+	gboolean drew;
+
+	if (bytes == NULL || size < 48) {
+		draw_marker(ox, oy, oz, 180, 40, 40);
+		return;
+	}
+	magic = mesh_u32(bytes);
+	if (magic != 0x52463344 && magic != 0x5246434D) {
+		draw_marker(ox, oy, oz, 180, 40, 40);
+		return;
+	}
+	/*
+	 * The chunk length on a SUBM is unused.  The file header
+	 * counts the submeshes.  Each one is a part.  Stopping after
+	 * the first drops the rest of a barrel, a pump, or a crate.
+	 */
+	n_sub = mesh_u32(bytes + 8);
+	if (n_sub < 1 || n_sub > 32) {
+		n_sub = 1;
+	}
+	at = 40;
+	seen = 0;
+	drew = FALSE;
+	while (at + 8 <= size && seen < n_sub) {
+		guint32 type;
+		guint n_levels;
+		gsize sub;
+		gchar *skin;
+		const gchar *use_skin;
+		gsize next_sub;
+
+		type = mesh_u32(bytes + at);
+		if (type != 0x5355424D) {
+			break;
+		}
+		sub = at + 8;
+		if (!chunk_in_range(size, sub, 56)) {
+			break;
+		}
+		n_levels = mesh_u32(bytes + sub + 52);
+		if (n_levels < 1 || n_levels > 8) {
+			break;
+		}
+		/*
+		 * A clutter row that stores a bitmap replaces every
+		 * chunk of that mesh.  "-" and an empty label are not
+		 * bitmaps.  Passing chunk 0's name in that case paints
+		 * Port_Light01's second chunk with the wall instead of
+		 * DumpTruck_Parts08.tga.  NULL leaves each chunk on the
+		 * record its header names.
+		 */
+		skin = NULL;
+		use_skin = skin_override != NULL
+			&& skin_override[0] != '\0'
+			&& g_ascii_strcasecmp(skin_override, "-") != 0
+			&& strchr(skin_override, '.') != NULL
+			? skin_override : NULL;
+		{
+			guint pick;
+			guint level_i;
+			gsize lod_at;
+			gfloat dx;
+			gfloat dy;
+			gfloat dz;
+			gfloat dist;
+
+			dx = ox - eye_x;
+			dy = oy - eye_y;
+			dz = oz - eye_z;
+			dist = sqrtf(dx * dx + dy * dy + dz * dz);
+			pick = pick_lod(bytes + sub, n_levels, dist);
+			/*
+			 * LOD 0 starts at the documented header.  A later
+			 * LOD is the next header after that vertex block.
+			 * The gap is a prop record, not a fixed 4-byte
+			 * word.  Walk to the picked header and draw it.
+			 */
+			lod_at = sub + 56 + (gsize)n_levels * 4 + 40;
+			level_i = 0;
+			while (level_i < pick) {
+				gsize next;
+
+				next = next_lod_at(bytes, size, lod_at);
+				if (next == 0) {
+					break;
+				}
+				lod_at = next;
+				level_i++;
+			}
+			if (lod_at != 0 && chunk_in_range(size, lod_at, 16)) {
+				if (draw_lod(
+					self,
+					bytes + lod_at,
+					size - lod_at,
+					ox,
+					oy,
+					oz,
+					scale,
+					use_skin,
+					lift,
+					seat,
+					rot
+				)) {
+					drew = TRUE;
+					/*
+					 * level_i is the header that was reached.
+					 * A walk that stops early still names the
+					 * header that drew, not the one that was
+					 * asked for.
+					 */
+					if (level_i > 0) {
+						self->later_lods++;
+					}
+				}
+			}
+		}
+		g_free(skin);
+		seen++;
+		/*
+		 * The next part is the next SUBM signature after this
+		 * one's last LOD.  A mesh with one part ends the walk.
+		 */
+		next_sub = next_subm_at(bytes, size, sub, n_levels);
+		if (next_sub == 0) {
+			break;
+		}
+		at = next_sub;
+	}
+	if (!drew) {
+		draw_marker(ox, oy, oz, 180, 40, 40);
+	}
+}
+
+static void
+draw_placed(
+	LfxLevel *self,
+	gfloat    eye_x,
+	gfloat    eye_y,
+	gfloat    eye_z,
+	gfloat    radius
+){
+	guint i;
+	gfloat radius2;
+
+	radius2 = radius * radius;
+	if (self->actors != NULL) {
+		for (i = 0; i < self->actors->len; i++) {
+			LfxActor *actor;
+			gfloat dx;
+			gfloat dy;
+			gfloat dz;
+			const guint8 *bytes;
+			gsize size;
+			gchar *file;
+
+			actor = &g_array_index(self->actors, LfxActor, i);
+			dx = actor->x - eye_x;
+			dy = actor->y - eye_y;
+			dz = actor->z - eye_z;
+			if (dx * dx + dy * dy + dz * dz > radius2) {
+				continue;
+			}
+			file = NULL;
+			if (actor->klass != NULL) {
+				file = g_strdup_printf("%s.v3c", actor_mesh_stem(actor->klass));
+			}
+			bytes = NULL;
+			if (file != NULL) {
+				bytes = lfx_level_resolve_member(self, "meshes.vpp", file, &size);
+			}
+			g_free(file);
+			if (bytes == NULL && actor->klass != NULL) {
+				gchar *alt;
+
+				alt = mesh_file_name(actor->klass, "v3m");
+				bytes = lfx_level_resolve_member(self, "meshes.vpp", alt, &size);
+				g_free(alt);
+			}
+			if (bytes != NULL) {
+				draw_v3m_at(self, bytes, size, actor->x, actor->y, actor->z, 1.8f, NULL, 0.0f, 0.0f, NULL, eye_x, eye_y, eye_z);
+			} else {
+				draw_marker(actor->x, actor->y, actor->z, 180, 40, 40);
+			}
+		}
+	}
+	if (self->items != NULL) {
+		guint drawn_items;
+
+		drawn_items = 0;
+		for (i = 0; i < self->items->len && drawn_items < 24; i++) {
+			LfxItem *item;
+			gfloat dx;
+			gfloat dy;
+			gfloat dz;
+			const guint8 *bytes;
+			gsize size;
+
+			item = &g_array_index(self->items, LfxItem, i);
+			if (item->taken) {
+				continue;
+			}
+			dx = item->x - eye_x;
+			dy = item->y - eye_y;
+			dz = item->z - eye_z;
+			if (dx * dx + dy * dy + dz * dz > radius2) {
+				continue;
+			}
+			drawn_items++;
+			bytes = NULL;
+			if (item->mesh_name != NULL) {
+				gchar *v3m;
+
+				bytes = lfx_level_resolve_member(self, "meshes.vpp", item->mesh_name, &size);
+				v3m = g_strdup(item->mesh_name);
+				if (bytes == NULL && strlen(v3m) > 3) {
+					memcpy(v3m + strlen(v3m) - 3, "v3m", 3);
+					bytes = lfx_level_resolve_member(self, "meshes.vpp", v3m, &size);
+				}
+				g_free(v3m);
+			}
+			if (bytes != NULL) {
+				draw_v3m_at(self, bytes, size, item->x, item->y, item->z, 4.0f, NULL, 0.0f, 0.0f, NULL, eye_x, eye_y, eye_z);
+			} else {
+				draw_marker(item->x, item->y, item->z, 40, 180, 60);
+			}
+		}
+	}
+	if (self->clutter != NULL) {
+		guint drawn_clutter;
+
+		drawn_clutter = 0;
+		for (i = 0; i < self->clutter->len && drawn_clutter < 24; i++) {
+			LfxClutter *clutter;
+			gfloat dx;
+			gfloat dy;
+			gfloat dz;
+			const guint8 *bytes;
+			gsize size;
+
+			clutter = &g_array_index(self->clutter, LfxClutter, i);
+			dx = clutter->x - eye_x;
+			dy = clutter->y - eye_y;
+			dz = clutter->z - eye_z;
+			if (dx * dx + dy * dy + dz * dz > radius2) {
+				continue;
+			}
+			drawn_clutter++;
+			bytes = NULL;
+			if (clutter->mesh_name != NULL) {
+				bytes = lfx_level_resolve_member(self, "meshes.vpp", clutter->mesh_name, &size);
+			if (bytes == NULL && g_str_has_suffix(clutter->mesh_name, ".V3D")) {
+				gchar *v3m;
+
+				v3m = g_strdup(clutter->mesh_name);
+				memcpy(v3m + strlen(v3m) - 3, "v3m", 3);
+				bytes = lfx_level_resolve_member(self, "meshes.vpp", v3m, &size);
+				g_free(v3m);
+			}
+			}
+			if (bytes != NULL) {
+				/*
+				 * The stored point is the mesh origin.  The nine
+				 * floats are rows in order 2, 3, 1, and place_point
+				 * puts authored Y on row 0.  The SUBM offset is
+				 * zero.  $Light Offset moves the glare, not the
+				 * mesh.  Vertices are already in metres.
+				 */
+				{
+					draw_v3m_at(
+						self,
+						bytes,
+						size,
+						clutter->x,
+						clutter->y,
+						clutter->z,
+						1.0f,
+						clutter->skin,
+						0.0f,
+						0.0f,
+						clutter->rot,
+						eye_x,
+						eye_y,
+						eye_z
+					);
+				}
+			} else {
+				draw_marker(clutter->x, clutter->y, clutter->z, 40, 80, 180);
+			}
+		}
+	}
+	(void)eye_y;
 }
 
 static void rebuild_mesh_from_collision(LfxLevel *self);
@@ -6676,32 +10305,50 @@ lfx_level_subtract_sphere(
 		}
 	}
 	kept = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
-	removed = 0;
-	r2 = radius * radius;
-	for (i = 0; i + 2 < self->collision->len; i += 3) {
-		LfxVec3 *tri;
-		gfloat cx;
-		gfloat cy;
-		gfloat cz;
-		gfloat dx;
-		gfloat dy;
-		gfloat dz;
+	{
+		GArray *kept_paint;
 
-		tri = &g_array_index(self->collision, LfxVec3, i);
-		cx = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
-		cy = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
-		cz = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
-		dx = cx - x;
-		dy = cy - y;
-		dz = cz - z;
-		if (dx * dx + dy * dy + dz * dz <= r2) {
-			removed++;
-			continue;
+		kept_paint = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
+		removed = 0;
+		r2 = radius * radius;
+		for (i = 0; i + 2 < self->collision->len; i += 3) {
+			LfxVec3 *tri;
+			gfloat cx;
+			gfloat cy;
+			gfloat cz;
+			gfloat dx;
+			gfloat dy;
+			gfloat dz;
+			LfxFacePaint paint;
+
+			tri = &g_array_index(self->collision, LfxVec3, i);
+			cx = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
+			cy = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
+			cz = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
+			dx = cx - x;
+			dy = cy - y;
+			dz = cz - z;
+			if (self->paints != NULL && i / 3 < self->paints->len) {
+				paint = g_array_index(self->paints, LfxFacePaint, i / 3);
+			} else {
+				memset(&paint, 0, sizeof(paint));
+				paint.tex = -1;
+				paint.lm = -1;
+			}
+			if (dx * dx + dy * dy + dz * dz <= r2) {
+				removed++;
+				continue;
+			}
+			g_array_append_vals(kept, tri, 3);
+			g_array_append_val(kept_paint, paint);
 		}
-		g_array_append_vals(kept, tri, 3);
+		g_array_unref(self->collision);
+		self->collision = kept;
+		if (self->paints != NULL) {
+			g_array_unref(self->paints);
+		}
+		self->paints = kept_paint;
 	}
-	g_array_unref(self->collision);
-	self->collision = kept;
 	g_clear_object(&self->nav);
 	if (self->floor_centres != NULL) {
 		g_array_unref(self->floor_centres);
@@ -6789,6 +10436,10 @@ subtract_shallow(
 		return 0;
 	}
 	kept = NULL;
+	{
+		GArray *kept_paint;
+
+		kept_paint = NULL;
 	removed = 0;
 	r2 = radius * radius;
 	for (i = 0; i + 2 < self->collision->len; i += 3) {
@@ -6800,8 +10451,10 @@ subtract_shallow(
 		gfloat dy;
 		gfloat dz;
 		gboolean cut;
+		LfxFacePaint paint;
 
 		tri = &g_array_index(self->collision, LfxVec3, i);
+		paint = paint_at(self, i / 3);
 		/*
 		 * A floor triangle in the box is the ground the walk
 		 * still needs.  Only a wall is the panel.
@@ -6809,6 +10462,7 @@ subtract_shallow(
 		if (triangle_is_floor(tri)) {
 			if (kept != NULL) {
 				g_array_append_vals(kept, tri, 3);
+				g_array_append_val(kept_paint, paint);
 			}
 			continue;
 		}
@@ -6835,23 +10489,39 @@ subtract_shallow(
 			continue;
 		}
 		if (kept == NULL) {
+			guint prior;
+
 			kept = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
+			kept_paint = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
+			for (prior = 0; prior < i / 3; prior++) {
+				LfxFacePaint earlier;
+
+				earlier = paint_at(self, prior);
+				g_array_append_val(kept_paint, earlier);
+			}
 			if (i > 0) {
 				g_array_append_vals(kept, self->collision->data, i);
 			}
 		}
 		if (kept != NULL) {
 			g_array_append_vals(kept, tri, 3);
+			g_array_append_val(kept_paint, paint);
 		}
 	}
 	if (removed == 0) {
 		if (kept != NULL) {
 			g_array_unref(kept);
+			g_array_unref(kept_paint);
 		}
 		return 0;
 	}
 	g_array_unref(self->collision);
 	self->collision = kept;
+	if (self->paints != NULL) {
+		g_array_unref(self->paints);
+	}
+	self->paints = kept_paint;
+	}
 	g_clear_object(&self->nav);
 	if (self->floor_centres != NULL) {
 		g_array_unref(self->floor_centres);
@@ -6873,8 +10543,10 @@ static void
 rebuild_mesh_from_collision(LfxLevel *self)
 {
 	guint i;
+	GArray *kept_paint;
 
 	self->n_triangles = self->collision->len / 3;
+	kept_paint = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
 	if (self->mesh != NULL) {
 		lrg_mesh_data_free(self->mesh);
 	}
@@ -6885,13 +10557,36 @@ rebuild_mesh_from_collision(LfxLevel *self)
 		guint ia;
 		guint ib;
 		guint ic;
+		LfxFacePaint paint;
+		gfloat uv[2];
 
 		tri = &g_array_index(self->collision, LfxVec3, i);
+		if (self->paints != NULL && i / 3 < self->paints->len) {
+			paint = g_array_index(self->paints, LfxFacePaint, i / 3);
+		} else {
+			memset(&paint, 0, sizeof(paint));
+			paint.tex = -1;
+			paint.lm = -1;
+		}
 		ia = lrg_mesh_data_add_vertex(self->mesh, tri[0].x, tri[0].y, tri[0].z);
 		ib = lrg_mesh_data_add_vertex(self->mesh, tri[1].x, tri[1].y, tri[1].z);
 		ic = lrg_mesh_data_add_vertex(self->mesh, tri[2].x, tri[2].y, tri[2].z);
+		uv[0] = paint.uv[0];
+		uv[1] = paint.uv[1];
+		lrg_mesh_data_set_vertex(self->mesh, LRG_MESH_ATTRIBUTE_UV, ia, uv);
+		uv[0] = paint.uv[2];
+		uv[1] = paint.uv[3];
+		lrg_mesh_data_set_vertex(self->mesh, LRG_MESH_ATTRIBUTE_UV, ib, uv);
+		uv[0] = paint.uv[4];
+		uv[1] = paint.uv[5];
+		lrg_mesh_data_set_vertex(self->mesh, LRG_MESH_ATTRIBUTE_UV, ic, uv);
 		lrg_mesh_data_add_triangle(self->mesh, ia, ib, ic);
+		g_array_append_val(kept_paint, paint);
 	}
+	if (self->paints != NULL) {
+		g_array_unref(self->paints);
+	}
+	self->paints = kept_paint;
 	g_clear_object(&self->collision_mesh);
 }
 

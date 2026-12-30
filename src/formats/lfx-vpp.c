@@ -16,11 +16,17 @@ typedef struct {
 } LfxVppEntry;
 
 struct _LfxVpp {
-	GObject   parent_instance;
-	gchar    *path;
-	guint8   *bytes;
-	gsize     length;
-	GArray   *entries;
+	GObject     parent_instance;
+	gchar      *path;
+	guint8     *bytes;
+	gsize       length;
+	GArray     *entries;
+	/*
+	 * Lowercased member name to directory index.  Built on the
+	 * first find.  A linear scan of a few thousand names is what
+	 * made New Game pause once per texture.
+	 */
+	GHashTable *by_name;
 };
 
 G_DEFINE_FINAL_TYPE(LfxVpp, lfx_vpp, G_TYPE_OBJECT)
@@ -40,6 +46,9 @@ lfx_vpp_finalize(GObject *object)
 	}
 	g_free(self->bytes);
 	g_free(self->path);
+	if (self->by_name != NULL) {
+		g_hash_table_unref(self->by_name);
+	}
 	G_OBJECT_CLASS(lfx_vpp_parent_class)->finalize(object);
 }
 
@@ -56,6 +65,7 @@ lfx_vpp_init(LfxVpp *self)
 	self->bytes = NULL;
 	self->length = 0;
 	self->entries = NULL;
+	self->by_name = NULL;
 }
 
 static guint32
@@ -79,8 +89,8 @@ align_up(gsize value)
 	return (value + (LFX_VPP_ALIGNMENT - 1)) & ~((gsize)LFX_VPP_ALIGNMENT - 1);
 }
 
-LfxVpp *
-lfx_vpp_open(
+static LfxVpp *
+lfx_vpp_open_file(
 	const gchar *path,
 	GError     **error
 ){
@@ -231,6 +241,141 @@ lfx_vpp_open(
 	return g_steal_pointer(&self);
 }
 
+static GMutex cache_lock;
+static GCond cache_cond;
+static GHashTable *pack_cache;
+static GOnce cache_once = G_ONCE_INIT;
+static gint preload_started;
+static gint preload_done;
+
+static void
+cache_value_free(gpointer data)
+{
+	/*
+	 * NULL is the in-progress marker.  g_object_unref on that
+	 * marker aborts.  A finished pack is a real object.
+	 */
+	if (data != NULL) {
+		g_object_unref(data);
+	}
+}
+
+static gpointer
+cache_init(gpointer unused)
+{
+	(void)unused;
+	g_mutex_init(&cache_lock);
+	g_cond_init(&cache_cond);
+	pack_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, cache_value_free);
+	return NULL;
+}
+
+/*
+ * The menu presents while a thread reads every pack once.  A later
+ * open of the same path is a ref of that object, not another read
+ * of maps1.vpp.  The lock is not held across the read, so the menu
+ * frame can open ui.vpp while the thread reads a maps pack.
+ */
+LfxVpp *
+lfx_vpp_open(
+	const gchar *path,
+	GError     **error
+){
+	LfxVpp *found;
+	LfxVpp *loaded;
+
+	g_return_val_if_fail(path != NULL, NULL);
+	g_once(&cache_once, cache_init, NULL);
+	g_mutex_lock(&cache_lock);
+	if (g_hash_table_contains(pack_cache, path)) {
+		while (g_hash_table_lookup(pack_cache, path) == NULL
+			&& g_hash_table_contains(pack_cache, path)) {
+			g_cond_wait(&cache_cond, &cache_lock);
+		}
+		found = g_hash_table_lookup(pack_cache, path);
+		if (found != NULL) {
+			g_object_ref(found);
+			g_mutex_unlock(&cache_lock);
+			return found;
+		}
+	}
+	/*
+	 * A second opener of the same path waits.  Publishing a pack
+	 * that is still being read would let a find walk a half-built
+	 * directory.  NULL means the read is in progress.
+	 */
+	g_hash_table_insert(pack_cache, g_strdup(path), NULL);
+	g_mutex_unlock(&cache_lock);
+	loaded = lfx_vpp_open_file(path, error);
+	g_mutex_lock(&cache_lock);
+	if (loaded == NULL) {
+		g_hash_table_remove(pack_cache, path);
+	} else {
+		g_hash_table_insert(pack_cache, g_strdup(path), g_object_ref(loaded));
+	}
+	g_cond_broadcast(&cache_cond);
+	g_mutex_unlock(&cache_lock);
+	return loaded;
+}
+
+static gpointer
+preload_thread(gpointer data)
+{
+	gchar *dir;
+	GDir *listing;
+	const gchar *name;
+
+	dir = data;
+	listing = g_dir_open(dir, 0, NULL);
+	if (listing != NULL) {
+		while ((name = g_dir_read_name(listing)) != NULL) {
+			gchar *path;
+			LfxVpp *pack;
+
+			if (!g_str_has_suffix(name, ".vpp") && !g_str_has_suffix(name, ".VPP")) {
+				continue;
+			}
+			path = g_build_filename(dir, name, NULL);
+			pack = lfx_vpp_open(path, NULL);
+			g_clear_object(&pack);
+			g_free(path);
+		}
+		g_dir_close(listing);
+	}
+	g_free(dir);
+	g_atomic_int_set(&preload_done, 1);
+	return NULL;
+}
+
+void
+lfx_vpp_preload_dir(const gchar *dir)
+{
+	GThread *thread;
+	GError *error;
+
+	if (dir == NULL || dir[0] == '\0') {
+		g_atomic_int_set(&preload_done, 1);
+		return;
+	}
+	if (!g_atomic_int_compare_and_exchange(&preload_started, 0, 1)) {
+		return;
+	}
+	error = NULL;
+	thread = g_thread_try_new("lfx-vpp", preload_thread, g_strdup(dir), &error);
+	if (thread == NULL) {
+		g_clear_error(&error);
+		g_atomic_int_set(&preload_done, 1);
+		return;
+	}
+	g_thread_unref(thread);
+}
+
+gboolean
+lfx_vpp_preload_done(void)
+{
+	return g_atomic_int_get(&preload_done) != 0;
+}
+
 gint
 lfx_vpp_get_n_files(LfxVpp *self)
 {
@@ -255,19 +400,38 @@ lfx_vpp_find(
 	LfxVpp      *self,
 	const gchar *name
 ){
-	guint i;
+	gchar *key;
+	gpointer found;
 
 	g_return_val_if_fail(LFX_IS_VPP(self), -1);
 	g_return_val_if_fail(name != NULL, -1);
-	for (i = 0; i < self->entries->len; i++) {
-		if (g_ascii_strcasecmp(
-			g_array_index(self->entries, LfxVppEntry, i).name,
-			name
-		) == 0) {
-			return (gint)i;
+	/*
+	 * The directory is a few thousand 60-byte names.  A miss used
+	 * to walk all of them, and a texture load misses most packs.
+	 * The table is built once and kept for the life of the pack.
+	 */
+	if (self->by_name == NULL) {
+		guint i;
+
+		self->by_name = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+		for (i = 0; i < self->entries->len; i++) {
+			gchar *lower;
+
+			lower = g_ascii_strdown(g_array_index(self->entries, LfxVppEntry, i).name, -1);
+			if (g_hash_table_lookup(self->by_name, lower) == NULL) {
+				g_hash_table_insert(self->by_name, lower, GINT_TO_POINTER((gint)i + 1));
+			} else {
+				g_free(lower);
+			}
 		}
 	}
-	return -1;
+	key = g_ascii_strdown(name, -1);
+	found = g_hash_table_lookup(self->by_name, key);
+	g_free(key);
+	if (found == NULL) {
+		return -1;
+	}
+	return GPOINTER_TO_INT(found) - 1;
 }
 
 const guint8 *

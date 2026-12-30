@@ -63,6 +63,20 @@ typedef enum {
 	LFX_MOVE_JUMP = 1 << 5
 } LfxMove;
 
+/**
+ * LfxDifficulty:
+ * @LFX_DIFFICULTY_EASY: incoming hits at half
+ * @LFX_DIFFICULTY_MEDIUM: incoming hits as stored
+ * @LFX_DIFFICULTY_HARD: incoming hits at one and a half
+ *
+ * The page New Game opens before L1S1.  Medium is the default row.
+ */
+typedef enum {
+	LFX_DIFFICULTY_EASY = 0,
+	LFX_DIFFICULTY_MEDIUM = 1,
+	LFX_DIFFICULTY_HARD = 2
+} LfxDifficulty;
+
 GType
 lfx_install_source_get_type(void);
 

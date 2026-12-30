@@ -138,6 +138,18 @@ gboolean
 lfx_level_from_install(LfxLevel *self);
 
 /**
+ * lfx_level_install_root:
+ * @self: an #LfxLevel
+ *
+ * The install directory bound by #lfx_level_bind_install.  A level
+ * that was not loaded from a pack has none.
+ *
+ * Returns: (transfer none) (nullable): the install directory
+ */
+const gchar *
+lfx_level_install_root(LfxLevel *self);
+
+/**
  * lfx_level_set_hardness:
  * @self: an #LfxLevel
  * @hardness: 0 cuts, 100 does not
@@ -489,6 +501,22 @@ lfx_level_item_at(
  */
 const gchar *
 lfx_level_item_kind(
+	LfxLevel *self,
+	guint     index
+);
+
+/**
+ * lfx_level_item_mesh:
+ * @self: an #LfxLevel
+ * @index: a pickup index
+ *
+ * The model file `items.tbl` names for that class, after
+ * #lfx_level_bind_install.  The bytes stay in `meshes.vpp`.
+ *
+ * Returns: (transfer none) (nullable): the model file name
+ */
+const gchar *
+lfx_level_item_mesh(
 	LfxLevel *self,
 	guint     index
 );
@@ -1267,6 +1295,47 @@ guint
 lfx_level_get_n_triangles(LfxLevel *self);
 
 /**
+ * lfx_level_get_n_lamps:
+ * @self: an #LfxLevel
+ *
+ * Lamps from section 0x300 that are enabled and whose initial state
+ * is on.  The draw adds their colour on top of the lightmap.
+ *
+ * Returns: the number of lamps that contribute at draw time
+ */
+guint
+lfx_level_get_n_lamps(LfxLevel *self);
+
+/**
+ * lfx_level_get_lamp:
+ * @self: an #LfxLevel
+ * @index: a lamp from #lfx_level_get_n_lamps
+ * @x: (out) (optional): world X
+ * @y: (out) (optional): world Y
+ * @z: (out) (optional): world Z
+ * @range: (out) (optional): falloff distance in metres
+ * @r: (out) (optional): red
+ * @g: (out) (optional): green
+ * @b: (out) (optional): blue
+ *
+ * One enabled lamp whose initial state is on.
+ *
+ * Returns: %FALSE when the index is past the lamp list
+ */
+gboolean
+lfx_level_get_lamp(
+	LfxLevel *self,
+	guint     index,
+	gfloat   *x,
+	gfloat   *y,
+	gfloat   *z,
+	gfloat   *range,
+	guint8   *r,
+	guint8   *g,
+	guint8   *b
+);
+
+/**
  * lfx_level_collision_triangle:
  * @self: an #LfxLevel
  * @index: a triangle in the collision soup
@@ -1300,6 +1369,306 @@ lfx_level_collision_triangle(
 );
 
 /**
+ * lfx_level_get_n_textures:
+ * @self: an #LfxLevel
+ *
+ * Returns: texture names stored in the static geometry section
+ */
+guint
+lfx_level_get_n_textures(LfxLevel *self);
+
+/**
+ * lfx_level_get_texture_name:
+ * @self: an #LfxLevel
+ * @index: an index from #lfx_level_get_n_textures
+ *
+ * Returns: (transfer none) (nullable): the name the face stores
+ */
+const gchar *
+lfx_level_get_texture_name(
+	LfxLevel *self,
+	guint     index
+);
+
+/**
+ * lfx_level_bind_install:
+ * @self: an #LfxLevel
+ * @install: the detected install
+ *
+ * Remembers the install root so a later sample can open `maps*.vpp`
+ * and `meshes.vpp` without copying those members into the tree.
+ * Clutter class names are matched to model file names in `clutter.tbl`.
+ */
+void
+lfx_level_bind_install(
+	LfxLevel   *self,
+	LfxInstall *install
+);
+
+/**
+ * lfx_level_face_texture:
+ * @self: an #LfxLevel
+ * @triangle: a visible triangle index
+ * @name: (out) (transfer none) (optional): texture name, or %NULL
+ * @u0: (out) (optional): first vertex U
+ * @v0: (out) (optional): first vertex V
+ * @u1: (out) (optional): second vertex U
+ * @v1: (out) (optional): second vertex V
+ * @u2: (out) (optional): third vertex U
+ * @v2: (out) (optional): third vertex V
+ *
+ * The coordinates are the ones stored on that face.  A portal that
+ * was not drawn has no entry.
+ *
+ * Returns: %FALSE when @triangle is past the drawn mesh
+ */
+gboolean
+lfx_level_face_texture(
+	LfxLevel     *self,
+	guint         triangle,
+	const gchar **name,
+	gfloat       *u0,
+	gfloat       *v0,
+	gfloat       *u1,
+	gfloat       *v1,
+	gfloat       *u2,
+	gfloat       *v2
+);
+
+/**
+ * lfx_level_face_lightmap:
+ * @self: an #LfxLevel
+ * @triangle: a visible triangle index
+ * @u0: (out) (optional): first vertex lightmap U
+ * @v0: (out) (optional): first vertex lightmap V
+ * @u1: (out) (optional): second vertex lightmap U
+ * @v1: (out) (optional): second vertex lightmap V
+ * @u2: (out) (optional): third vertex lightmap U
+ * @v2: (out) (optional): third vertex lightmap V
+ *
+ * The lightmap coordinates stored on that face.  A face with no
+ * lightmap returns %FALSE and does not write the outputs.
+ *
+ * Returns: %TRUE when the face has a lightmap
+ */
+gboolean
+lfx_level_face_lightmap(
+	LfxLevel *self,
+	guint     triangle,
+	gfloat   *u0,
+	gfloat   *v0,
+	gfloat   *u1,
+	gfloat   *v1,
+	gfloat   *u2,
+	gfloat   *v2
+);
+
+/**
+ * lfx_level_sample_lightmap:
+ * @self: an #LfxLevel
+ * @triangle: a visible triangle index
+ * @u: lightmap U
+ * @v: lightmap V
+ * @r: (out): lightmap red, 255 when the face has none
+ * @g: (out): lightmap green
+ * @b: (out): lightmap blue
+ *
+ * Nearest lightmap texel at the wrapped coordinate.  The draw path
+ * multiplies the member texel by this value and divides by 255.
+ *
+ * Returns: %FALSE when @triangle is past the drawn mesh
+ */
+gboolean
+lfx_level_sample_lightmap(
+	LfxLevel *self,
+	guint     triangle,
+	gfloat    u,
+	gfloat    v,
+	guint8   *r,
+	guint8   *g,
+	guint8   *b
+);
+
+/**
+ * lfx_level_sample_face:
+ * @self: an #LfxLevel
+ * @triangle: a visible triangle index
+ * @u: texture U, in the face's stored space
+ * @v: texture V
+ * @r: (out): red after the lightmap
+ * @g: (out): green after the lightmap
+ * @b: (out): blue after the lightmap
+ *
+ * Opens the install member named by that face and samples one texel.
+ * Passing 0,0 samples the face UV centroid and multiplies by the
+ * lightmap UV centroid.  Any other UV is the member texel only.
+ * The draw path applies the cell lightmap itself.  Each modulated
+ * channel is `(texel * lightmap) / 255`.  The member bytes stay in
+ * the pack.
+ *
+ * Returns: %FALSE when the face has no resolvable member
+ */
+gboolean
+lfx_level_sample_face(
+	LfxLevel *self,
+	guint     triangle,
+	gfloat    u,
+	gfloat    v,
+	guint8   *r,
+	guint8   *g,
+	guint8   *b
+);
+
+/**
+ * lfx_level_actor_pose:
+ * @self: an #LfxLevel
+ * @index: a placed character
+ * @klass: (out) (transfer none) (optional): class name
+ * @x: (out) (optional): world X
+ * @y: (out) (optional): world Y
+ * @z: (out) (optional): world Z
+ *
+ * The pose the entity section stored.  The class name is the key a
+ * caller uses to open that character's mesh in `meshes.vpp`.
+ *
+ * Returns: %FALSE when the index is past the placed cast
+ */
+gboolean
+lfx_level_actor_pose(
+	LfxLevel     *self,
+	guint         index,
+	const gchar **klass,
+	gfloat       *x,
+	gfloat       *y,
+	gfloat       *z
+);
+
+/**
+ * lfx_level_resolve_member:
+ * @self: an #LfxLevel
+ * @pack_name: a pack file in the bound install, such as `meshes.vpp`
+ * @member: a member name
+ * @size: (out) (optional): byte length
+ *
+ * Returns: (transfer none) (nullable): the member bytes, valid until
+ *   the next resolve on this level
+ */
+const guint8 *
+lfx_level_resolve_member(
+	LfxLevel     *self,
+	const gchar  *pack_name,
+	const gchar  *member,
+	gsize        *size
+);
+
+/**
+ * lfx_level_get_n_clutter:
+ * @self: an #LfxLevel
+ *
+ * Returns: placed clutter objects
+ */
+guint
+lfx_level_get_n_clutter(LfxLevel *self);
+
+/**
+ * lfx_level_clutter_at:
+ * @self: an #LfxLevel
+ * @index: a clutter index
+ * @klass: (out) (transfer none) (optional): class name
+ * @mesh: (out) (transfer none) (optional): model file from the table
+ * @x: (out) (optional): world X
+ * @y: (out) (optional): world Y
+ * @z: (out) (optional): world Z
+ *
+ * @mesh is filled after #lfx_level_bind_install.  The model bytes stay
+ * in `meshes.vpp`.
+ *
+ * Returns: %FALSE when the index is past the clutter list
+ */
+gboolean
+lfx_level_clutter_at(
+	LfxLevel     *self,
+	guint         index,
+	const gchar **klass,
+	const gchar **mesh,
+	gfloat       *x,
+	gfloat       *y,
+	gfloat       *z
+);
+
+/**
+ * lfx_level_clutter_skin:
+ * @self: an #LfxLevel
+ * @index: a clutter index
+ *
+ * The skin the nearby draw binds for this clutter.  A label such as
+ * Yellowish is rewritten to the bitmap named in the class row of
+ * clutter.tbl when the install is bound.  A label that is already a
+ * bitmap name is unchanged.
+ *
+ * Returns: (transfer none) (nullable): the skin member name
+ */
+const gchar *
+lfx_level_clutter_skin(
+	LfxLevel *self,
+	guint     index
+);
+
+/**
+ * lfx_level_clutter_facing:
+ * @self: an #LfxLevel
+ * @index: a clutter index
+ * @x: (out) (optional): facing X, column 0 of the stored matrix
+ * @y: (out) (optional): facing Y
+ * @z: (out) (optional): facing Z
+ *
+ * Column 0 of the orientation the clutter record stored.  The nearby
+ * draw turns the mesh by the whole matrix.  A lamp whose file column
+ * 0 is near zero still has its turn in a later column.  The nearby
+ * draw keeps clutter vertices at the mesh's own metre scale.
+ *
+ * Returns: %FALSE when the index is past the clutter list
+ */
+gboolean
+lfx_level_clutter_facing(
+	LfxLevel *self,
+	guint     index,
+	gfloat   *x,
+	gfloat   *y,
+	gfloat   *z
+);
+
+/**
+ * lfx_level_clutter_matrix:
+ * @self: an #LfxLevel
+ * @index: a clutter index
+ * @rot: (out) (array fixed-size=9): the nine stored floats
+ *
+ * The orientation the clutter record stored, in file order.  The nine
+ * floats are three rows stored in order 2, 3, 1.  Row 0 is up.  The
+ * nearby draw puts authored mesh Y on that row.
+ *
+ * Returns: %FALSE when the index is past the clutter list
+ */
+gboolean
+lfx_level_clutter_matrix(
+	LfxLevel *self,
+	guint     index,
+	gfloat    rot[9]
+);
+
+/**
+ * lfx_level_upload_decoded:
+ * @self: an #LfxLevel
+ *
+ * Uploads every bitmap already decoded from the install packs.
+ * Needs a graphics context.  The nearby draw then binds those ids
+ * instead of uploading one member at a time.
+ */
+void
+lfx_level_upload_decoded(LfxLevel *self);
+
+/**
  * lfx_level_draw_nearby:
  * @self: an #LfxLevel
  * @x: world X of the eye
@@ -1320,6 +1689,111 @@ lfx_level_draw_nearby(
 	gfloat    y,
 	gfloat    z,
 	gfloat    radius
+);
+
+/**
+ * lfx_level_get_later_lods:
+ * @self: an #LfxLevel
+ *
+ * How many LOD headers past the first one emitted triangles on the
+ * last #lfx_level_draw_nearby.  A mesh with one LOD does not add to
+ * this count.  Zero before the first draw.
+ *
+ * Returns: later LOD emits from the last nearby draw
+ */
+guint
+lfx_level_get_later_lods(LfxLevel *self);
+
+/**
+ * lfx_level_get_n_bound_skins:
+ * @self: an #LfxLevel
+ *
+ * How many chunk binds the last #lfx_level_draw_nearby recorded.
+ * Zero before the first draw.  Each emitted chunk adds one name,
+ * in the order the nearby draw walked them.
+ *
+ * Returns: binds from the last nearby draw
+ */
+guint
+lfx_level_get_n_bound_skins(LfxLevel *self);
+
+/**
+ * lfx_level_get_bound_skin:
+ * @self: an #LfxLevel
+ * @index: a bind from the last nearby draw
+ *
+ * The bitmap name that draw bound for that chunk.  The string is
+ * owned by the level and is valid until the next nearby draw.
+ * An empty clutter skin records the chunk's own texture record.
+ * A bitmap skin records that override on every chunk of the mesh.
+ *
+ * Returns: (transfer none) (nullable): the bound name, or %NULL
+ */
+const gchar *
+lfx_level_get_bound_skin(
+	LfxLevel *self,
+	guint     index
+);
+
+/**
+ * lfx_level_pick_lod:
+ * @bytes: (array length=size): a V3M or V3C member
+ * @size: byte length of @bytes
+ * @dist: eye distance from the prop, in the level frame
+ *
+ * The LOD the nearby draw would emit for the first SUBM at @dist.
+ * The distance floats before the first LOD header pick it.  LOD 0
+ * is the near mesh.  A mesh with one LOD returns 0.
+ *
+ * Returns: the picked LOD index, or 0 when the member has no table
+ */
+guint
+lfx_level_pick_lod(
+	const guint8 *bytes,
+	gsize         size,
+	gfloat        dist
+);
+
+/**
+ * lfx_level_chunk_texture:
+ * @bytes: (array length=size): a V3M or V3C member
+ * @size: byte length of @bytes
+ * @chunk: a chunk of the LOD the nearby draw picks
+ * @dist: eye distance, the same value #lfx_level_pick_lod uses
+ *
+ * The bitmap the nearby draw binds for that chunk when the level
+ * stored no skin.  The chunk header stores a texture index.  The
+ * texture table after the vertex block is one record per index: a
+ * u8 id and a NUL-terminated name.  A character mesh uses a different
+ * name on each chunk.  A clutter skin that is a bitmap replaces this
+ * name for the whole mesh.  An empty skin does not.
+ *
+ * Returns: (transfer full) (nullable): the bitmap name, or %NULL
+ */
+gchar *
+lfx_level_chunk_texture(
+	const guint8 *bytes,
+	gsize         size,
+	guint         chunk,
+	gfloat        dist
+);
+
+/**
+ * lfx_level_submesh_count:
+ * @bytes: (array length=size): a V3M or V3C member
+ * @size: byte length of @bytes
+ *
+ * How many SUBM parts the nearby draw walks.  The length field is
+ * unused, so the count is the number of SUBM signatures reached by
+ * walking past each part's last LOD.  A member that is not a mesh
+ * returns 0.
+ *
+ * Returns: parts the draw path emits
+ */
+guint
+lfx_level_submesh_count(
+	const guint8 *bytes,
+	gsize         size
 );
 
 /*

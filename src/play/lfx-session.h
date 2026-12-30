@@ -21,6 +21,7 @@
 #define LFX_SESSION_H
 
 #include <glib-object.h>
+#include "lfx-enums.h"
 #include "formats/lfx-level.h"
 
 typedef struct _LfxShell LfxShell;
@@ -243,6 +244,20 @@ void
 lfx_session_damage(
 	LfxSession *self,
 	gfloat      amount
+);
+
+/**
+ * lfx_session_set_difficulty:
+ * @self: an #LfxSession
+ * @difficulty: Easy, Medium, or Hard
+ *
+ * Scales later incoming hits.  Easy is half, Medium is the stored
+ * amount, Hard is one and a half.  A direct level launch stays Medium.
+ */
+void
+lfx_session_set_difficulty(
+	LfxSession   *self,
+	LfxDifficulty difficulty
 );
 
 /**

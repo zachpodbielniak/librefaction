@@ -19,6 +19,7 @@
 #include "install/lfx-install.h"
 #include "install/lfx-install-locator.h"
 #include "formats/lfx-vpp.h"
+#include "formats/lfx-image.h"
 #include "formats/lfx-level.h"
 #include "formats/lfx-campaign.h"
 #include "play/lfx-session.h"

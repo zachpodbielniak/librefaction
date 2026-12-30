@@ -51,6 +51,9 @@ typedef int LfxGlInt;
 #define LFX_GL_FRAMEBUFFER_BINDING LFX_GL_DRAW_FRAMEBUFFER_BINDING
 
 extern void glReadPixels(int x, int y, int width, int height, LfxGlEnum format, LfxGlEnum type, void *pixels);
+extern void rlSetTexture(unsigned int id);
+extern void rlDrawRenderBatchActive(void);
+extern void SetTraceLogLevel(int log_level);
 extern void glPixelStorei(LfxGlEnum pname, int param);
 extern void glGetIntegerv(LfxGlEnum pname, LfxGlInt *data);
 extern void glGenTextures(int n, unsigned int *textures);
@@ -110,6 +113,7 @@ struct _LfxSession {
 	gint                    ran_width;
 	gint                    ran_height;
 	gchar                  *screenshot;
+	gboolean                shot_written;
 	LrgCharacterController *body;
 	gfloat                  feet[3];
 	gfloat                  yaw;
@@ -117,6 +121,7 @@ struct _LfxSession {
 	gboolean                look_ready;
 	gchar                  *shot;
 	gfloat                  health;
+	LfxDifficulty           difficulty;
 	gint                    ammo;
 	gint                    rockets;
 	gint                    weapon;
@@ -233,12 +238,14 @@ lfx_session_init(LfxSession *self)
 	self->ran_width = 0;
 	self->ran_height = 0;
 	self->screenshot = NULL;
+	self->shot_written = FALSE;
 	self->body = NULL;
 	self->shot = NULL;
 	self->yaw = 0.0f;
 	self->pitch = 0.0f;
 	self->look_ready = FALSE;
 	self->health = 100.0f;
+	self->difficulty = LFX_DIFFICULTY_MEDIUM;
 	self->ammo = 30;
 	self->rockets = 4;
 	self->weapon = 0;
@@ -277,6 +284,22 @@ lfx_session_new(LfxLevel *level)
 	g_return_val_if_fail(LFX_IS_LEVEL(level), NULL);
 	self = g_object_new(LFX_TYPE_SESSION, NULL);
 	self->level = g_object_ref(level);
+	/*
+	 * A direct --level launch has no menu, but the HUD still needs
+	 * ui.vpp.  The level already knows the install root.
+	 */
+	if (lfx_level_from_install(level)) {
+		g_autoptr(GError) error = NULL;
+		const gchar *root;
+
+		root = lfx_level_install_root(level);
+		if (root != NULL) {
+			self->install = lfx_install_new(root, LFX_INSTALL_SOURCE_CLI, "level", &error);
+			if (self->install != NULL) {
+				self->shell = lfx_shell_new(self->install);
+			}
+		}
+	}
 	return self;
 }
 
@@ -381,8 +404,446 @@ banner_text(LfxSession *self)
  * display smoke can be inspected without opening the session display.
  * The PNG is the color image; the log line records both ranges.
  */
+static void
+paint_rgba_into_mask(
+	guint8       *dest,
+	gint          dest_w,
+	gint          dest_h,
+	const guint8 *src,
+	gint          src_w,
+	gint          src_h,
+	gint          dest_x,
+	gint          dest_y,
+	gint          box_w,
+	gint          box_h,
+	gboolean      honor_alpha
+){
+	gint y;
+	gint x;
+
+	if (dest == NULL || src == NULL || src_w <= 0 || src_h <= 0 || box_w <= 0 || box_h <= 0) {
+		return;
+	}
+	for (y = 0; y < box_h; y++) {
+		gint dy;
+		gint sy;
+
+		dy = dest_y + y;
+		if (dy < 0 || dy >= dest_h) {
+			continue;
+		}
+		sy = y * src_h / box_h;
+		if (sy >= src_h) {
+			sy = src_h - 1;
+		}
+		for (x = 0; x < box_w; x++) {
+			gint dx;
+			gint sx;
+			const guint8 *texel;
+
+			dx = dest_x + x;
+			if (dx < 0 || dx >= dest_w) {
+				continue;
+			}
+			sx = x * src_w / box_w;
+			if (sx >= src_w) {
+				sx = src_w - 1;
+			}
+			texel = src + ((gsize)sy * (gsize)src_w + (gsize)sx) * 4;
+			/*
+			 * Button members use alpha as a real mask.  The
+			 * title VBM stores the plate with the 1555 high
+			 * bit clear, so honoring that bit drops the logo.
+			 * Weapon icons are a black RGB plate with the
+			 * shape in alpha.  Ink those from the alpha.
+			 */
+			if (honor_alpha && texel[3] < 16) {
+				continue;
+			}
+			if (honor_alpha && texel[0] + texel[1] + texel[2] < 8 && texel[3] > 16) {
+				guint8 ink[4];
+
+				ink[0] = 220;
+				ink[1] = 210;
+				ink[2] = 160;
+				ink[3] = 255;
+				memcpy(dest + ((gsize)dy * (gsize)dest_w + (gsize)dx) * 4, ink, 4);
+				continue;
+			}
+			/*
+			 * The window blends this buffer over the room.  A
+			 * title plate stores the metal with alpha 0.  A
+			 * painted texel is opaque here so the blend shows
+			 * it.  An unpainted texel stays 0 and leaves the room.
+			 */
+			{
+				guint8 ink[4];
+
+				ink[0] = texel[0];
+				ink[1] = texel[1];
+				ink[2] = texel[2];
+				ink[3] = 255;
+				memcpy(dest + ((gsize)dy * (gsize)dest_w + (gsize)dx) * 4, ink, 4);
+			}
+		}
+	}
+}
+
+static void
+paint_rgba_into(
+	guint8       *dest,
+	gint          dest_w,
+	gint          dest_h,
+	const guint8 *src,
+	gint          src_w,
+	gint          src_h,
+	gint          dest_x,
+	gint          dest_y,
+	gint          box_w,
+	gint          box_h
+){
+	paint_rgba_into_mask(dest, dest_w, dest_h, src, src_w, src_h, dest_x, dest_y, box_w, box_h, TRUE);
+}
+
+static void
+composite_menu_art(
+	LfxSession *self,
+	guint8     *rgba,
+	gint        width,
+	gint        height
+){
+	const guint8 *art;
+	gsize art_size;
+	gint aw;
+	gint ah;
+	guint8 *decoded;
+
+	if (self == NULL || self->shell == NULL || self->level != NULL) {
+		return;
+	}
+	if (lfx_shell_get_mode(self->shell) != LFX_SHELL_MENU
+		&& lfx_shell_get_mode(self->shell) != LFX_SHELL_DIFFICULTY
+		&& lfx_shell_get_mode(self->shell) != LFX_SHELL_MULTI
+		&& lfx_shell_get_mode(self->shell) != LFX_SHELL_LOAD) {
+		return;
+	}
+	art = lfx_shell_menu_art(self->shell, "mars_background.tga", &art_size);
+	decoded = art != NULL ? lfx_image_decode_rgba(art, art_size, &aw, &ah, NULL) : NULL;
+	if (decoded != NULL) {
+		paint_rgba_into(rgba, width, height, decoded, aw, ah, 0, 0, width, height);
+		g_free(decoded);
+	}
+	/*
+	 * 1.20 puts the metal plate on the left and the four choices
+	 * in a column that starts under the plate's right edge.  The
+	 * buttons are painted first.  The plate is painted next,
+	 * opaque, because the 1555 high bit is clear on the metal.
+	 * The words are stamped last so they stay readable on the
+	 * part of each bar the plate does not cover.
+	 */
+	{
+		const gchar *labels[5];
+		gchar *owned[5];
+		gint n_rows;
+		gint selected;
+		const guint8 *font;
+		gsize font_size;
+		guint i;
+		gint row_y0;
+		gint row_y;
+		gint row_x;
+		gint row_w;
+		gint row_h;
+		gint stack_h;
+		gint row_step;
+
+		memset(owned, 0, sizeof(owned));
+		n_rows = 5;
+		selected = lfx_shell_get_cursor(self->shell);
+		if (selected < 0) {
+			selected = 0;
+		}
+		if (lfx_shell_get_mode(self->shell) == LFX_SHELL_DIFFICULTY) {
+			n_rows = 3;
+			selected = lfx_shell_get_sub_cursor(self->shell);
+			owned[0] = lfx_shell_menu_label(self->shell, 85);
+			owned[1] = lfx_shell_menu_label(self->shell, 86);
+			owned[2] = lfx_shell_menu_label(self->shell, 87);
+			labels[0] = owned[0] != NULL ? owned[0] : "Easy";
+			labels[1] = owned[1] != NULL ? owned[1] : "Medium";
+			labels[2] = owned[2] != NULL ? owned[2] : "Hard";
+		} else if (lfx_shell_get_mode(self->shell) == LFX_SHELL_MULTI) {
+			n_rows = 2;
+			selected = lfx_shell_get_sub_cursor(self->shell);
+			owned[0] = lfx_shell_menu_label(self->shell, 974);
+			owned[1] = lfx_shell_menu_label(self->shell, 975);
+			labels[0] = owned[0] != NULL ? owned[0] : "Deathmatch";
+			labels[1] = owned[1] != NULL ? owned[1] : "Capture the Flag";
+		} else {
+			owned[0] = lfx_shell_menu_label(self->shell, 42);
+			owned[1] = lfx_shell_menu_label(self->shell, 986);
+			owned[2] = lfx_shell_menu_label(self->shell, 845);
+			owned[3] = lfx_shell_menu_label(self->shell, 48);
+			owned[4] = lfx_shell_menu_label(self->shell, 791);
+			labels[0] = owned[0] != NULL ? owned[0] : "NEW GAME";
+			labels[1] = owned[1] != NULL ? owned[1] : "Load Game";
+			labels[2] = owned[2] != NULL ? owned[2] : "Multiplayer";
+			labels[3] = owned[3] != NULL ? owned[3] : "TRAINING";
+			labels[4] = owned[4] != NULL ? owned[4] : "Quit Red Faction";
+		}
+		if (selected >= n_rows) {
+			selected = 0;
+		}
+		font = lfx_shell_menu_art(self->shell, "rfpc-medium.vf", &font_size);
+		/*
+		 * button.tga is 204x61.  Keep that ratio.  The column
+		 * starts under the plate's right edge.  About a third of
+		 * each bar stays under the metal.  The well and the lamp
+		 * stay on Mars, past that edge.
+		 */
+		row_h = height * 8 / 100;
+		if (row_h < 28) {
+			row_h = 28;
+		}
+		row_w = row_h * 204 / 61;
+		if (row_w > width * 46 / 100) {
+			row_w = width * 46 / 100;
+			row_h = row_w * 61 / 204;
+		}
+		/*
+		 * The plate's right edge lands near 54% of the frame
+		 * (about 690 on 1280).  A bar that starts at 46% has
+		 * its left quarter under that edge.  The black well
+		 * begins near 22% of the bar, past the metal.
+		 */
+		row_x = width * 46 / 100;
+		row_step = height / 36;
+		stack_h = row_h * n_rows + row_step * (n_rows - 1);
+		row_y0 = (height - stack_h) / 2;
+		row_y = row_y0;
+		for (i = 0; i < (guint)n_rows; i++) {
+			const guint8 *button;
+			gsize button_size;
+			guint8 *button_rgba;
+			gint bw;
+			gint bh;
+			const gchar *button_name;
+
+			button_name = (gint)i == selected ? "button_selected.tga" : "button.tga";
+			button = lfx_shell_menu_art(self->shell, button_name, &button_size);
+			button_rgba = button != NULL
+				? lfx_image_decode_rgba(button, button_size, &bw, &bh, NULL)
+				: NULL;
+			if (button_rgba != NULL) {
+				paint_rgba_into(
+					rgba,
+					width,
+					height,
+					button_rgba,
+					bw,
+					bh,
+					row_x,
+					row_y,
+					row_w,
+					row_h
+				);
+				g_free(button_rgba);
+			}
+			row_y += row_h + row_step;
+		}
+		/*
+		 * The plate covers the left of each bar.  Paint it before
+		 * the words so the overlap stays and the stamp is not
+		 * buried under the metal.
+		 */
+		art = lfx_shell_menu_art(self->shell, "main_title.vbm", &art_size);
+		decoded = art != NULL ? lfx_image_decode_rgba(art, art_size, &aw, &ah, NULL) : NULL;
+		if (decoded != NULL && aw > 0) {
+			gint title_w;
+			gint title_h;
+			gint title_x;
+			gint title_y;
+
+			/*
+			 * The decoder already has row 0 at the top.  The plate
+			 * is painted opaque because the 1555 high bit is clear
+			 * on the metal.  The pickaxe and the word stay the
+			 * install texels.
+			 */
+			/*
+			 * Cap the plate so its right edge lands on the left
+			 * quarter of the button column.  A wider plate covers
+			 * the wells.
+			 */
+			title_h = height * 78 / 100;
+			title_w = title_h * aw / ah;
+			if (title_w > width * 54 / 100) {
+				title_w = width * 54 / 100;
+				title_h = title_w * ah / aw;
+			}
+			title_x = 0;
+			title_y = (height - title_h) / 2;
+			paint_rgba_into_mask(
+				rgba,
+				width,
+				height,
+				decoded,
+				aw,
+				ah,
+				title_x,
+				title_y,
+				title_w,
+				title_h,
+				FALSE
+			);
+			g_free(decoded);
+			decoded = NULL;
+		}
+		/*
+		 * Stamp into the well that remains past the plate and
+		 * before the lamp.  The selected row uses the warm ink
+		 * because white disappears on the red fill.
+		 */
+		row_y = row_y0;
+		for (i = 0; i < (guint)n_rows; i++) {
+			gint well;
+			gint text_w;
+			gint text_x;
+			gint text_h_row;
+			gint text_y;
+			guint8 ink_r;
+			guint8 ink_g;
+			guint8 ink_b;
+
+			if ((gint)i == selected) {
+				ink_r = 255;
+				ink_g = 230;
+				ink_b = 180;
+			} else {
+				ink_r = 255;
+				ink_g = 255;
+				ink_b = 255;
+			}
+			/*
+			 * The black well of button.tga starts near 22% of the
+			 * bar and the lamp starts near 90%.  Stamp inside that
+			 * span so the words sit on the well, past the plate.
+			 */
+			well = row_w * 62 / 100;
+			text_h_row = row_h * 10 / 20;
+			if (text_h_row < 10) {
+				text_h_row = 10;
+			}
+			text_w = lfx_image_font_width(font, font_size, labels[i], text_h_row);
+			while (text_w > well && text_h_row > 8) {
+				text_h_row--;
+				text_w = lfx_image_font_width(font, font_size, labels[i], text_h_row);
+			}
+			text_x = row_x + row_w * 26 / 100;
+			if (text_w < well) {
+				text_x += (well - text_w) / 2;
+			}
+			text_y = row_y + (row_h - text_h_row) / 2;
+			lfx_image_blit_font(
+				rgba,
+				width,
+				height,
+				font,
+				font_size,
+				labels[i],
+				text_x,
+				text_y,
+				text_h_row,
+				ink_r,
+				ink_g,
+				ink_b
+			);
+			row_y += row_h + row_step;
+		}
+		for (i = 0; i < 5; i++) {
+			g_free(owned[i]);
+		}
+	}
+}
+
+/*
+ * Health, ammo, and the held-weapon icon, painted from the install
+ * members into the readback.  The camera stamps are a coarse grid of
+ * the same bytes and do not survive as the bitmap.
+ */
+static void
+composite_hud_art(
+	LfxSession *self,
+	guint8     *rgba,
+	gint        width,
+	gint        height
+){
+	const guint8 *frame;
+	gsize frame_size;
+	guint8 *decoded;
+	gint fw;
+	gint fh;
+	gint box;
+
+	/*
+	 * A campaign started from the menu lives on the shell's session.
+	 * That session has the level and the hit points.  The menu
+	 * session has the shell that can open ui.vpp.  Either object is
+	 * enough when the other is missing.
+	 */
+	if (self == NULL || self->level == NULL || self->shell == NULL) {
+		return;
+	}
+	box = height / 9;
+	if (box < 48) {
+		box = 48;
+	}
+	frame = lfx_shell_hud_art(self->shell, (gint)self->health, self->ammo, &frame_size);
+	decoded = frame != NULL ? lfx_image_decode_rgba(frame, frame_size, &fw, &fh, NULL) : NULL;
+	if (decoded != NULL) {
+		paint_rgba_into(rgba, width, height, decoded, fw, fh, 16, height - box - 16, box, box);
+		g_free(decoded);
+	}
+	frame = lfx_shell_hud_ammo_art(self->shell, self->ammo, &frame_size);
+	decoded = frame != NULL ? lfx_image_decode_rgba(frame, frame_size, &fw, &fh, NULL) : NULL;
+	if (decoded != NULL && fw > 0) {
+		gint bar_w;
+		gint bar_h;
+
+		bar_h = box / 2;
+		bar_w = bar_h * fw / fh;
+		paint_rgba_into(
+			rgba, width, height, decoded, fw, fh,
+			16 + box + 12, height - bar_h - 16, bar_w, bar_h
+		);
+		g_free(decoded);
+	}
+	frame = lfx_shell_hud_weapon_art(self->shell, self->weapon_name, &frame_size);
+	decoded = frame != NULL ? lfx_image_decode_rgba(frame, frame_size, &fw, &fh, NULL) : NULL;
+	if (decoded != NULL && fw > 0) {
+		gint icon_h;
+		gint icon_w;
+
+		/*
+		 * The icon member is 24 pixels wide.  Scale it to the
+		 * health badge so the held weapon is visible.
+		 */
+		icon_h = box;
+		icon_w = icon_h * fw / fh;
+		if (icon_w < box / 2) {
+			icon_w = box / 2;
+		}
+		paint_rgba_into(
+			rgba, width, height, decoded, fw, fh,
+			width - icon_w - 24, height - icon_h - 16, icon_w, icon_h
+		);
+		g_free(decoded);
+	}
+}
+
 static gboolean
 export_frame(
+	LfxSession  *self,
 	const gchar *path,
 	gint         width,
 	gint         height,
@@ -428,6 +889,13 @@ export_frame(
 			memcpy(rgba + b, tmp, 4);
 		}
 	}
+
+	/*
+	 * draw_view already wrote the menu and the HUD into this
+	 * framebuffer with the same composite.  Reading the pixels is
+	 * the frame the player sees.  A second composite here would
+	 * paint the plate twice.
+	 */
 
 	image = grl_image_new_from_pixels(
 		width,
@@ -479,6 +947,14 @@ export_frame(
 			g_print("depth %.4f %.4f pixels %u/%u\n", dmin, dmax, drawn, (guint)n);
 		}
 	}
+	/*
+	 * The nearby draw counts LOD headers past the first one that
+	 * emitted triangles.  A start-room shot of a mesh with more
+	 * than one LOD prints a count above zero.
+	 */
+	if (self->level != NULL) {
+		g_print("later-lods %u\n", lfx_level_get_later_lods(self->level));
+	}
 	g_print("screenshot %s %dx%d\n", path, width, height);
 	return TRUE;
 }
@@ -513,18 +989,77 @@ draw_view(
 	 * draw both sides.  An uploaded model of this level covers the
 	 * view on this GL path.
 	 */
-	if (self->shell != NULL && lfx_shell_get_mode(self->shell) == LFX_SHELL_MENU && self->level == NULL) {
-		lfx_shell_paint(self->shell, self->ran_width, self->ran_height);
-	} else if (self->level != NULL) {
+	if (self->level != NULL) {
 		lfx_level_draw_nearby(
 			self->level,
 			self->feet[0],
 			self->feet[1] + EYE_HEIGHT,
 			self->feet[2],
-			12.0f
+			80.0f
 		);
 	}
 	grl_camera3d_end(camera);
+	/*
+	 * The PNG is this same buffer.  The menu is the install plate
+	 * and the four bars.  The HUD is the install health, ammo, and
+	 * weapon members.  A 3D texel grid and a 16-step stamp are not
+	 * that paint.  DrawTexture writes the window, which the owned
+	 * FBO does not see.  This quad is the same batch the room uses,
+	 * so the readback and the window get the same pixels.  A
+	 * transparent texel leaves the room.
+	 */
+	if (self->ran_width > 0 && self->ran_height > 0 && self->shell != NULL) {
+		guint8 *overlay;
+		gsize pixels;
+		guint tex_id;
+
+		pixels = (gsize)self->ran_width * (gsize)self->ran_height;
+		overlay = g_new0(guint8, pixels * 4);
+		composite_menu_art(self, overlay, self->ran_width, self->ran_height);
+		composite_hud_art(self, overlay, self->ran_width, self->ran_height);
+		tex_id = grl_rlgl_load_texture(
+			overlay,
+			self->ran_width,
+			self->ran_height,
+			GRL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8,
+			1
+		);
+		g_free(overlay);
+		if (tex_id != 0) {
+			gfloat w;
+			gfloat h;
+
+			w = (gfloat)self->ran_width;
+			h = (gfloat)self->ran_height;
+			rlDrawRenderBatchActive();
+			grl_rlgl_matrix_mode(GRL_RLGL_PROJECTION);
+			grl_rlgl_push_matrix();
+			grl_rlgl_load_identity();
+			grl_rlgl_ortho(0.0, (double)self->ran_width, (double)self->ran_height, 0.0, -1.0, 1.0);
+			grl_rlgl_matrix_mode(GRL_RLGL_MODELVIEW);
+			grl_rlgl_load_identity();
+			grl_rlgl_disable_depth_test();
+			rlSetTexture(tex_id);
+			grl_rlgl_begin(GRL_RLGL_QUADS);
+			grl_rlgl_color4ub(255, 255, 255, 255);
+			grl_rlgl_tex_coord2f(0.0f, 0.0f);
+			grl_rlgl_vertex2f(0.0f, 0.0f);
+			grl_rlgl_tex_coord2f(1.0f, 0.0f);
+			grl_rlgl_vertex2f(w, 0.0f);
+			grl_rlgl_tex_coord2f(1.0f, 1.0f);
+			grl_rlgl_vertex2f(w, h);
+			grl_rlgl_tex_coord2f(0.0f, 1.0f);
+			grl_rlgl_vertex2f(0.0f, h);
+			grl_rlgl_end();
+			rlSetTexture(0);
+			rlDrawRenderBatchActive();
+			grl_rlgl_enable_depth_test();
+			grl_rlgl_matrix_mode(GRL_RLGL_PROJECTION);
+			grl_rlgl_pop_matrix();
+			grl_rlgl_matrix_mode(GRL_RLGL_MODELVIEW);
+			grl_rlgl_unload_texture(tex_id);
+		}
+	}
 	grl_draw_text(banner, 16, 16, 20, hud);
 	grl_draw_text("+", self->ran_width / 2 - 4, self->ran_height / 2 - 10, 20, hud);
 }
@@ -715,9 +1250,15 @@ lfx_session_prepare(
 
 		lfx_level_get_player_facing(self->level, &fx, &fy, &fz);
 		if (fabsf(fx) + fabsf(fz) > 1e-3f) {
-			/* column 0 of the stored orientation is the facing */
+			/*
+			 * Column 0 is the facing.  A level pitch puts the
+			 * first frame on the ceiling of a low start room.
+			 * The stored column has no pitch, so look a little
+			 * down and the wall in front of the eye is the
+			 * frame.
+			 */
 			self->yaw = atan2f(fx, fz);
-			self->pitch = 0.0f;
+			self->pitch = -0.22f;
 		}
 		(void)fy;
 	}
@@ -1367,15 +1908,36 @@ lfx_session_set_health(
 }
 
 void
+lfx_session_set_difficulty(
+	LfxSession   *self,
+	LfxDifficulty difficulty
+){
+	g_return_if_fail(LFX_IS_SESSION(self));
+	self->difficulty = difficulty;
+}
+
+void
 lfx_session_damage(
 	LfxSession *self,
 	gfloat      amount
 ){
+	gfloat scaled;
+
 	g_return_if_fail(LFX_IS_SESSION(self));
 	if (amount < 0.0f) {
 		amount = 0.0f;
 	}
-	lfx_session_set_health(self, self->health - amount);
+	/*
+	 * Easy halves incoming hits.  Hard adds half again.  Medium
+	 * is the amount the caller passed.  Heal paths do not use this.
+	 */
+	scaled = amount;
+	if (self->difficulty == LFX_DIFFICULTY_EASY) {
+		scaled *= 0.5f;
+	} else if (self->difficulty == LFX_DIFFICULTY_HARD) {
+		scaled *= 1.5f;
+	}
+	lfx_session_set_health(self, self->health - scaled);
 }
 
 gboolean
@@ -3601,6 +4163,12 @@ lfx_session_run(
 	 * requested, a 1x1 window reads the monitor and is closed before
 	 * the real window opens at that size.
 	 */
+	/*
+	 * raylib prints one INFO line per uploaded member.  That is
+	 * the "loading 1 texture at a time" the window shows.  Mute
+	 * it before either window exists.  Warnings still print.
+	 */
+	SetTraceLogLevel(4);
 	if (self->width <= 0 || self->height <= 0) {
 		g_autoptr(LrgGrlWindow) probe = NULL;
 
@@ -3621,11 +4189,85 @@ lfx_session_run(
 	}
 	grl = lrg_grl_window_get_grl_window(window);
 	lrg_window_set_target_fps(LRG_WINDOW(window), 60);
+	/*
+	 * A direct --level launch has a GL context now.  Upload the
+	 * decoded members before the loop so the log is not one
+	 * texture per face inside the first present.
+	 */
+	if (self->level != NULL) {
+		lfx_level_upload_decoded(self->level);
+	}
 	grl_window_disable_cursor(grl);
 	grl_input_set_exit_key(GRL_KEY_ESCAPE);
 
 	if (self->shell != NULL) {
+		const gchar *start_mode;
+
 		lfx_shell_set_size(self->shell, self->ran_width, self->ran_height);
+		/*
+		 * Read the packs on a side thread while the menu presents.
+		 * Enter used to be the first reader, and that pause is
+		 * what closed the window.
+		 */
+		if (self->install != NULL) {
+			lfx_vpp_preload_dir(lfx_install_get_path(self->install));
+		}
+		/*
+		 * New Game from the menu used to load the map inside the
+		 * frame loop.  That hitch is the pause, and a compositor
+		 * that stops presenting closes the window.  Load the named
+		 * mode before the loop so the first present is the room.
+		 * Unset stays the front menu.
+		 */
+		start_mode = g_getenv("LIBREFACTION_START");
+		if (start_mode != NULL && start_mode[0] != '\0') {
+			g_autoptr(GError) start_error = NULL;
+			guint front;
+			guint sub;
+			gboolean started;
+
+			/*
+			 * New Game is front row 0, then Medium (1) into
+			 * L1S1.  Training is front row 3.  Multi is front
+			 * row 2, then Deathmatch (0) or Capture the Flag (1).
+			 */
+			front = 0;
+			sub = 1;
+			if (g_ascii_strcasecmp(start_mode, "training") == 0) {
+				front = 3;
+				sub = 0;
+			} else if (g_ascii_strcasecmp(start_mode, "easy") == 0) {
+				sub = 0;
+			} else if (g_ascii_strcasecmp(start_mode, "hard") == 0) {
+				sub = 2;
+			} else if (g_ascii_strcasecmp(start_mode, "deathmatch") == 0) {
+				front = 2;
+				sub = 0;
+			} else if (g_ascii_strcasecmp(start_mode, "ctf") == 0) {
+				front = 2;
+				sub = 1;
+			}
+			started = lfx_shell_choose_front(self->shell, front, &start_error);
+			g_clear_error(&start_error);
+			if (started && lfx_shell_get_pending_mode(self->shell) == LFX_SHELL_TRAINING) {
+				started = lfx_shell_select(self->shell, 1, &start_error);
+			} else if (started) {
+				started = lfx_shell_choose_sub(self->shell, sub, &start_error);
+			}
+			if (!started) {
+				g_printerr(
+					"start failed: %s\n",
+					start_error != NULL ? start_error->message : "could not start"
+				);
+			} else {
+				LfxSession *play;
+
+				play = loaded_session(self);
+				if (play != NULL && play->level != NULL) {
+					lfx_level_upload_decoded(play->level);
+				}
+			}
+		}
 	} else if (!lfx_session_prepare(self, error)) {
 		return FALSE;
 	}
@@ -3655,6 +4297,7 @@ lfx_session_run(
 			dt = 1.0f / 60.0f;
 		}
 		if (self->shell != NULL) {
+			lfx_shell_apply_script(self->shell, frame);
 			lfx_shell_input(self->shell);
 			if (lfx_shell_wants_quit(self->shell)) {
 				break;
@@ -3683,6 +4326,48 @@ lfx_session_run(
 			(void)lfx_session_frame_loaded(self, dt);
 		}
 		look_vector(play, &look[0], &look[1], &look[2]);
+		/*
+		 * A direct --level launch keeps the shell on the menu, so
+		 * the window session is the one that holds the level.  Its
+		 * feet stay at the origin until the first step.  Stand that
+		 * session at the player start before the shot, or the frame
+		 * is the origin room.  The look stays the stored facing.
+		 */
+		if (play->level != NULL && play->body == NULL && frame == 0) {
+			const gchar *past;
+
+			lfx_session_prepare(play, NULL);
+			/*
+			 * The face bitmaps were decoded when the install
+			 * was bound.  Upload them before the first present
+			 * so the window is not stalling on one texture.
+			 */
+			lfx_level_upload_decoded(play->level);
+			/*
+			 * A proof launch can stand past the player start.
+			 * LIBREFACTION_PROOF_FEET is "x y z" in level metres.
+			 * The look stays the stored facing.  A normal launch
+			 * leaves the variable unset and stands at the start.
+			 */
+			past = g_getenv("LIBREFACTION_PROOF_FEET");
+			if (past != NULL && past[0] != '\0') {
+				gfloat px;
+				gfloat py;
+				gfloat pz;
+				gfloat yaw;
+				gfloat pitch;
+				gint n;
+
+				n = sscanf(past, "%f %f %f %f %f", &px, &py, &pz, &yaw, &pitch);
+				if (n >= 3) {
+					lfx_session_set_feet(play, px, py, pz);
+				}
+				if (n == 5) {
+					lfx_session_set_look(play, yaw, pitch);
+				}
+			}
+			look_vector(play, &look[0], &look[1], &look[2]);
+		}
 
 		grl_camera3d_set_position_xyz(
 			camera,
@@ -3703,7 +4388,8 @@ lfx_session_run(
 		 * this GL path.  The first smoke frame is drawn into an
 		 * offscreen target and that texture is exported instead.
 		 */
-		if (self->screenshot != NULL && frame == 0) {
+		if (self->screenshot != NULL && !self->shot_written
+			&& (frame + 1 >= self->frames || (self->frames <= 1 && frame == 0))) {
 			g_autoptr(GError) shot_error = NULL;
 			guint color_tex;
 			guint depth_tex;
@@ -3790,13 +4476,35 @@ lfx_session_run(
 					grl_rlgl_set_framebuffer_height(self->ran_height);
 					grl_rlgl_enable_depth_test();
 					grl_rlgl_enable_depth_mask();
-					if (self->shell != NULL && lfx_shell_get_mode(self->shell) == LFX_SHELL_MENU) {
+					/*
+					 * The loaded campaign session holds the level.
+					 * The menu session holds the shell that opens
+					 * the packs.  The HUD composite needs both, and
+					 * it runs inside draw_view.
+					 */
+					if (play->shell == NULL && self->shell != NULL) {
+						play->shell = self->shell;
+					}
+					if (self->shell != NULL && play->level == NULL && (
+						lfx_shell_get_mode(self->shell) == LFX_SHELL_MENU
+						|| lfx_shell_get_mode(self->shell) == LFX_SHELL_DIFFICULTY
+						|| lfx_shell_get_mode(self->shell) == LFX_SHELL_MULTI
+						|| lfx_shell_get_mode(self->shell) == LFX_SHELL_LOAD
+					)) {
 						draw_view(window, camera, sky, hud, self, "LIBREFACTION  New Game");
 					} else {
 						draw_view(window, camera, sky, hud, play, banner);
 					}
-					if (!export_frame(self->screenshot, self->ran_width, self->ran_height, &shot_error)) {
+					if (!export_frame(
+						play,
+						self->screenshot,
+						self->ran_width,
+						self->ran_height,
+						&shot_error
+					)) {
 						g_printerr("screenshot failed: %s\n", shot_error->message);
+					} else {
+						self->shot_written = TRUE;
 					}
 					grl_rlgl_disable_framebuffer();
 				}
@@ -3820,13 +4528,74 @@ lfx_session_run(
 			g_autofree gchar *banner = NULL;
 
 			banner = banner_text(play);
-			if (self->shell != NULL && lfx_shell_get_mode(self->shell) == LFX_SHELL_MENU) {
+			if (play->shell == NULL && self->shell != NULL) {
+				play->shell = self->shell;
+			}
+			if (self->shell != NULL && play->level == NULL && (
+				lfx_shell_get_mode(self->shell) == LFX_SHELL_MENU
+				|| lfx_shell_get_mode(self->shell) == LFX_SHELL_DIFFICULTY
+				|| lfx_shell_get_mode(self->shell) == LFX_SHELL_MULTI
+				|| lfx_shell_get_mode(self->shell) == LFX_SHELL_LOAD
+			)) {
 				draw_view(window, camera, sky, hud, self, "menu");
 			} else {
 				draw_view(window, camera, sky, hud, play, banner);
 			}
 		}
 		lrg_window_end_frame(LRG_WINDOW(window));
+		/*
+		 * Enter on Training or Campaign was remembered during
+		 * input.  The frame above has presented.  Load now so
+		 * the compositor is not waiting on the pack read.
+		 */
+		/*
+		 * Enter is pending until the pack thread finishes.  Do
+		 * not consume it early: the load would miss the cache
+		 * and stall the window again.
+		 */
+		if (self->shell != NULL
+			&& lfx_shell_has_pending_start(self->shell)
+			&& lfx_vpp_preload_done()
+			&& lfx_shell_take_pending_start(self->shell)) {
+			g_autoptr(GError) start_error = NULL;
+			gboolean started;
+
+			/*
+			 * Training is a front-page row.  New Game's pending
+			 * start is the difficulty row, then L1S1.
+			 */
+			if (lfx_shell_get_pending_mode(self->shell) == LFX_SHELL_TRAINING) {
+				started = lfx_shell_select(self->shell, 1, &start_error);
+			} else {
+				started = lfx_shell_choose_sub(
+					self->shell,
+					(guint)lfx_shell_get_sub_cursor(self->shell),
+					&start_error
+				);
+			}
+			if (!started) {
+				g_printerr(
+					"start failed: %s\n",
+					start_error != NULL ? start_error->message : "could not start"
+				);
+			} else {
+				LfxSession *started_play;
+
+				started_play = loaded_session(self);
+				if (started_play != NULL && started_play->level != NULL) {
+					lfx_session_set_difficulty(
+						started_play,
+						lfx_shell_get_difficulty(self->shell)
+					);
+					lfx_level_upload_decoded(started_play->level);
+					g_print(
+						"started %s difficulty %d\n",
+						lfx_level_get_file_name(started_play->level),
+						(gint)lfx_shell_get_difficulty(self->shell)
+					);
+				}
+			}
+		}
 		frame++;
 	}
 	return TRUE;

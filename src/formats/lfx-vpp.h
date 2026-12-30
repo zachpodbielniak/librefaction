@@ -49,6 +49,8 @@ G_DECLARE_FINAL_TYPE(LfxVpp, lfx_vpp, LFX, VPP, GObject)
  * @error: (nullable): return location for a #GError
  *
  * Maps @path and checks the signature and the directory bounds.
+ * The first find builds a name index so a later miss does not walk
+ * the directory.
  *
  * Returns: (transfer full) (nullable): the pack, or %NULL on error
  */
@@ -108,6 +110,25 @@ lfx_vpp_get_member(
 	gint    index,
 	gsize  *size
 );
+
+/**
+ * lfx_vpp_preload_dir:
+ * @dir: install directory that holds the `.vpp` packs
+ *
+ * Starts one thread that opens every pack in @dir.  The menu keeps
+ * presenting while that read runs.  A second call does nothing.
+ */
+void
+lfx_vpp_preload_dir(const gchar *dir);
+
+/**
+ * lfx_vpp_preload_done:
+ *
+ * Returns: %TRUE when the preload thread has finished, or was never
+ *   able to start
+ */
+gboolean
+lfx_vpp_preload_done(void);
 
 G_END_DECLS
 

@@ -28,6 +28,7 @@ G_BEGIN_DECLS
  * @LFX_SHELL_MENU: the front menu is showing
  * @LFX_SHELL_CAMPAIGN: single-player campaign
  * @LFX_SHELL_TRAINING: the two training maps
+ * @LFX_SHELL_DIFFICULTY: Easy, Medium, or Hard before the mine
  * @LFX_SHELL_DEATHMATCH: a hosted deathmatch
  * @LFX_SHELL_CTF: a hosted capture-the-flag
  *
@@ -35,10 +36,14 @@ G_BEGIN_DECLS
  */
 typedef enum {
 	LFX_SHELL_MENU = 0,
+	LFX_SHELL_NEW,
+	LFX_SHELL_LOAD,
+	LFX_SHELL_MULTI,
 	LFX_SHELL_CAMPAIGN,
 	LFX_SHELL_TRAINING,
 	LFX_SHELL_DEATHMATCH,
-	LFX_SHELL_CTF
+	LFX_SHELL_CTF,
+	LFX_SHELL_DIFFICULTY
 } LfxShellMode;
 
 #define LFX_TYPE_SHELL (lfx_shell_get_type())
@@ -158,6 +163,18 @@ lfx_shell_select(
 LfxShellMode
 lfx_shell_get_mode(LfxShell *self);
 
+gint
+lfx_shell_get_sub_cursor(LfxShell *self);
+
+/**
+ * lfx_shell_get_difficulty:
+ * @self: an #LfxShell
+ *
+ * The row New Game confirmed.  Medium until that page is confirmed.
+ */
+LfxDifficulty
+lfx_shell_get_difficulty(LfxShell *self);
+
 /**
  * lfx_shell_session:
  * @self: an #LfxShell
@@ -235,11 +252,88 @@ lfx_shell_run(
 void
 lfx_shell_input(LfxShell *self);
 
+/**
+ * lfx_shell_apply_script:
+ * @self: an #LfxShell
+ * @frame: the frame index of the run loop
+ *
+ * Applies one token of =LIBREFACTION_KEYS= for this frame.  Tokens
+ * are comma-separated: =enter=, =down=, =up=.  Enter on a start row
+ * sets the pending start.  A normal launch leaves the variable unset.
+ */
+void
+lfx_shell_apply_script(
+	LfxShell *self,
+	gint      frame
+);
+
+/**
+ * lfx_shell_take_pending_start:
+ * @self: an #LfxShell
+ *
+ * Enter on Training, Campaign, Deathmatch, or Capture the Flag sets
+ * a pending start so the frame can present before the map loads.
+ *
+ * Returns: %TRUE once, then the pending flag is clear
+ */
+gboolean
+lfx_shell_has_pending_start(LfxShell *self);
+
+/**
+ * lfx_shell_get_pending_mode:
+ * @self: an #LfxShell
+ *
+ * The mode Enter asked to start.  Training stays off the visible
+ * mode until the run loop consumes the pending start.
+ */
+LfxShellMode
+lfx_shell_get_pending_mode(LfxShell *self);
+
+gboolean
+lfx_shell_take_pending_start(LfxShell *self);
+
 void
 lfx_shell_pump(
 	LfxShell *self,
 	gpointer  window,
 	gfloat    dt
+);
+
+/**
+ * lfx_shell_choose_front:
+ * @self: an #LfxShell
+ * @index: 0 New, 1 Load, 2 Multi, 3 Quit
+ * @error: (nullable): return location for a #GError
+ *
+ * The painted front page.  New opens Easy, Medium, and Hard, then
+ * loads L1S1.  Training is its own row and loads train01.  Multi
+ * opens Deathmatch and Capture the Flag.  Load stays on the menu
+ * with the Load status.  Quit returns to the front page.
+ *
+ * Returns: %TRUE when the choice was accepted
+ */
+gboolean
+lfx_shell_choose_front(
+	LfxShell *self,
+	guint     index,
+	GError  **error
+);
+
+/**
+ * lfx_shell_choose_sub:
+ * @self: an #LfxShell
+ * @index: 0 Easy or Deathmatch, 1 Medium or Capture the Flag, 2 Hard
+ * @error: (nullable): return location for a #GError
+ *
+ * Starts the highlighted row of the page #lfx_shell_choose_front opened.
+ *
+ * Returns: %TRUE when a mode started
+ */
+gboolean
+lfx_shell_choose_sub(
+	LfxShell *self,
+	guint     index,
+	GError  **error
 );
 
 void
@@ -248,6 +342,111 @@ lfx_shell_paint(
 	gint      width,
 	gint      height
 );
+
+/**
+ * lfx_shell_menu_art:
+ * @self: an #LfxShell
+ * @name: an install member, such as `mars_background.tga`
+ * @size: (out) (optional): byte length
+ *
+ * The bytes the menu draws for that member.  They are the pack
+ * member, not a stand-in.
+ *
+ * Returns: (transfer none) (nullable): the member
+ */
+const guint8 *
+lfx_shell_menu_art(
+	LfxShell    *self,
+	const gchar *name,
+	gsize       *size
+);
+
+/**
+ * lfx_shell_menu_label:
+ * @self: an #LfxShell
+ * @id: a strings.tbl id
+ *
+ * The English line the install stores for that id.  The front menu
+ * uses 845, 986, 114, and 791.
+ *
+ * Returns: (transfer full) (nullable): the English string
+ */
+gchar *
+lfx_shell_menu_label(
+	LfxShell *self,
+	gint      id
+);
+
+/**
+ * lfx_shell_hud_art:
+ * @self: an #LfxShell
+ * @health: hit points, 0 to 100
+ * @ammo: rounds in the held weapon
+ * @size: (out) (optional): byte length of the health frame
+ *
+ * The health frame the HUD draws for that value.  The name is
+ * `healthNN_0.tga`, with NN the nearest lower ten.
+ *
+ * Returns: (transfer none) (nullable): the health member
+ */
+const guint8 *
+lfx_shell_hud_art(
+	LfxShell *self,
+	gint      health,
+	gint      ammo,
+	gsize    *size
+);
+
+/**
+ * lfx_shell_hud_ammo_art:
+ * @self: an #LfxShell
+ * @ammo: rounds in the held weapon
+ * @size: (out) (optional): byte length
+ *
+ * The clip bar or the empty-clip signal from `ui.vpp`.  A positive
+ * count is `ammo_bar_0.tga`.  Zero is `ammo_signal_red_0.tga`.
+ *
+ * Returns: (transfer none) (nullable): the ammo member
+ */
+const guint8 *
+lfx_shell_hud_ammo_art(
+	LfxShell *self,
+	gint      ammo,
+	gsize    *size
+);
+
+/**
+ * lfx_shell_hud_weapon_art:
+ * @self: an #LfxShell
+ * @weapon: (nullable): the held weapon name, or %NULL for the assault rifle
+ * @size: (out) (optional): byte length
+ *
+ * The weapon icon the HUD stamps for the held weapon.  The name is
+ * the `$Weapon Icon` field of that weapon's block in `weapons.tbl`.
+ * That member is in `maps*.vpp` or `ui.vpp`.
+ * A new campaign holds the assault rifle.  A pickup passes the name
+ * the item stored, and the icon follows that name.
+ *
+ * Returns: (transfer none) (nullable): the weapon icon member
+ */
+const guint8 *
+lfx_shell_hud_weapon_art(
+	LfxShell    *self,
+	const gchar *weapon,
+	gsize       *size
+);
+
+/**
+ * lfx_shell_glyph_rows:
+ * @ch: a character
+ *
+ * Five-by-seven rows for the menu stamp.  Bit 4 of each row is the
+ * left column.  Letters outside A-Z return a block.
+ *
+ * Returns: (transfer none): seven row bytes
+ */
+const guint8 *
+lfx_shell_glyph_rows(gchar ch);
 
 gboolean
 lfx_shell_wants_quit(LfxShell *self);
