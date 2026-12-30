@@ -17,6 +17,7 @@ Wayland ignores a resize after the window exists, so the size is chosen before t
 | Key | Action |
 |-----+--------|
 | W A S D | Walk relative to the look direction |
+| W / S in water | Look up to swim toward the surface or down to dive. Strafe with A or D. Hold Space to ascend and jump at the bank. |
 | W / S on a ladder | Look up or down at least 32 degrees. W follows the look direction along the ladder and S reverses it. Release both to hold. Look level, strafe or jump to leave. |
 | Space | Jump.  Gravity lands the capsule.  A grounded walk climbs a shallow ramp. |
 | Mouse | Look.  Pitch is clamped. |
@@ -53,7 +54,7 @@ tests/window/run-display.sh headless build/release/librefaction --frames 2 --wid
 
 * Campaign verification
 
-The installed-data test =/campaign/reached= selects New Game on Medium and runs one session from L1S1 through 32 maps into L9S2. It takes the L4S3 → L4S5 → L4S4 branch and checks the entrance positions in L4S5 and L5S4. It steers with map data and waypoints, sets the view direction and submits movement and action inputs at 60 Hz. It approaches the vehicle on foot, operates lifts in both directions and crosses between ladders at the shaft walkway. The descent in L4S1a checks the player height every frame to catch false progress from a lift launching the player above the shaft. It boards the hangar fighter, checks that the aircraft crosses the launch shaft into L7S3, steers through the canyon and waits for the delayed L7S4 transition. It never places the player at an exit or arms a trigger by hand.
+The installed-data test =/campaign/reached= selects New Game on Medium and runs one session from L1S1 through 35 maps into L10S1. It takes the L4S3 → L4S5 → L4S4 branch and checks the entrance positions in L4S5 and L5S4. It steers with map data and waypoints, sets the view direction and submits movement and action inputs at 60 Hz. It approaches the vehicle on foot, operates lifts in both directions and crosses between ladders at the shaft walkway. The descent in L4S1a checks the player height every frame to catch false progress from a lift launching the player above the shaft. It boards the hangar fighter, checks that the aircraft crosses the launch shaft into L7S3, steers through the canyon and waits for the delayed L7S4 transition. It swims the L5S3 and L5S4 passages and crosses the lake in L9S2 before opening the split gate in L9S4. It never places the player at an exit or arms a trigger by hand.
 
 This verifies session controls. It does not test physical keyboard or mouse input, rendering, every mission objective or the remainder of the campaign. The separate =/campaign/stored-exits-chain= test places the player near exits and can use campaign-order fallbacks. Its credits result measures map loading and transitions only.
 

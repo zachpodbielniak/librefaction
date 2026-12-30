@@ -1502,6 +1502,51 @@ catch_ledge(
 	return TRUE;
 }
 
+/* Swimmers steer in three dimensions. Retain the character controller
+ * for collision and disable ground snapping while buoyant. */
+static gboolean
+swim(
+	LfxSession *self,
+	LfxMove     move,
+	gfloat      dt
+){
+	gfloat surface;
+	gfloat motion[3];
+	gfloat dir[3];
+	gfloat forward;
+	gfloat side;
+	gfloat length;
+	gfloat stride;
+	LrgCharacterMove moved;
+
+	if (!lfx_level_liquid_surface(self->level, self->feet[0], self->feet[1] + 0.8f,
+		self->feet[2], &surface)) {
+		return FALSE;
+	}
+	look_vector(self, &dir[0], &dir[1], &dir[2]);
+	forward = !!(move & LFX_MOVE_FORWARD) - !!(move & LFX_MOVE_BACK);
+	side = !!(move & LFX_MOVE_RIGHT) - !!(move & LFX_MOVE_LEFT);
+	motion[0] = dir[0] * forward + cosf(self->yaw) * side;
+	motion[1] = dir[1] * forward + !!(move & LFX_MOVE_JUMP);
+	motion[2] = dir[2] * forward - sinf(self->yaw) * side;
+	length = hypotf(hypotf(motion[0], motion[2]), motion[1]);
+	stride = dt * ((move & LFX_MOVE_SPRINT) ? SPRINT_SPEED : WALK_SPEED) / MAX(length, 1.0f);
+	motion[0] *= stride;
+	motion[1] *= stride;
+	motion[2] *= stride;
+	self->vy = 0.0f;
+	self->grounded = FALSE;
+	/* Push out of the water at the bank with a normal jump. */
+	if ((move & LFX_MOVE_JUMP) && surface - self->feet[1] < 1.1f) {
+		self->grounded = TRUE;
+		return FALSE;
+	}
+	if (length > 0.0f && lrg_character_controller_move(self->body, self->feet, motion, FALSE, &moved)) {
+		memcpy(self->feet, moved.position, sizeof(self->feet));
+	}
+	return TRUE;
+}
+
 void
 lfx_session_move(
 	LfxSession *self,
@@ -1533,6 +1578,9 @@ lfx_session_move(
 		self->grounded = TRUE;
 	}
 	self->climbing = FALSE;
+	if (swim(self, move, dt)) {
+		return;
+	}
 	look_vector(self, &forward[0], &forward[1], &forward[2]);
 	right_x = cosf(self->yaw);
 	right_z = -sinf(self->yaw);
@@ -2664,7 +2712,8 @@ step_play(
 	move = keys_to_move();
 	jump = edge_down(keys_to_jump() || self->wish_jump, &self->jump_latch);
 	/* Flight thrust and the mounted gun accept held controls. */
-	if (self->flying && keys_to_jump()) {
+	if (keys_to_jump() && (self->flying || lfx_level_liquid_surface(self->level,
+		self->feet[0], self->feet[1] + 0.8f, self->feet[2], NULL))) {
 		jump = TRUE;
 	}
 	fire = (self->flying ? grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_LEFT)

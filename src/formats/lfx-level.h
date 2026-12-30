@@ -138,6 +138,25 @@ gboolean
 lfx_level_from_install(LfxLevel *self);
 
 /**
+ * lfx_level_liquid_surface:
+ * @self: a level
+ * @x: world X
+ * @y: world Y
+ * @z: world Z
+ * @surface: (out) (optional): height of the liquid surface
+ *
+ * Returns: %TRUE if the point lies below a liquid room's surface
+ */
+gboolean
+lfx_level_liquid_surface(
+	LfxLevel *self,
+	gfloat    x,
+	gfloat    y,
+	gfloat    z,
+	gfloat   *surface
+);
+
+/**
  * lfx_level_climb_axis:
  * @self: an #LfxLevel
  * @x: body centre X

@@ -58,6 +58,14 @@ typedef struct {
 	gfloat z;
 } LfxVec3;
 
+/* Room bounds are stored as two opposing corners. Liquid depth is
+ * measured up from the low corner, even in fully submerged rooms. */
+typedef struct {
+	gfloat low[3];
+	gfloat high[3];
+	gfloat surface;
+} LfxRoom;
+
 /*
  * One drawn triangle's sample.  tex is an index into the level's
  * texture-name list.  uv is the face's texture coordinates.  lm is
@@ -182,6 +190,8 @@ typedef struct {
 struct _LfxLevel {
 	GObject           parent_instance;
 	GArray           *climbs;
+	GArray           *rooms;
+	gboolean          has_water;
 	gchar            *name;
 	gchar            *file_name;
 	gboolean          from_install;
@@ -483,6 +493,7 @@ lfx_level_finalize(GObject *object)
 		g_array_unref(self->items);
 	}
 	g_clear_pointer(&self->climbs, g_array_unref);
+	g_clear_pointer(&self->rooms, g_array_unref);
 	if (self->events != NULL) {
 		guint i;
 
@@ -844,16 +855,59 @@ lfx_level_climb_axis(
 	return FALSE;
 }
 
+gboolean
+lfx_level_liquid_surface(
+	LfxLevel *self,
+	gfloat    x,
+	gfloat    y,
+	gfloat    z,
+	gfloat   *surface
+){
+	/* Prefer a small compartment inside a larger lake's bounds. */
+	gfloat volume = G_MAXFLOAT;
+	const LfxRoom *best = NULL;
+	guint i;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	for (i = 0; self->has_water && i < self->rooms->len; i++) {
+		const LfxRoom *room;
+
+		room = &g_array_index(self->rooms, LfxRoom, i);
+		if (x >= room->low[0] && x <= room->high[0]
+			&& z >= room->low[2] && z <= room->high[2]
+			&& y >= room->low[1] && y <= room->high[1]) {
+			gfloat size;
+
+			size = (room->high[0] - room->low[0]) * (room->high[1] - room->low[1])
+				* (room->high[2] - room->low[2]);
+			if (size > 0.0f && size < volume) {
+				best = room;
+				volume = size;
+			}
+		}
+	}
+	if (best == NULL || y > best->surface) {
+		return FALSE;
+	}
+	if (surface != NULL) {
+		*surface = best->surface;
+	}
+	return TRUE;
+}
+
 static gboolean
-skip_liquid(Reader *reader)
+read_liquid(Reader *reader, LfxRoom *room)
 {
 	guint16 len;
 	guint8 flag;
 
-	/* depth, color, surface texture, then the rest of the liquid block */
-	if (!skip(reader, 8)) {
+	gfloat depth;
+
+	/* Depth, colour and surface texture precede the material flags. */
+	if (!read_f32(reader, &depth) || !skip(reader, 4)) {
 		return FALSE;
 	}
+	room->surface = room->low[1] + depth;
 	if (!read_u16(reader, &len) || !skip(reader, len)) {
 		return FALSE;
 	}
@@ -879,14 +933,25 @@ skip_liquid(Reader *reader)
 }
 
 static gboolean
-skip_room(Reader *reader)
+read_room(Reader *reader, LfxLevel *level)
 {
+	LfxRoom room;
 	guint8 flags[8];
 	gchar *eax;
 	guint i;
 
-	if (!skip(reader, 4) || !skip(reader, 24)) {
+	if (!skip(reader, 4)) {
 		return FALSE;
+	}
+	for (i = 0; i < 3; i++) {
+		if (!read_f32(reader, &room.low[i])) {
+			return FALSE;
+		}
+	}
+	for (i = 0; i < 3; i++) {
+		if (!read_f32(reader, &room.high[i])) {
+			return FALSE;
+		}
 	}
 	for (i = 0; i < 8; i++) {
 		if (!read_u8(reader, &flags[i])) {
@@ -900,8 +965,20 @@ skip_room(Reader *reader)
 		return FALSE;
 	}
 	g_free(eax);
-	if (flags[4] == 1 && !skip_liquid(reader)) {
+	room.surface = -G_MAXFLOAT;
+	if (flags[4] == 1 && !read_liquid(reader, &room)) {
 		return FALSE;
+	}
+	if (level != NULL) {
+		if (level->rooms == NULL) {
+			level->rooms = g_array_new(FALSE, FALSE, sizeof(LfxRoom));
+		}
+		if (isfinite(room.surface) && room.surface > room.low[1]) {
+			level->has_water = TRUE;
+		} else {
+			room.surface = -G_MAXFLOAT;
+		}
+		g_array_append_val(level->rooms, room);
 	}
 	if (flags[5] == 1 && !skip(reader, 4)) {
 		return FALSE;
@@ -1817,7 +1894,7 @@ read_mover_local(
 		goto out;
 	}
 	for (i = 0; i < n_rooms; i++) {
-		if (!skip_room(reader)) {
+		if (!read_room(reader, NULL)) {
 			goto out;
 		}
 	}
@@ -2483,7 +2560,7 @@ parse_static(
 		goto out;
 	}
 	for (i = 0; i < n_rooms; i++) {
-		if (!skip_room(reader)) {
+		if (!read_room(reader, level)) {
 			goto out;
 		}
 	}
@@ -10654,22 +10731,60 @@ rebuild_mesh_from_collision(LfxLevel *self)
 	g_clear_object(&self->collision_mesh);
 }
 
+/* Water is rendered in the normal face list. Only a horizontal
+ * USERBMAP at a stored liquid surface is permeable to the capsule. */
+static gboolean
+liquid_face(LfxLevel *self, guint offset)
+{
+	LfxVec3 *tri;
+	LfxFacePaint paint;
+	gfloat surface;
+	gfloat x;
+	gfloat z;
+
+	tri = &g_array_index(self->collision, LfxVec3, offset);
+	if (fabsf(tri[0].y - tri[1].y) > 0.001f || fabsf(tri[0].y - tri[2].y) > 0.001f) {
+		return FALSE;
+	}
+	paint = paint_at(self, offset / 3);
+	if (paint.tex < 0 || g_strcmp0(lfx_level_get_texture_name(self, paint.tex), "USERBMAP") != 0) {
+		return FALSE;
+	}
+	x = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
+	z = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
+	return lfx_level_liquid_surface(self, x, tri[0].y - 0.01f, z, &surface)
+		&& fabsf(surface - tri[0].y) < 0.02f;
+}
+
 static gboolean
 ensure_collision(
 	LfxLevel *self,
 	GError  **error
 ){
+	g_autoptr(GArray) solid = NULL;
+	GArray *faces;
+	guint i;
+
 	if (self->collision_mesh != NULL) {
 		return TRUE;
 	}
+	faces = self->collision;
+	if (self->has_water) {
+		solid = g_array_sized_new(FALSE, FALSE, sizeof(LfxVec3), faces->len);
+		for (i = 0; i + 2 < faces->len; i += 3) {
+			if (!liquid_face(self, i)) {
+				g_array_append_vals(solid, &g_array_index(faces, LfxVec3, i), 3);
+			}
+		}
+		faces = solid;
+	}
 	self->collision_mesh = lrg_collision_mesh_new();
-	return lrg_collision_mesh_set_triangles(
-		self->collision_mesh,
-		(const gfloat *)self->collision->data,
-		self->collision->len * 3,
-		NULL,
-		error
-	);
+	if (!lrg_collision_mesh_set_triangles(self->collision_mesh, (const gfloat *)faces->data,
+		faces->len * 3, NULL, error)) {
+		g_clear_object(&self->collision_mesh);
+		return FALSE;
+	}
+	return TRUE;
 }
 
 LrgMeshData *

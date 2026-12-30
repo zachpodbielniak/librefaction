@@ -806,6 +806,55 @@ walk_to_exit(
 	gboolean reached;
 	gfloat radius;
 	gboolean hangar;
+	gboolean station;
+	gboolean lake;
+	const gfloat (*dive)[3] = NULL;
+	guint steps = 0;
+	guint point = 0;
+
+	lake = g_str_equal(from, "L9S2.rfl");
+	station = g_str_equal(from, "L5S4.rfl");
+	if (g_str_equal(from, "L5S3.rfl")) {
+		static const gfloat descent[][3] = {
+			{ 96, 60.9, 18 }, { 76, 55, 8 }, { 74, 55, 6 },
+			{ 64, 55, 4 }, { 52, 53, 2 }, { 26, 43, -2 },
+			{ 16, 35, -2 }, { 8, 9, 0 }, { 6, 5, 0 },
+			{ -12, -9, 2 }, { -16, -13, 2 }, { -36, -15, -2 },
+			{ -44, -15, -2 }, { -52, -17, -2 }, { -64, -23, -4 },
+			{ -66, -23, -4 }, { -78, -17, -10 }, { -86, -17, -16 },
+			{ -96, -19, -20 }, { -100, -23, -22 }, { -111, -35, -24 }
+		};
+
+		dive = descent;
+		steps = G_N_ELEMENTS(descent);
+	} else if (station) {
+		static const gfloat inlet[][3] = {
+			{ 85, 17, 28 }, { 59, -1, 16 }, { 47, -9, 12 },
+			{ 37, -13, 6 }, { -3, -17, -6 }, { -27, -26, -21 },
+			{ -41, -27, -25 }, { -44, -27, -25 }, { -48, -26, -23 },
+			{ -48, -24.6, -22 }
+		};
+
+		dive = inlet;
+		steps = G_N_ELEMENTS(inlet);
+	} else if (lake) {
+		static const gfloat crossing[][3] = {
+			{ 79, -7, 6 }, { 82, -7, -5 }, { 86, -9, -11 },
+			{ 95, -13, -14 }, { 95, -13, -30 }, { 95, -13, -43 },
+			{ 103, -13, -60 }, { 103, -13, -72 }, { 103, -12.9, -76 },
+			{ 94, -14, -85 }, { 91, -16, -89 }, { 89, -16, -92 },
+			{ 87, -16, -96 }, { 86, -17, -103 }, { 87, -17, -107 },
+			{ 89, -18, -109 }, { 93, -18, -112 }, { 94, -18, -112 },
+			{ 120, -19, -105 }, { 123, -22, -105 }, { 128, -22, -104 },
+			{ 131, -23, -101 }, { 132, -22, -100 }, { 138, -19, -97 },
+			{ 141, -16, -94 }, { 143, -16, -90 }, { 145, -14, -86 },
+			{ 147, -13, -79 }, { 147, -12, -72 }, { 145, -12, -66 },
+			{ 142, -12, -60 }
+		};
+
+		dive = crossing;
+		steps = G_N_ELEMENTS(crossing);
+	}
 
 	hangar = g_str_equal(from, "L7S2.rfl");
 	session = lfx_session_frame_loaded(menu, 1.0f / 60.0f);
@@ -865,6 +914,28 @@ walk_to_exit(
 			/* This passage moves with the map origin. */
 			g_assert_cmpfloat(hypotf(x - 85.0f, z - 28.0f), <, 4.0f);
 		}
+		/* Pitch down through the flooded passages. Save the magazine
+		 * for close combat at the far end of the crossing. */
+		if (lake) {
+			/* Falling under the shoreline must fail immediately. */
+			g_assert_cmpfloat(y, >, -25.0f);
+		}
+		if (point < steps) {
+			gfloat dy;
+
+			dx = dive[point][0] - x;
+			dy = dive[point][1] - y;
+			dz = dive[point][2] - z;
+			if (lake && point < 8 ? hypotf(dx, dz) < 1.1f : hypotf(hypotf(dx, dz), dy) < 0.32f) {
+				point++;
+				frames--;
+				continue;
+			}
+			lfx_session_set_look(session, atan2f(dx, dz), atan2f(dy, hypotf(dx, dz)));
+			fire = (lake || x < -45.0f) && aim_at_enemy(session);
+			control_frame(menu, fire ? LFX_MOVE_NONE : LFX_MOVE_FORWARD | LFX_MOVE_SPRINT, fire, FALSE);
+			continue;
+		}
 		/* A recalled car used to launch the player above this shaft. */
 		if (g_str_equal(from, "L4S1a.rfl")) {
 			g_assert_cmpfloat(y, <, 80.0f);
@@ -875,6 +946,11 @@ walk_to_exit(
 		}
 		while (corner < count && hypotf(route[corner][0] - x, route[corner][1] - z)
 			< (route == shaft && corner >= 6 ? 0.30f : 1.1f)) {
+			/* Line up with the hatch and descend before turning. */
+			if (station && corner == 5 && (y > -37.0f
+				|| hypotf(route[corner][0] - x, route[corner][1] - z) >= 0.12f)) {
+				break;
+			}
 			corner++;
 		}
 		if (route != NULL) {
@@ -889,7 +965,7 @@ walk_to_exit(
 		}
 		yaw = atan2f(dx, dz);
 
-		lfx_session_set_look(session, yaw, 0.0f);
+		lfx_session_set_look(session, yaw, station && corner == 5 && hypotf(dx, dz) < 0.2f ? -1.55f : 0.0f);
 		fire = aim_at_enemy(session);
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door)
 			&& lfx_level_trigger_is_door(level, door)
@@ -915,7 +991,7 @@ walk_to_exit(
 			if (frames % 60 == 4) {
 				move |= LFX_MOVE_JUMP;
 			}
-		} else if ((route != shaft || corner < 6) && frames % 60 == 0) {
+		} else if (!(station && corner == 5) && (route != shaft || corner < 6) && frames % 60 == 0) {
 			move |= LFX_MOVE_JUMP;
 		}
 		/* These call switches are separate from the moving door slabs. */
@@ -1043,15 +1119,26 @@ walk_split_gate(
 	walk_to_exit(menu, names, "L9S4.rfl", "L10S1.rfl", cave, G_N_ELEMENTS(cave));
 }
 
-/* Exercise the two caverns from a fresh session as a gate regression. */
+/* Follow both passages from the lake to the next complex. */
 static void
-test_split_gate(void)
-{
+walk_caverns(
+	LfxSession *session,
+	GPtrArray  *names
+){
 	static const gfloat tunnel[][2] = {
 		{ -13, 7 }, { -12, 17 }, { 2, 19 }, { 3, 21 }, { 7, 23.5f },
 		{ 11, 23.8f }, { 15, 22 }, { 18.5f, 19 }, { 19, 10 }, { 19, 4 },
 		{ 24, 1 }, { 35, 1 }
 	};
+
+	walk_to_exit(session, names, "L9S3.rfl", "L9S4.rfl", tunnel, G_N_ELEMENTS(tunnel));
+	walk_split_gate(session, names);
+}
+
+/* Exercise the two caverns from a fresh session as a gate regression. */
+static void
+test_split_gate(void)
+{
 	g_autoptr(LfxInstall) install = open_install();
 	g_autoptr(GPtrArray) names = lfx_campaign_level_names(install);
 	g_autoptr(GError) error = NULL;
@@ -1061,8 +1148,7 @@ test_split_gate(void)
 	g_assert_no_error(error);
 	session = lfx_session_new(level);
 	lfx_session_set_install(session, install);
-	walk_to_exit(session, names, "L9S3.rfl", "L9S4.rfl", tunnel, G_N_ELEMENTS(tunnel));
-	walk_split_gate(session, names);
+	walk_caverns(session, names);
 }
 
 /* Run the same walk in isolation for faster diagnosis. */
@@ -1956,18 +2042,10 @@ test_campaign_reached(void)
 			{ -44, -28 }, { -44, -9 }, { -52, -9 }
 		};
 
-		/* Descend through the lower passage toward the far side. */
-		static const gfloat slope[][2] = {
-			{ 108, 19 }, { 83, 18 }, { 83, 2 }, { 65, 2 }, { 40, 2 },
-			{ 28, 8 }, { 10, 10 }, { -10, 0 }, { -38, 0 }, { -58, -2 },
-			{ -80, -11 }, { -100, -21 }, { -111, -24 }
-		};
-
 		/* Descend to the track and round the stair divider at the far station. */
 		static const gfloat tram[][2] = {
-			{ 76, 25 }, { 60, 19 }, { 49, 16 }, { 35, 12 }, { 20, 5 },
-			{ -10, -17 }, { -40, -17 }, { -44.6, -20 }, { -45, -22 }, { -55, -20 },
-			{ -60, -20 }, { -63, -21 }, { -63, -32 }, { -70, -32 }, { -70, -26 },
+			{ -44.6, -20 }, { -45, -22 }, { -55, -20 },
+			{ -60, -20 }, { -63.3, -21.45 }, { -63, -32 }, { -70, -32 }, { -70, -26 },
 			{ -174, -26 }, { -179, -36 }, { -183, -36 }, { -183, -27 }, { -185.5, -27 },
 			{ -185, -34 }
 		};
@@ -2036,6 +2114,14 @@ test_campaign_reached(void)
 			{ 26, 17 }
 		};
 
+		/* Follow the bank around the bend to the narrow passage. */
+		static const gfloat bank[][2] = {
+			{ 139, -57 }, { 131, -55 }, { 124, -54 }, { 120, -52 }, { 114, -48 },
+			{ 111, -46 }, { 112, -32 }, { 109, -20 }, { 110, -15 }, { 112, -12 },
+			{ 114, -8 }, { 118, -5 }, { 127, 1 }, { 131, 6 }, { 134, 9 },
+			{ 136.9, 10 }, { 136.9, 14 }, { 136, 15 }
+		};
+
 		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
@@ -2051,7 +2137,7 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L4S4.rfl", "L5S1.rfl", plant, G_N_ELEMENTS(plant));
 		walk_to_exit(menu, names, "L5S1.rfl", "L5S2.rfl", gates, G_N_ELEMENTS(gates));
 		walk_to_exit(menu, names, "L5S2.rfl", "L5S3.rfl", switchback, G_N_ELEMENTS(switchback));
-		walk_to_exit(menu, names, "L5S3.rfl", "L5S4.rfl", slope, G_N_ELEMENTS(slope));
+		walk_to_exit(menu, names, "L5S3.rfl", "L5S4.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L5S4.rfl", "L6S1.rfl", tram, G_N_ELEMENTS(tram));
 		walk_to_exit(menu, names, "L6S1.rfl", "L6S2.rfl", corridor, G_N_ELEMENTS(corridor));
 		walk_to_exit(menu, names, "L6S2.rfl", "L6S3.rfl", NULL, 0);
@@ -2068,10 +2154,12 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L8S3.rfl", "L8S4.rfl", partition, G_N_ELEMENTS(partition));
 		walk_to_exit(menu, names, "L8S4.rfl", "L9S1.rfl", lab, G_N_ELEMENTS(lab));
 		walk_to_exit(menu, names, "L9S1.rfl", "L9S2.rfl", ravine, G_N_ELEMENTS(ravine));
+		walk_to_exit(menu, names, "L9S2.rfl", "L9S3.rfl", bank, G_N_ELEMENTS(bank));
+		walk_caverns(menu, names);
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
 	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L9S2.rfl");
+	g_assert_cmpstr(file, ==, "L10S1.rfl");
 }
 
 static void
