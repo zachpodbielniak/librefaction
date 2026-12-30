@@ -59,3 +59,9 @@ The installed entity table assigns no weapon to fish. They remain passive during
 * Glass collision
 
 The reader treats static polygons with the =gls_= texture prefix as breakable. Each polygon retains a separate identifier across triangulation and mesh rebuilds. A shot stops at the first solid surface. Glass loses its polygon and any coincident reverse face, leaving the surrounding frame intact. This material heuristic does not model every glass strength or damage effect.
+
+* Ground vehicles and navigation
+
+Jeep hull strength starts at the placed actor life. The mounted gun uses 999 rounds, 100 damage and a 0.12 s interval. The controller approximates the chassis with a wide capsule at 12 m per second. The session keeps one parked jeep state. Vehicle state is not serialized.
+
+Navigation reuses the floor triangle centres for off-mesh start and goal queries. Geometry changes discard the cache.

@@ -4174,6 +4174,71 @@ floor_reachable(
 	);
 }
 
+/* Route endpoints and floor searches share the same geometry cache.
+ * Rebuilding a list of floor triangles per actor per frame is costly
+ * in outdoor levels. Geometry changes invalidate this array. */
+static void
+ensure_floor_centres(LfxLevel *self)
+{
+	guint ntri;
+	guint i;
+
+	if (self->floor_centres == NULL) {
+		self->floor_centres = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
+		ntri = self->collision->len / 3;
+		for (i = 0; i < ntri; i++) {
+			LfxVec3 *tri;
+			LfxVec3 centre;
+
+			tri = &g_array_index(self->collision, LfxVec3, i * 3);
+			if (!triangle_is_floor(tri)) {
+				continue;
+			}
+			centre.x = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
+			centre.y = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
+			centre.z = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
+			g_array_append_val(self->floor_centres, centre);
+		}
+	}
+}
+
+/* Preserve the nearest-centre search order and the start height
+ * offset used by the navigation mesh. */
+static void
+snap_to_floor(
+	LfxLevel *self,
+	gfloat    point[3],
+	gfloat    best,
+	gfloat    height
+){
+	guint i;
+	const LfxVec3 *nearest = NULL;
+
+	ensure_floor_centres(self);
+	for (i = 0; i < self->floor_centres->len; i++) {
+		const LfxVec3 *centre;
+		gfloat dx;
+		gfloat dy;
+		gfloat dz;
+		gfloat distance;
+
+		centre = &g_array_index(self->floor_centres, LfxVec3, i);
+		dx = centre->x - point[0];
+		dy = centre->y - point[1];
+		dz = centre->z - point[2];
+		distance = dx * dx + dy * dy + dz * dz;
+		if (distance < best) {
+			best = distance;
+			nearest = centre;
+		}
+	}
+	if (nearest != NULL) {
+		point[0] = nearest->x;
+		point[1] = nearest->y + height;
+		point[2] = nearest->z;
+	}
+}
+
 static gboolean
 floor_wish(
 	LfxLevel *self,
@@ -4186,15 +4251,9 @@ floor_wish(
 	gfloat   *wx,
 	gfloat   *wz
 ){
-	guint ntri;
 	guint i;
 	guint nc;
-	typedef struct {
-		gfloat x;
-		gfloat y;
-		gfloat z;
-	} Centre;
-	Centre *centres;
+	LfxVec3 *centres;
 	guint *parent;
 	guint *queue;
 	guint8 *seen;
@@ -4214,29 +4273,12 @@ floor_wish(
 	if (self->collision == NULL) {
 		return FALSE;
 	}
-	if (self->floor_centres == NULL) {
-		self->floor_centres = g_array_new(FALSE, FALSE, sizeof(Centre));
-		ntri = self->collision->len / 3;
-		for (i = 0; i < ntri; i++) {
-			LfxVec3 *tri;
-			Centre centre;
-
-			tri = &g_array_index(self->collision, LfxVec3, i * 3);
-			if (!triangle_is_floor(tri)) {
-				continue;
-			}
-			centre.x = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
-			centre.y = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
-			centre.z = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
-			g_array_append_val(self->floor_centres, centre);
-		}
-
-	}
+	ensure_floor_centres(self);
 	nc = self->floor_centres->len;
 	if (nc < 2) {
 		return FALSE;
 	}
-	centres = (Centre *)self->floor_centres->data;
+	centres = (LfxVec3 *)self->floor_centres->data;
 	/*
 	 * A full search of every floor centre is quadratic.  L2S2a
 	 * has thousands, and one query never returns.  Keep a centre
@@ -4729,40 +4771,8 @@ nav_wish(
 		snap_ext[1] = 4.0f;
 		snap_ext[2] = 2.0f;
 		if (!lrg_nav_poly_mesh_find_nearest(nav, start, snap_ext, nearest, NULL)) {
-			gfloat best;
-			guint ti;
-
-			best = 1e12f;
-			for (ti = 0; ti + 2 < self->collision->len; ti += 3) {
-				LfxVec3 *tri;
-				gfloat cx;
-				gfloat cy;
-				gfloat cz;
-				gfloat ddx;
-				gfloat ddy;
-				gfloat ddz;
-				gfloat d;
-
-				tri = &g_array_index(self->collision, LfxVec3, ti);
-				if (!triangle_is_floor(tri)) {
-					continue;
-				}
-				cx = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
-				cy = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
-				cz = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
-				ddx = cx - ax;
-				ddy = cy - ay;
-				ddz = cz - az;
-				d = ddx * ddx + ddy * ddy + ddz * ddz;
-				if (d < best && d < 16.0f) {
-					best = d;
-					start[0] = cx;
-					start[1] = cy + 0.2f;
-					start[2] = cz;
-				}
-			}
+			snap_to_floor(self, start, 16.0f, 0.2f);
 		}
-		(void)nearest;
 	}
 	/*
 	 * An exit centre can sit in the air or in a wall.  Snap it only
@@ -4783,38 +4793,7 @@ nav_wish(
 		snap_ext[2] = 2.0f;
 		on_mesh = lrg_nav_poly_mesh_find_nearest(nav, goal, snap_ext, nearest, NULL);
 		if (!on_mesh) {
-			gfloat best;
-			guint ti;
-
-			best = 1e12f;
-			for (ti = 0; ti + 2 < self->collision->len; ti += 3) {
-				LfxVec3 *tri;
-				gfloat cx;
-				gfloat cy;
-				gfloat cz;
-				gfloat ddx;
-				gfloat ddy;
-				gfloat ddz;
-				gfloat d;
-
-				tri = &g_array_index(self->collision, LfxVec3, ti);
-				if (!triangle_is_floor(tri)) {
-					continue;
-				}
-				cx = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
-				cy = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
-				cz = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
-				ddx = cx - px;
-				ddy = cy - py;
-				ddz = cz - pz;
-				d = ddx * ddx + ddy * ddy + ddz * ddz;
-				if (d < best && d < 64.0f) {
-					best = d;
-					goal[0] = cx;
-					goal[1] = cy;
-					goal[2] = cz;
-				}
-			}
+			snap_to_floor(self, goal, 64.0f, 0.0f);
 		}
 	}
 	extents[0] = 2.0f;

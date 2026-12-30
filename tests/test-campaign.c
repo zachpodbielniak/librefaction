@@ -720,6 +720,10 @@ aim_at_enemy(LfxSession *session)
 		if (g_str_equal(lfx_level_get_file_name(level), "L11S3.rfl") && i != 0) {
 			continue;
 		}
+		if (g_str_equal(lfx_level_get_file_name(level), "L12S1.rfl")
+			&& (!lfx_session_in_vehicle(session) || i == 0)) {
+			continue;
+		}
 		/* Reserve the magazine for the armed patrols on the road. */
 		if (g_str_equal(lfx_level_get_file_name(level), "L10S1.rfl")
 			|| g_str_equal(lfx_level_get_file_name(level), "L10S2.rfl")) {
@@ -945,6 +949,25 @@ walk_to_exit(
 		if (g_str_equal(from, "L11S3.rfl") && x > 70.0f) {
 			g_assert_cmpfloat(lfx_level_hostile_life(level, 0), <=, 0.0f);
 			g_assert_cmpfloat(y, >, -78.0f);
+		}
+		if (g_str_equal(from, "L12S1.rfl") && g_str_equal(to, "L12S2.rfl")) {
+			gboolean mounted;
+
+			g_assert_cmpfloat(y, >, -55.0f);
+			mounted = lfx_session_in_vehicle(session);
+			if ((!mounted && hypotf(x + 40.51f, z + 229.65f) < 1.6f)
+				|| (mounted && z > 159.0f)) {
+				if (mounted) {
+					g_assert_cmpint(lfx_session_get_ammo(session), <, 999);
+				}
+				lfx_session_set_wish(menu, LFX_MOVE_NONE, FALSE, FALSE, FALSE, TRUE, FALSE, FALSE);
+				g_assert_true(lfx_session_frame_loaded(menu, 1.0f / 60.0f) == session);
+				g_assert_true(lfx_session_in_vehicle(session) != mounted);
+				if (!mounted) {
+					g_assert_cmpint(lfx_session_get_ammo(session), ==, 999);
+				}
+				continue;
+			}
 		}
 		/* Walk beyond the first of the paired door leaves at the lab. */
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == index
@@ -2280,6 +2303,18 @@ test_campaign_reached(void)
 			{ 103, -172 }, { 109, -180 }, { 116, -181 }, { 121, -181 }
 		};
 
+		/* Follow the canyon road and leave the jeep before the steep bank. */
+		static const gfloat drive_road[][2] = {
+			{ -67, -250 }, { -62, -251 }, { -59, -254 }, { -55, -256 }, { -47, -255 },
+			{ -44, -253 }, { -42, -251 }, { -40, -248 }, { -40, -230 }, { -36, -209 },
+			{ -24, -184 }, { -18, -161 }, { -24, -147 }, { -56, -136 }, { -113, -111 },
+			{ -124, -91 }, { -118, -67 }, { -100, -49 }, { -44, -46 }, { 3, -41 },
+			{ 27, -28 }, { 31, -12 }, { 23, 6 }, { -7, 23 }, { -37, 34 },
+			{ -71, 45 }, { -89, 60 }, { -89, 78 }, { -77, 92 }, { -47, 107 },
+			{ 14, 130 }, { 37, 148 }, { 55, 171 }, { 66, 171 }, { 72, 173 },
+			{ 78, 172 }, { 82, 168 }, { 88, 168 }, { 96, 167 }
+		};
+
 		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
@@ -2321,10 +2356,11 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L11S1.rfl", "L11S2.rfl", street, G_N_ELEMENTS(street));
 		walk_to_exit(menu, names, "L11S2.rfl", "L11S3.rfl", medical, G_N_ELEMENTS(medical));
 		walk_to_exit(menu, names, "L11S3.rfl", "L12S1.rfl", arena, G_N_ELEMENTS(arena));
+		walk_to_exit(menu, names, "L12S1.rfl", "L12S2.rfl", drive_road, G_N_ELEMENTS(drive_road));
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
 	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L12S1.rfl");
+	g_assert_cmpstr(file, ==, "L12S2.rfl");
 }
 
 static void
