@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: librefaction
 #+created: 2026-12-27
-#+updated: 2026-12-27
+#+updated: 2026-12-29
 #+version: 0.1.0
 
 * Packages
@@ -20,11 +20,24 @@ Add these to the image build.  A transient =bootc usr-overlay= is only for a pac
 | libregnum extras | =openssl-devel sqlite-devel zlib-ng-compat-devel= |
 | =make test-window= private display | =mutter dbus-daemon= |
 
+* Worktrees
+
+For a worktree with an empty submodule directory, point =LIBREGNUM_DIR= at the matching engine checkout. Run from the main project directory with the engine on =feat/librefaction-changes= and at the revision pinned by the worktree.
+
+#+begin_src bash
+export LIBREGNUM_DIR="$PWD/deps/libregnum"
+make -C trees/runtime all
+make -C trees/runtime gir
+make -C trees/runtime tests
+trees/runtime/build/release/librefaction --list-installs
+trees/runtime/build/release/librefaction
+#+end_src
+
 * Targets
 
 - =make= builds libregnum (submodule, =BUILD_EXAMPLES=0 =BUILD_TESTS=0 =STEAM=0 =CAD=0 =MCP=0), then =liblibrefaction= and =librefaction=.
-- =make tests= builds and runs the hermetic suite.  It sets =LIBREFACTION_NO_AUTODETECT=1= and opens no window.
-- =make test-window= runs one short window on a private headless mutter (=tests/window/run-display.sh headless=).  The default is =WINDOW_DISPLAY=headless= and does not use the session's =WAYLAND_DISPLAY=.  =WINDOW_DISPLAY=host= is the only mode that opens on the session display.  The color PNG is =build/<type>/screenshots/l1s1.png=.  The log line =depth MIN MAX= is the owned framebuffer, not a depth PNG.
+- =make tests= runs the GTest suite without a window. The harness disables automatic discovery by default. Installed-data tests explicitly probe for a local install and skip when unavailable.
+- =make test-window= runs the short window smoke and the actor skin GPU check on private headless mutter (=tests/window/run-display.sh headless=).  The default is =WINDOW_DISPLAY=headless= and does not use the session's =WAYLAND_DISPLAY=.  =WINDOW_DISPLAY=host= is the only mode that opens on the session display.  The color PNG is =build/<type>/screenshots/l1s1.png=.  The log line =depth MIN MAX= is the owned framebuffer, not a depth PNG.
 - =make DEBUG=1= writes =build/debug=.  =make DEBUG=1 ASAN=1= writes =build/sanitize=.
 - =make gir= writes =Librefaction-1.gir= and the typelib.
 - =make print-deps= prints the package list.

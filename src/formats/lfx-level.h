@@ -26,14 +26,14 @@
 G_BEGIN_DECLS
 
 /*
- * Published single-player order of the 1.20 packs.  Training is not
+ * Single-player traversal order. L4S3 leads through L4S5 to L4S4.  Training is not
  * in this list.  L20 is the bonus mission after the credits.
  */
 #define LFX_CAMPAIGN_LEVELS \
 	"L1S1.rfl", "L1S2.rfl", "L1S3.rfl", \
 	"L2S1.rfl", "L2S2a.rfl", "L2S3.rfl", \
 	"L3S1.rfl", "L3S2.rfl", "L3S3.rfl", "L3S4.rfl", \
-	"L4S1a.rfl", "L4S1b.rfl", "L4S2.rfl", "L4S3.rfl", "L4S4.rfl", "L4S5.rfl", \
+	"L4S1a.rfl", "L4S1b.rfl", "L4S2.rfl", "L4S3.rfl", "L4S5.rfl", "L4S4.rfl", \
 	"L5S1.rfl", "L5S2.rfl", "L5S3.rfl", "L5S4.rfl", \
 	"L6S1.rfl", "L6S2.rfl", "L6S3.rfl", \
 	"L7S1.rfl", "L7S2.rfl", "L7S3.rfl", "L7S4.rfl", \
@@ -136,6 +136,48 @@ lfx_level_set_file_name(
  */
 gboolean
 lfx_level_from_install(LfxLevel *self);
+
+/**
+ * lfx_level_liquid_surface:
+ * @self: a level
+ * @x: world X
+ * @y: world Y
+ * @z: world Z
+ * @surface: (out) (optional): height of the liquid surface
+ *
+ * Returns: %TRUE if the point lies below a liquid room's surface
+ */
+gboolean
+lfx_level_liquid_surface(
+	LfxLevel *self,
+	gfloat    x,
+	gfloat    y,
+	gfloat    z,
+	gfloat   *surface
+);
+
+/**
+ * lfx_level_climb_axis:
+ * @self: an #LfxLevel
+ * @x: body centre X
+ * @y: body centre Y
+ * @z: body centre Z
+ * @dx: (out) (optional): climb direction X
+ * @dy: (out) (optional): climb direction Y
+ * @dz: (out) (optional): climb direction Z
+ *
+ * Returns: %TRUE if the point is in a climbing region
+ */
+gboolean
+lfx_level_climb_axis(
+	LfxLevel *self,
+	gfloat    x,
+	gfloat    y,
+	gfloat    z,
+	gfloat   *dx,
+	gfloat   *dy,
+	gfloat   *dz
+);
 
 /**
  * lfx_level_install_root:
@@ -845,6 +887,50 @@ lfx_level_trigger_is_automatic(
 );
 
 /**
+ * lfx_level_exit_event:
+ * @self: a level
+ * @uid: event identifier linked by a trigger
+ * @delay: (out) (optional): seconds before the load takes effect
+ *
+ * Resolve direct loads, particle timers and timed camera or Delay links. Other events retain
+ * their own identity so ordinary switches and objectives still fire.
+ *
+ * Returns: resolved event index or -1 for an unknown identifier
+ */
+gint
+lfx_level_exit_event(
+	LfxLevel *self,
+	gint      uid,
+	gfloat   *delay
+);
+
+/**
+ * lfx_level_train_stop:
+ * @self: an #LfxLevel
+ *
+ * Returns: the current call or boarding trigger for an exit train, or -1
+ */
+gint
+lfx_level_train_stop(LfxLevel *self);
+
+/**
+ * lfx_level_train_use:
+ * @self: an #LfxLevel
+ * @index: the call or boarding trigger occupied by the player
+ * @feet: (inout) (array fixed-size=3): passenger position
+ * @event: (out): terminal event UID or -1 at intermediate stops
+ *
+ * Returns: whether the train moved
+ */
+gboolean
+lfx_level_train_use(
+	LfxLevel *self,
+	guint     index,
+	gfloat   *feet,
+	gint     *event
+);
+
+/**
  * lfx_level_event_for_uid:
  * @self: an #LfxLevel
  * @uid: an event uid stored by the loader
@@ -1134,6 +1220,16 @@ lfx_level_mover_key(
 	guint     index,
 	gint      nth
 );
+
+/**
+ * lfx_level_mover_is_lift:
+ * @self: an #LfxLevel
+ * @index: moving brush index
+ *
+ * Returns: whether a linked switch calls a passenger platform
+ */
+gboolean
+lfx_level_mover_is_lift(LfxLevel *self, guint index);
 
 /**
  * lfx_level_mover_span:
@@ -1812,26 +1908,6 @@ lfx_level_mesh(LfxLevel *self);
 #endif
 
 /**
- * lfx_level_raycast:
- * @self: an #LfxLevel
- * @ox: origin X
- * @oy: origin Y
- * @oz: origin Z
- * @dx: direction X
- * @dy: direction Y
- * @dz: direction Z
- * @max_distance: longest accepted hit
- * @hit_x: (out) (optional): hit X
- * @hit_y: (out) (optional): hit Y
- * @hit_z: (out) (optional): hit Z
- * @hit_distance: (out) (optional): distance along the ray
- *
- * Nearest hit against the solid triangles.  The collision mesh is
- * built on the first call and kept.
- *
- * Returns: %TRUE when something was hit
- */
-/**
  * lfx_level_subtract_sphere:
  * @self: an #LfxLevel
  * @x: sphere centre X
@@ -1854,6 +1930,43 @@ lfx_level_subtract_sphere(
 	gfloat    radius
 );
 
+/**
+ * lfx_level_shatter_window:
+ * @self: a level
+ * @origin: (array fixed-size=3): shot origin
+ * @direction: (array fixed-size=3): unit direction
+ * @range: maximum travel in metres
+ *
+ * Returns: %TRUE if the first solid hit was a glass polygon and it broke
+ */
+gboolean
+lfx_level_shatter_window(
+	LfxLevel     *self,
+	const gfloat  origin[3],
+	const gfloat  direction[3],
+	gfloat        range
+);
+
+/**
+ * lfx_level_raycast:
+ * @self: an #LfxLevel
+ * @ox: origin X
+ * @oy: origin Y
+ * @oz: origin Z
+ * @dx: direction X
+ * @dy: direction Y
+ * @dz: direction Z
+ * @max_distance: longest accepted hit
+ * @hit_x: (out) (optional): hit X
+ * @hit_y: (out) (optional): hit Y
+ * @hit_z: (out) (optional): hit Z
+ * @hit_distance: (out) (optional): distance along the ray
+ *
+ * Nearest hit against the solid triangles.  The collision mesh is
+ * built on the first call and kept.
+ *
+ * Returns: %TRUE when something was hit
+ */
 gboolean
 lfx_level_raycast(
 	LfxLevel *self,

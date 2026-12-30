@@ -213,6 +213,8 @@ build_room(void)
 		put_f32(player, i == 4 ? 1.0f : 0.0f);
 	}
 
+	/* The synthetic faces have no lightmap surfaces. */
+	put_i32(geom, 0);
 	put_i32(file, 0x100);
 	put_i32(file, (gint32)geom->len);
 	g_byte_array_append(file, geom->data, geom->len);
@@ -362,6 +364,8 @@ build_wall(
 		put_f32(player, i == 4 ? 1.0f : 0.0f);
 	}
 
+	/* The synthetic faces have no lightmap surfaces. */
+	put_i32(geom, 0);
 	put_i32(file, 0x100);
 	put_i32(file, (gint32)geom->len);
 	g_byte_array_append(file, geom->data, geom->len);
@@ -748,18 +752,18 @@ test_hostile_ranged_blocked(void)
 	g_assert_cmpfloat(fabsf(hx - x) + fabsf(hz - 8.0f), <, 0.5f);
 }
 
-/*
- * A 0.6 m ledge across the room.  The walk step is 0.2 m, so a walk
- * stops at the face.  Space is the only way over it.
- */
+/* Build a step across the room with optional overhead clearance limit. */
 static GByteArray *
-build_ledge(void)
+build_ledge(
+	gfloat   height,
+	gboolean ceiling
+)
 {
 	GByteArray *file;
 	GByteArray *geom;
 	GByteArray *player;
 	guint8 flags[8];
-	gfloat verts[12][3];
+	gfloat verts[16][3];
 	gint i;
 
 	/* floor south of the ledge */
@@ -767,16 +771,23 @@ build_ledge(void)
 	verts[1][0] = 6.0f; verts[1][1] = 0.0f; verts[1][2] = 0.0f;
 	verts[2][0] = 6.0f; verts[2][1] = 0.0f; verts[2][2] = 3.0f;
 	verts[3][0] = 0.0f; verts[3][1] = 0.0f; verts[3][2] = 3.0f;
-	/* ledge top, 0.6 m up, north of z = 3 */
-	verts[4][0] = 0.0f; verts[4][1] = 0.6f; verts[4][2] = 3.0f;
-	verts[5][0] = 6.0f; verts[5][1] = 0.6f; verts[5][2] = 3.0f;
-	verts[6][0] = 6.0f; verts[6][1] = 0.6f; verts[6][2] = 8.0f;
-	verts[7][0] = 0.0f; verts[7][1] = 0.6f; verts[7][2] = 8.0f;
+	/* ledge top, north of z = 3 */
+	verts[4][0] = 0.0f; verts[4][1] = height; verts[4][2] = 3.0f;
+	verts[5][0] = 6.0f; verts[5][1] = height; verts[5][2] = 3.0f;
+	verts[6][0] = 6.0f; verts[6][1] = height; verts[6][2] = 8.0f;
+	verts[7][0] = 0.0f; verts[7][1] = height; verts[7][2] = 8.0f;
 	/* vertical face of the ledge */
 	verts[8][0] = 0.0f; verts[8][1] = 0.0f; verts[8][2] = 3.0f;
 	verts[9][0] = 6.0f; verts[9][1] = 0.0f; verts[9][2] = 3.0f;
-	verts[10][0] = 6.0f; verts[10][1] = 0.6f; verts[10][2] = 3.0f;
-	verts[11][0] = 0.0f; verts[11][1] = 0.6f; verts[11][2] = 3.0f;
+	verts[10][0] = 6.0f; verts[10][1] = height; verts[10][2] = 3.0f;
+	verts[11][0] = 0.0f; verts[11][1] = height; verts[11][2] = 3.0f;
+
+	/* Cover both the approach and landing with a horizontal slab. */
+	for (i = 0; i < 4; i++) {
+		verts[12 + i][0] = verts[i][0];
+		verts[12 + i][1] = 3.6f;
+		verts[12 + i][2] = i < 2 ? 0.0f : 8.0f;
+	}
 
 	file = g_byte_array_new();
 	put_i32(file, (gint32)0xD4BADA55);
@@ -806,16 +817,19 @@ build_ledge(void)
 	put_i32(geom, 0);
 	put_i32(geom, 0);
 	put_i32(geom, 0);
-	put_i32(geom, 12);
-	for (i = 0; i < 12; i++) {
+	put_i32(geom, ceiling ? 16 : 12);
+	for (i = 0; i < (ceiling ? 16 : 12); i++) {
 		put_f32(geom, verts[i][0]);
 		put_f32(geom, verts[i][1]);
 		put_f32(geom, verts[i][2]);
 	}
-	put_i32(geom, 3);
+	put_i32(geom, ceiling ? 4 : 3);
 	put_face(geom, 0, 1, 2, 3);
 	put_face(geom, 4, 5, 6, 7);
 	put_face(geom, 8, 9, 10, 11);
+	if (ceiling) {
+		put_face(geom, 15, 14, 13, 12);
+	}
 
 	player = g_byte_array_new();
 	put_f32(player, 3.0f);
@@ -825,6 +839,8 @@ build_ledge(void)
 		put_f32(player, i == 4 ? 1.0f : 0.0f);
 	}
 
+	/* The synthetic faces have no lightmap surfaces. */
+	put_i32(geom, 0);
 	put_i32(file, 0x100);
 	put_i32(file, (gint32)geom->len);
 	g_byte_array_append(file, geom->data, geom->len);
@@ -915,6 +931,8 @@ build_bypass(void)
 		put_f32(player, i == 4 ? 1.0f : 0.0f);
 	}
 
+	/* The synthetic faces have no lightmap surfaces. */
+	put_i32(geom, 0);
 	put_i32(file, 0x100);
 	put_i32(file, (gint32)geom->len);
 	g_byte_array_append(file, geom->data, geom->len);
@@ -1003,7 +1021,7 @@ test_jump_clears_ledge(void)
 	gfloat jumped_y;
 	gint i;
 
-	file = build_ledge();
+	file = build_ledge(0.6f, FALSE);
 	level = lfx_level_load(file->data, file->len, &error);
 	g_assert_no_error(error);
 	session = lfx_session_new(level);
@@ -1047,6 +1065,46 @@ test_jump_clears_ledge(void)
 	g_assert_cmpfloat(z, >, 3.3f);
 	g_assert_cmpfloat(z, <, 7.5f);
 	g_assert_cmpfloat(fabsf(y - 0.6f), <, 0.2f);
+}
+
+/* The pull-up needs a reachable top and clearance for a standing body. */
+static void
+test_jump_reach(void)
+{
+	guint i;
+
+	for (i = 0; i < 3; i++) {
+		g_autoptr(GByteArray) file = build_ledge(i == 1 ? 4.0f : 3.0f, i == 2);
+		g_autoptr(GError) error = NULL;
+		g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, &error);
+		g_autoptr(LfxSession) session = NULL;
+		gfloat y;
+		gfloat z;
+		guint frame;
+
+		g_assert_no_error(error);
+		session = lfx_session_new(level);
+		g_assert_true(lfx_session_prepare(session, &error));
+		g_assert_no_error(error);
+		lfx_session_set_look(session, 0.0f, 0.0f);
+		for (frame = 0; frame < 110; frame++) {
+			LfxMove move;
+
+			move = frame >= 35 && frame < 65 ? LFX_MOVE_FORWARD : LFX_MOVE_NONE;
+			if (frame == 20) {
+				move |= LFX_MOVE_JUMP;
+			}
+			lfx_session_move(session, move, 1.0f / 60.0f);
+		}
+		lfx_session_get_feet(session, NULL, &y, &z);
+		if (i == 0) {
+			g_assert_cmpfloat(z, >, 3.0f);
+			g_assert_cmpfloat_with_epsilon(y, 3.0f, 0.1f);
+		} else {
+			g_assert_cmpfloat(z, <, 3.0f);
+			g_assert_cmpfloat_with_epsilon(y, 0.0f, 0.1f);
+		}
+	}
 }
 
 /*
@@ -1210,6 +1268,17 @@ test_keys_drive_frame(void)
 		==,
 		"L1S2.rfl"
 	);
+
+	/* Reuse the path retained by F5 after the level transition. */
+	lfx_session_hold_key(GRL_KEY_F9, TRUE);
+	g_assert_true(lfx_session_frame_loaded(menu, 1.0f / 60.0f) == loaded);
+	lfx_session_hold_key(GRL_KEY_F9, FALSE);
+	g_assert_cmpstr(lfx_session_get_shot(loaded), ==, "loaded");
+	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(loaded)), ==, "L1S1.rfl");
+	lfx_session_get_feet(loaded, &x, &y, &z);
+	g_assert_cmpfloat_with_epsilon(x, x1, 0.001f);
+	g_assert_cmpfloat_with_epsilon(z, z1, 0.001f);
+	remove(path);
 }
 
 static void
@@ -1257,7 +1326,14 @@ test_training_actions(void)
 
 	lfx_level_add_hostile(level, 0.0f, 0.0f, 0.0f, 50.0f);
 	lfx_session_get_feet(session, &x, &y, &z);
-	lfx_level_place_hostile(level, 0, x, y, z + 2.0f);
+	/* The far wall at Z=6 shields an actor beyond the room. Move the
+	 * target back inside before testing the unobstructed shot. */
+	lfx_level_place_hostile(level, 0, x, y, 7.0f);
+	ammo = lfx_session_get_ammo(session);
+	g_assert_false(lfx_session_fire(session));
+	g_assert_cmpfloat(lfx_session_hostile_life(session, 0), ==, 50.0f);
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, ammo - 1);
+	lfx_level_place_hostile(level, 0, x, y, (z + 6.0f) * 0.5f);
 	ammo = lfx_session_get_ammo(session);
 	g_assert_cmpuint(lfx_session_get_n_hostiles(session), >=, 1);
 	lfx_session_tick(session, LFX_MOVE_NONE, TRUE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
@@ -1489,11 +1565,7 @@ test_pickup_and_credits(void)
 	g_assert_cmpstr(lfx_session_get_shot(loaded), ==, "next level");
 	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(loaded)), ==, "L1S2.rfl");
 
-	/*
-	 * The last campaign file.  Use with no exit volume and a
-	 * Defuse_Nuke event is the credits.  The shell returns to the
-	 * menu through the same note the window's frame calls.
-	 */
+	/* Use only finishes the campaign inside the final console volume. */
 	{
 		g_autoptr(LfxLevel) last = NULL;
 		g_autoptr(LfxSession) end = NULL;
@@ -1509,10 +1581,66 @@ test_pickup_and_credits(void)
 		g_assert_true(lfx_session_prepare(end, &error));
 		g_assert_no_error(error);
 		lfx_session_tick(end, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
+		g_assert_false(lfx_session_credits_done(end));
+		lfx_session_set_look(end, -0.2f, 0.0f);
+		for (shots = 0; shots < 90; shots++) {
+			gfloat px;
+			gfloat py;
+			gfloat pz;
+
+			lfx_session_get_feet(end, &px, &py, &pz);
+			if (lfx_level_trigger_at(last, px, py + 0.9f, pz, FALSE, NULL)) {
+				break;
+			}
+			lfx_session_tick(end, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
+		}
+		lfx_session_tick(end, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
 		g_assert_cmpstr(lfx_session_get_shot(end), ==, "credits");
 		g_assert_true(lfx_session_credits_done(end));
 		g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(end)), ==, last_name);
 	}
+}
+
+/* A reload takes simulation time and draws only from the saved reserve. */
+static void
+test_rifle_reload(void)
+{
+	g_autoptr(GByteArray) file = NULL;
+	g_autoptr(LfxLevel) level = NULL;
+	g_autoptr(LfxSession) session = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *blob = NULL;
+	guint i;
+
+	file = build_room();
+	level = lfx_level_load(file->data, file->len, &error);
+	g_assert_no_error(error);
+	session = lfx_session_new(level);
+	g_assert_true(lfx_session_prepare(session, &error));
+	g_assert_no_error(error);
+	lfx_session_set_wish(session, LFX_MOVE_RELOAD, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE);
+	lfx_session_frame_loaded(session, 1.0f / 60.0f);
+	g_assert_false(lfx_session_fire(session));
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 30);
+	for (i = 0; i < 82; i++) {
+		lfx_session_frame_loaded(session, 1.0f / 60.0f);
+	}
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 42);
+	blob = lfx_session_save(session, "room");
+	g_assert_nonnull(strstr(blob, "reserve 188\n"));
+	g_assert_true(lfx_session_load_save(session, "lfx-save 1\nlevel room\nfeet 0 0 0\nhealth 100\nammo 0\nreserve 3\n", NULL, &error));
+	g_assert_no_error(error);
+	for (i = 0; i < 180; i++) {
+		lfx_session_tick(session, LFX_MOVE_RELOAD, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
+	}
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 3);
+	/* A held mouse button repeats without another input edge. */
+	lfx_session_hold_mouse(GRL_MOUSE_BUTTON_LEFT, TRUE);
+	for (i = 0; i < 10; i++) {
+		lfx_session_frame_loaded(session, 1.0f / 60.0f);
+	}
+	lfx_session_hold_mouse(GRL_MOUSE_BUTTON_LEFT, FALSE);
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 1);
 }
 
 int
@@ -1526,10 +1654,12 @@ main(
 	g_test_add_func("/play/fight-to-death", test_fight_to_death);
 	g_test_add_func("/play/loaded-fight", test_loaded_fight);
 	g_test_add_func("/play/training-actions", test_training_actions);
+	g_test_add_func("/play/rifle-reload", test_rifle_reload);
 	g_test_add_func("/play/save-and-vehicle", test_save_and_vehicle);
 	g_test_add_func("/play/use-finishes-exit", test_use_finishes_exit);
 	g_test_add_func("/play/hostile-kills", test_hostile_kills);
 	g_test_add_func("/play/hostile-ranged-blocked", test_hostile_ranged_blocked);
+	g_test_add_func("/play/jump-reach", test_jump_reach);
 	g_test_add_func("/play/jump-clears-ledge", test_jump_clears_ledge);
 	g_test_add_func("/play/hostile-routes-around", test_hostile_routes_around);
 	g_test_add_func("/play/frame-wires-keys", test_frame_wires_keys);

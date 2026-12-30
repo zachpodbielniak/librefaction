@@ -374,6 +374,13 @@ test_placed_and_hud(void)
 		}
 		g_assert_true(found_port);
 		/*
+		 * Keep GL creation in the opt-in private compositor target.
+		 */
+		if (g_strcmp0(g_getenv("LIBREFACTION_TEST_WINDOW"), "1") != 0) {
+			g_test_message("Run make test-window for the GPU skin binding checks");
+			return;
+		}
+		/*
 		 * The nearby draw uploads textures, so it needs a GL
 		 * context.  A 1x1 window is that context.  The eye is
 		 * the prop origin and the radius is under a metre, so

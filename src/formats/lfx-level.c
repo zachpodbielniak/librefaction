@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * The reader walks the section table by the length each section
- * declares, then parses only static geometry (0x100) and the player
+ * declares, including static geometry (0x100), ladders (0xD00) and the player
  * start (0x70000).  Room records are variable: a liquid room and a
  * room with ambient light carry extra fields, and version 0xB4 stores
  * an EAX name on every room.  Faces carry a lightmap UV only when
@@ -39,11 +39,13 @@ extern void rlSetTexture(unsigned int id);
 #define LFX_SECTION_END ((gint32)0x00000000)
 #define LFX_SECTION_STATIC ((gint32)0x00000100)
 #define LFX_SECTION_GEO ((gint32)0x00000200)
+#define LFX_SECTION_CUTSCENES ((gint32)0x00004000)
 #define LFX_SECTION_EVENTS ((gint32)0x00000600)
 #define LFX_SECTION_ENTITIES ((gint32)0x00030000)
 #define LFX_SECTION_ITEMS ((gint32)0x00040000)
 #define LFX_SECTION_TRIGGERS ((gint32)0x00060000)
 #define LFX_SECTION_PLAYER ((gint32)0x00070000)
+#define LFX_SECTION_CLIMB ((gint32)0x00000D00)
 #define LFX_SECTION_LIGHTMAPS ((gint32)0x00001200)
 #define LFX_SECTION_LIGHTS ((gint32)0x00000300)
 #define LFX_SECTION_PROPS ((gint32)0x00000900)
@@ -56,6 +58,14 @@ typedef struct {
 	gfloat y;
 	gfloat z;
 } LfxVec3;
+
+/* Room bounds are stored as two opposing corners. Liquid depth is
+ * measured up from the low corner, even in fully submerged rooms. */
+typedef struct {
+	gfloat low[3];
+	gfloat high[3];
+	gfloat surface;
+} LfxRoom;
 
 /*
  * One drawn triangle's sample.  tex is an index into the level's
@@ -84,6 +94,10 @@ typedef struct {
 	 */
 	gfloat uv_add[2];
 	gfloat uv_scale[2];
+	/* Index plus one in the level's stable mover array, zero for static faces. */
+	guint mover;
+	/* One-based source polygon shared by every triangle in a pane. */
+	guint pane;
 } LfxFacePaint;
 
 typedef struct {
@@ -169,8 +183,18 @@ typedef struct {
 	gfloat rot[9];
 } LfxClutter;
 
+/* The stored basis is forward, right, up. Region sizes are full spans. */
+typedef struct {
+	gfloat centre[3];
+	gfloat axis[3][3];
+	gfloat size[3];
+} LfxClimbRegion;
+
 struct _LfxLevel {
 	GObject           parent_instance;
+	GArray           *climbs;
+	GArray           *rooms;
+	gboolean          has_water;
 	gchar            *name;
 	gchar            *file_name;
 	gboolean          from_install;
@@ -328,6 +352,11 @@ typedef struct {
 	gfloat open_dz;
 	gfloat home_y;
 	gfloat travel_dy;
+	LfxVec3 transit;
+	LfxVec3 track[64];
+	gint track_len;
+	gint stop;
+	gint terminal;
 	gfloat ridden;
 	gboolean open;
 	gboolean riding;
@@ -340,6 +369,8 @@ typedef struct {
 	gfloat y;
 	gfloat z;
 	gfloat radius;
+	gfloat axes[9];
+	gfloat size[3];
 	gboolean use_key;
 	gboolean automatic;
 	gboolean in_vehicle;
@@ -397,6 +428,7 @@ typedef struct {
 	gint32 link;
 	gint32 uid;
 	gboolean fired;
+	gfloat delay;
 } LfxEvent;
 
 /*
@@ -470,6 +502,8 @@ lfx_level_finalize(GObject *object)
 		}
 		g_array_unref(self->items);
 	}
+	g_clear_pointer(&self->climbs, g_array_unref);
+	g_clear_pointer(&self->rooms, g_array_unref);
 	if (self->events != NULL) {
 		guint i;
 
@@ -726,16 +760,164 @@ read_vstr(
 	return TRUE;
 }
 
+/* Stay within the section even if a record's variable strings are truncated. */
 static gboolean
-skip_liquid(Reader *reader)
+parse_climbs(
+	LfxLevel *level,
+	Reader   *reader,
+	gsize     end
+){
+	Reader section = *reader;
+	gint32 count;
+	gint32 i;
+
+	section.length = end;
+	section.error = NULL;
+	if (!read_i32(&section, &count) || count < 0 || (gsize)count > (end - section.pos) / 73) {
+		g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "bad climbing region count");
+		return FALSE;
+	}
+	for (i = 0; i < count; i++) {
+		LfxClimbRegion region;
+		guint16 len;
+		gint j;
+
+		/* UID, class, location, basis, script name, flags and subtype. */
+		if (!skip(&section, 4) || !read_u16(&section, &len) || !skip(&section, len)) {
+			goto invalid;
+		}
+		for (j = 0; j < 3; j++) {
+			if (!read_f32(&section, &region.centre[j]) || !isfinite(region.centre[j])) {
+				goto invalid;
+			}
+		}
+		for (j = 0; j < 9; j++) {
+			if (!read_f32(&section, &region.axis[j / 3][j % 3])
+				|| !isfinite(region.axis[j / 3][j % 3])) {
+				goto invalid;
+			}
+		}
+		if (!read_u16(&section, &len) || !skip(&section, len + 5)) {
+			goto invalid;
+		}
+		for (j = 0; j < 3; j++) {
+			if (!read_f32(&section, &region.size[j]) || !isfinite(region.size[j])) {
+				goto invalid;
+			}
+		}
+		if (level->climbs == NULL) {
+			level->climbs = g_array_new(FALSE, FALSE, sizeof(LfxClimbRegion));
+		}
+		g_array_append_val(level->climbs, region);
+	}
+	reader->pos = section.pos;
+	return TRUE;
+
+invalid:
+	g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "bad climbing region %d", i);
+	return FALSE;
+}
+
+/* Project the body centre onto each local axis of the oriented region. */
+gboolean
+lfx_level_climb_axis(
+	LfxLevel *self,
+	gfloat    x,
+	gfloat    y,
+	gfloat    z,
+	gfloat   *dx,
+	gfloat   *dy,
+	gfloat   *dz
+){
+	guint i;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	for (i = 0; self->climbs != NULL && i < self->climbs->len; i++) {
+		const LfxClimbRegion *region;
+		gint j;
+
+		region = &g_array_index(self->climbs, LfxClimbRegion, i);
+		for (j = 0; j < 3; j++) {
+			static const guint dimension[] = { 2, 0, 1 };
+			const gfloat *axis = region->axis[j];
+			gfloat distance;
+
+			distance = (x - region->centre[0]) * axis[0]
+				+ (y - region->centre[1]) * axis[1]
+				+ (z - region->centre[2]) * axis[2];
+			if (fabsf(distance) > 0.5f * region->size[dimension[j]]) {
+				break;
+			}
+		}
+		if (j == 3) {
+			if (dx != NULL) {
+				*dx = region->axis[2][0];
+			}
+			if (dy != NULL) {
+				*dy = region->axis[2][1];
+			}
+			if (dz != NULL) {
+				*dz = region->axis[2][2];
+			}
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+gboolean
+lfx_level_liquid_surface(
+	LfxLevel *self,
+	gfloat    x,
+	gfloat    y,
+	gfloat    z,
+	gfloat   *surface
+){
+	/* Prefer a small compartment inside a larger lake's bounds. */
+	gfloat volume = G_MAXFLOAT;
+	const LfxRoom *best = NULL;
+	guint i;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	for (i = 0; self->has_water && i < self->rooms->len; i++) {
+		const LfxRoom *room;
+
+		room = &g_array_index(self->rooms, LfxRoom, i);
+		if (x >= room->low[0] && x <= room->high[0]
+			&& z >= room->low[2] && z <= room->high[2]
+			&& y >= room->low[1] && y <= room->high[1]) {
+			gfloat size;
+
+			size = (room->high[0] - room->low[0]) * (room->high[1] - room->low[1])
+				* (room->high[2] - room->low[2]);
+			if (size > 0.0f && size < volume) {
+				best = room;
+				volume = size;
+			}
+		}
+	}
+	if (best == NULL || y > best->surface) {
+		return FALSE;
+	}
+	if (surface != NULL) {
+		*surface = best->surface;
+	}
+	return TRUE;
+}
+
+static gboolean
+read_liquid(Reader *reader, LfxRoom *room)
 {
 	guint16 len;
 	guint8 flag;
 
-	/* depth, color, surface texture, then the rest of the liquid block */
-	if (!skip(reader, 8)) {
+	gfloat depth;
+
+	/* Depth, colour and surface texture precede the material flags. */
+	if (!read_f32(reader, &depth) || !skip(reader, 4)) {
 		return FALSE;
 	}
+	room->surface = room->low[1] + depth;
 	if (!read_u16(reader, &len) || !skip(reader, len)) {
 		return FALSE;
 	}
@@ -761,14 +943,25 @@ skip_liquid(Reader *reader)
 }
 
 static gboolean
-skip_room(Reader *reader)
+read_room(Reader *reader, LfxLevel *level)
 {
+	LfxRoom room;
 	guint8 flags[8];
 	gchar *eax;
 	guint i;
 
-	if (!skip(reader, 4) || !skip(reader, 24)) {
+	if (!skip(reader, 4)) {
 		return FALSE;
+	}
+	for (i = 0; i < 3; i++) {
+		if (!read_f32(reader, &room.low[i])) {
+			return FALSE;
+		}
+	}
+	for (i = 0; i < 3; i++) {
+		if (!read_f32(reader, &room.high[i])) {
+			return FALSE;
+		}
 	}
 	for (i = 0; i < 8; i++) {
 		if (!read_u8(reader, &flags[i])) {
@@ -782,8 +975,20 @@ skip_room(Reader *reader)
 		return FALSE;
 	}
 	g_free(eax);
-	if (flags[4] == 1 && !skip_liquid(reader)) {
+	room.surface = -G_MAXFLOAT;
+	if (flags[4] == 1 && !read_liquid(reader, &room)) {
 		return FALSE;
+	}
+	if (level != NULL) {
+		if (level->rooms == NULL) {
+			level->rooms = g_array_new(FALSE, FALSE, sizeof(LfxRoom));
+		}
+		if (isfinite(room.surface) && room.surface > room.low[1]) {
+			level->has_water = TRUE;
+		} else {
+			room.surface = -G_MAXFLOAT;
+		}
+		g_array_append_val(level->rooms, room);
 	}
 	if (flags[5] == 1 && !skip(reader, 4)) {
 		return FALSE;
@@ -890,6 +1095,7 @@ parse_entity(
 	gsize tail;
 	gsize next;
 	gboolean found_next;
+	gboolean fighter;
 
 	if (!read_i32(reader, &uid) || !read_vstr(reader, &script_name)) {
 		return FALSE;
@@ -904,6 +1110,9 @@ parse_entity(
 			return FALSE;
 		}
 	}
+	/* The hangar aircraft has an individual name after its transform.
+	 * The first identifier still records the vehicle type. */
+	fighter = g_ascii_strcasecmp(script_name, "Fighter01") == 0;
 	g_free(script_name);
 	if (!skip(reader, 36) || !read_vstr(reader, &class_name)) {
 		return FALSE;
@@ -1002,7 +1211,7 @@ parse_entity(
 		actor.hidden = hidden == 1;
 		actor.alert = ai_mode != 0 && hidden != 1;
 		actor.dead = life <= 0.0f;
-		actor.klass = g_strdup(class_name);
+		actor.klass = g_strdup(fighter ? "Fighter01" : class_name);
 		g_array_append_val(level->actors, actor);
 		}
 	}
@@ -1065,7 +1274,7 @@ parse_entities(
 		gsize mark;
 
 		mark = reader->pos;
-		if (!parse_entity(level, reader, section_end)) {
+		if (mark >= section_end || !parse_entity(level, reader, section_end)) {
 			if (level->actors->len > (guint)i) {
 				level->n_entities = (guint)count;
 				return TRUE;
@@ -1129,6 +1338,7 @@ parse_event(
 	gboolean load_level;
 	LfxEvent event;
 
+	memset(&event, 0, sizeof(event));
 	if (!read_i32(reader, &uid) || !read_vstr(reader, &class_name)) {
 		return FALSE;
 	}
@@ -1141,7 +1351,7 @@ parse_event(
 		g_free(class_name);
 		return FALSE;
 	}
-	if (!read_u8(reader, &flag) || !read_f32(reader, &unused_f)) {
+	if (!read_u8(reader, &flag) || !read_f32(reader, &event.delay)) {
 		g_free(class_name);
 		g_free(script);
 		return FALSE;
@@ -1223,7 +1433,6 @@ parse_event(
 		g_free(text);
 		return FALSE;
 	}
-	memset(&event, 0, sizeof(event));
 	event.kind = class_name;
 	event.script = script;
 	event.text = text;
@@ -1262,6 +1471,56 @@ parse_events(
 	}
 	level->n_events = (guint)count;
 	return TRUE;
+}
+
+/* Camera cuts carry an end event. Bind after the event table is
+ * available, and stop at the section boundary on unknown layouts. */
+static void
+bind_camera_exits(LfxLevel *level, Reader reader)
+{
+	gint32 count;
+	gint i;
+
+	reader.error = NULL;
+	if (!read_i32(&reader, &count) || count < 0) {
+		return;
+	}
+	for (i = 0; i < count; i++) {
+		gint32 uid;
+		gint32 shots;
+		gint32 end_uid = -1;
+		gint scene;
+		gint target;
+		gint k;
+		gfloat duration = 0.0f;
+
+		if (!read_i32(&reader, &uid) || !skip(&reader, 5)
+			|| !read_i32(&reader, &shots) || shots < 1) {
+			return;
+		}
+		for (k = 0; k < shots; k++) {
+			g_autofree gchar *name = NULL;
+			gfloat seconds;
+
+			if (!skip(&reader, 12) || !read_f32(&reader, &seconds)
+				|| !skip(&reader, 4) || !read_i32(&reader, &end_uid)
+				|| !read_vstr(&reader, &name) || !isfinite(seconds) || seconds < 0.0f) {
+				return;
+			}
+			duration += seconds;
+		}
+		scene = lfx_level_event_for_uid(level, uid);
+		target = lfx_level_event_for_uid(level, end_uid);
+		if (scene >= 0 && target >= 0 && isfinite(duration)
+			&& g_strcmp0(lfx_level_event_kind(level, scene), "Cutscene") == 0
+			&& g_strcmp0(lfx_level_event_kind(level, target), "Load_Level") == 0) {
+			LfxEvent *event;
+
+			event = &g_array_index(level->events, LfxEvent, scene);
+			event->link = end_uid;
+			event->delay = duration;
+		}
+	}
 }
 
 static gboolean
@@ -1418,7 +1677,19 @@ parse_trigger(
 				return FALSE;
 			}
 		} else {
-			if (!skip(reader, 36 + 12) || !read_u8(reader, &flag)) {
+			guint axis;
+
+			for (axis = 0; axis < 9; axis++) {
+				if (!read_f32(reader, &trigger.axes[axis])) {
+					return FALSE;
+				}
+			}
+			for (axis = 0; axis < 3; axis++) {
+				if (!read_f32(reader, &trigger.size[axis])) {
+					return FALSE;
+				}
+			}
+			if (!read_u8(reader, &flag)) {
 				return FALSE;
 			}
 			radius = 4.0f;
@@ -1630,12 +1901,13 @@ add_triangle(
 	gint           tex,
 	const gfloat  *uv,
 	gint           lm,
-	const gfloat  *lmuv
+	const gfloat  *lmuv,
+	guint          pane
 );
 
 static void inject_closed_movers(LfxLevel *level);
 static void rebuild_mesh_from_collision(LfxLevel *self);
-static void append_blank_paint(LfxLevel *level);
+static void append_mover_paint(GArray *paints, guint owner);
 static LfxFacePaint paint_at(LfxLevel *level, guint tri_index);
 
 static gboolean
@@ -1695,7 +1967,7 @@ read_mover_local(
 		goto out;
 	}
 	for (i = 0; i < n_rooms; i++) {
-		if (!skip_room(reader)) {
+		if (!read_room(reader, NULL)) {
 			goto out;
 		}
 	}
@@ -1890,11 +2162,18 @@ parse_moving_groups(
 		guint8 moving;
 		gfloat closed[3];
 		gfloat opened[3];
+		LfxVec3 transit = { 0 };
+		LfxVec3 track[64];
+		gint terminal = -1;
+		gint track_len = 0;
 		gint32 key_uids[4];
 		gint n_key_uids;
 		gboolean have_closed;
 		gboolean have_open;
 		gint32 brush_uid;
+		gint32 members[64];
+		gint member_count;
+		gfloat deck_y;
 		gboolean is_door;
 		gint k;
 
@@ -1903,6 +2182,8 @@ parse_moving_groups(
 		have_open = FALSE;
 		n_key_uids = 0;
 		brush_uid = -1;
+		member_count = 0;
+		deck_y = G_MAXFLOAT;
 		is_door = FALSE;
 		closed[0] = closed[1] = closed[2] = 0.0f;
 		opened[0] = opened[1] = opened[2] = 0.0f;
@@ -1958,10 +2239,27 @@ parse_moving_groups(
 				if (!read_f32(reader, &unused_f)) {
 					return FALSE;
 				}
+				/* A long multi-stop car can start horizontally before
+				 * climbing. Keep its terminal displacement separately
+				 * from the first segment used by ordinary doors. */
+				if (k == n_keys - 1 && k >= 2
+					&& hypotf(pos[0] - closed[0], pos[2] - closed[2]) > 16.0f
+					&& fabsf(opened[1] - closed[1]) < 2.0f) {
+					transit.x = pos[0] - closed[0];
+					transit.y = pos[1] - closed[1];
+					transit.z = pos[2] - closed[2];
+				}
 				if (n_key_uids < 4) {
 					key_uids[n_key_uids++] = uid;
 				}
-				(void)event_uid;
+				track[k].x = pos[0];
+				track[k].y = pos[1];
+				track[k].z = pos[2];
+				if (k == n_keys - 1 && k > 0 && event_uid >= 0
+					&& hypotf(pos[0] - closed[0], pos[2] - closed[2]) > 16.0f) {
+					terminal = event_uid;
+					track_len = n_keys;
+				}
 				(void)item1;
 				(void)item2;
 				if (k == 0) {
@@ -1988,8 +2286,25 @@ parse_moving_groups(
 				if (!skip(reader, 12 + 36)) {
 					return FALSE;
 				}
+				members[member_count++] = uid;
 				if (k == 0) {
 					brush_uid = uid;
+				}
+				/* A lift group may list a sliding gate first. Carry the
+				 * lowest brush (the deck) so the gate keeps its own keys.
+				 */
+				if (level->movers != NULL && fabsf(opened[1] - closed[1]) >= 4.0f) {
+					guint m;
+
+					for (m = 0; m < level->movers->len; m++) {
+						const LfxMover *part;
+
+						part = &g_array_index(level->movers, LfxMover, m);
+						if (part->uid == uid && part->origin[1] < deck_y) {
+							deck_y = part->origin[1];
+							brush_uid = uid;
+						}
+					}
 				}
 			}
 			for (s = 0; s < 6; s++) {
@@ -2048,9 +2363,23 @@ parse_moving_groups(
 
 				mover = &g_array_index(level->movers, LfxMover, m);
 				if (mover->uid != brush_uid) {
-					continue;
+					/* A sideways gate may be assembled from several
+					 * brushes. Lifts retain the selected deck. */
+					if (fabsf(opened[1] - closed[1]) >= 2.0f || mover->n_keys > 0) {
+						continue;
+					}
+					for (k = 0; k < member_count && members[k] != mover->uid; k++) {
+						/* Find this part in the current group. */
+					}
+					if (k == member_count) {
+						continue;
+					}
 				}
 				mover->group_uid = brush_uid;
+				mover->transit = transit;
+				mover->terminal = terminal;
+				mover->track_len = track_len;
+				memcpy(mover->track, track, sizeof(LfxVec3) * track_len);
 				mover->is_door = is_door;
 				mover->n_keys = n_key_uids;
 				for (k = 0; k < n_key_uids && k < 4; k++) {
@@ -2183,7 +2512,8 @@ add_triangle(
 	gint            tex,
 	const gfloat   *uv,
 	gint            lm,
-	const gfloat   *lmuv
+	const gfloat   *lmuv,
+	guint          pane
 ){
 	guint ia;
 	guint ib;
@@ -2227,6 +2557,8 @@ add_triangle(
 	if (level->paints == NULL) {
 		level->paints = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
 	}
+	paint.mover = 0;
+	paint.pane = pane;
 	paint.tex = tex;
 	paint.lm = lm;
 	paint.frag_x = 0;
@@ -2262,17 +2594,15 @@ paint_at(LfxLevel *level, guint tri_index)
 }
 
 static void
-append_blank_paint(LfxLevel *level)
+append_mover_paint(GArray *paints, guint owner)
 {
 	LfxFacePaint paint;
 
 	memset(&paint, 0, sizeof(paint));
 	paint.tex = -1;
 	paint.lm = -1;
-	if (level->paints == NULL) {
-		level->paints = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
-	}
-	g_array_append_val(level->paints, paint);
+	paint.mover = owner;
+	g_array_append_val(paints, paint);
 }
 
 static gboolean
@@ -2330,7 +2660,7 @@ parse_static(
 		goto out;
 	}
 	for (i = 0; i < n_rooms; i++) {
-		if (!skip_room(reader)) {
+		if (!read_room(reader, level)) {
 			goto out;
 		}
 	}
@@ -2460,6 +2790,7 @@ parse_static(
 			gint32 portal_plus;
 			gint32 n_face_verts;
 			gint32 indices[64];
+			guint pane;
 			gfloat face_uv[64 * 2];
 			gfloat face_lm[64 * 2];
 			gint k;
@@ -2522,6 +2853,15 @@ parse_static(
 				continue;
 			}
 
+			pane = 0;
+			if (texture >= 0 && texture < n_tex) {
+				const gchar *name;
+
+				name = lfx_level_get_texture_name(level, texture);
+				if (name != NULL && g_ascii_strncasecmp(name, "gls_", 4) == 0) {
+					pane = (guint)i + 1;
+				}
+			}
 			for (k = 1; k < n_face_verts - 1; k++) {
 				gboolean hole;
 				LfxVec3 tri[3];
@@ -2561,7 +2901,8 @@ parse_static(
 							tex,
 							uv,
 							surface == -1 ? -1 : (gint)surface,
-							surface == -1 ? NULL : lmuv
+							surface == -1 ? NULL : lmuv,
+							pane
 						);
 						continue;
 					}
@@ -2592,7 +2933,8 @@ parse_static(
 						tex,
 						uv,
 						surface == -1 ? -1 : (gint)surface,
-						surface == -1 ? NULL : lmuv
+						surface == -1 ? NULL : lmuv,
+						pane
 					);
 				}
 			}
@@ -3101,6 +3443,7 @@ lfx_level_load(
 	gchar *mod_name;
 	gboolean saw_static;
 	gboolean saw_player;
+	Reader camera = { 0 };
 
 	g_return_val_if_fail(bytes != NULL, NULL);
 
@@ -3209,6 +3552,13 @@ lfx_level_load(
 			if (!parse_entities(level, &reader, section_end)) {
 				return NULL;
 			}
+		} else if (type == LFX_SECTION_CLIMB) {
+			if (!parse_climbs(level, &reader, section_end)) {
+				return NULL;
+			}
+		} else if (type == LFX_SECTION_CUTSCENES) {
+			camera = reader;
+			camera.length = section_end;
 		} else if (type == LFX_SECTION_EVENTS) {
 			if (!parse_events(level, &reader, section_end)) {
 				return NULL;
@@ -3249,6 +3599,9 @@ lfx_level_load(
 		reader.pos = section_end;
 	}
 
+	if (camera.bytes != NULL) {
+		bind_camera_exits(level, camera);
+	}
 	if (!saw_static || !saw_player) {
 		g_set_error(
 			error,
@@ -3626,6 +3979,7 @@ route_clear(
 #define LFX_SIGHT_EYE (1.2f)
 #define LFX_HOSTILE_MELEE (1.2f)
 #define LFX_HOSTILE_RANGE (40.0f)
+#define LFX_SONAR_RANGE (15.0f)
 #define LFX_HOSTILE_SPEED (3.5f)
 #define LFX_HOSTILE_MELEE_DPS (15.0f)
 #define LFX_HOSTILE_SHOT_DPS (8.0f)
@@ -3905,32 +4259,10 @@ floor_reachable(
 
 	dy = fy - ay;
 	/*
-	 * A climb above 1.5 m is a shelf.  A drop past 2.5 m is the
-	 * void.  A drop past 0.8 m is a hole unless the standing eye
-	 * can see the lower floor, which is a ramp.
+	 * A triangle centre can sit farther up a ramp than one controller
+	 * step. The controller still checks each movement along the edge.
 	 */
-	/*
-	 * A drop below 0.8 m is the basement detour.  The climb to
-	 * the exit stays at or above the feet.  A shallow ramp is
-	 * still a step.
-	 */
-	/*
-	 * The controller climbs 0.45 m.  A centre a metre up is a
-	 * lip the walk enters and cannot leave.  Keep the step on
-	 * the floor the capsule is already standing on.
-	 */
-	if (dy > 0.45f || dy < -0.8f) {
-		return FALSE;
-	}
-	if (dy < -0.8f && !lfx_level_sight_clear(
-		self,
-		ax,
-		ay + 1.2f,
-		az,
-		fx,
-		fy + 1.2f,
-		fz
-	)) {
+	if (dy > 1.5f || dy < -2.5f) {
 		return FALSE;
 	}
 	return lfx_level_sight_clear(
@@ -3942,6 +4274,71 @@ floor_reachable(
 		fy + 1.2f,
 		fz
 	);
+}
+
+/* Route endpoints and floor searches share the same geometry cache.
+ * Rebuilding a list of floor triangles per actor per frame is costly
+ * in outdoor levels. Geometry changes invalidate this array. */
+static void
+ensure_floor_centres(LfxLevel *self)
+{
+	guint ntri;
+	guint i;
+
+	if (self->floor_centres == NULL) {
+		self->floor_centres = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
+		ntri = self->collision->len / 3;
+		for (i = 0; i < ntri; i++) {
+			LfxVec3 *tri;
+			LfxVec3 centre;
+
+			tri = &g_array_index(self->collision, LfxVec3, i * 3);
+			if (!triangle_is_floor(tri)) {
+				continue;
+			}
+			centre.x = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
+			centre.y = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
+			centre.z = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
+			g_array_append_val(self->floor_centres, centre);
+		}
+	}
+}
+
+/* Preserve the nearest-centre search order and the start height
+ * offset used by the navigation mesh. */
+static void
+snap_to_floor(
+	LfxLevel *self,
+	gfloat    point[3],
+	gfloat    best,
+	gfloat    height
+){
+	guint i;
+	const LfxVec3 *nearest = NULL;
+
+	ensure_floor_centres(self);
+	for (i = 0; i < self->floor_centres->len; i++) {
+		const LfxVec3 *centre;
+		gfloat dx;
+		gfloat dy;
+		gfloat dz;
+		gfloat distance;
+
+		centre = &g_array_index(self->floor_centres, LfxVec3, i);
+		dx = centre->x - point[0];
+		dy = centre->y - point[1];
+		dz = centre->z - point[2];
+		distance = dx * dx + dy * dy + dz * dz;
+		if (distance < best) {
+			best = distance;
+			nearest = centre;
+		}
+	}
+	if (nearest != NULL) {
+		point[0] = nearest->x;
+		point[1] = nearest->y + height;
+		point[2] = nearest->z;
+	}
 }
 
 static gboolean
@@ -3956,15 +4353,9 @@ floor_wish(
 	gfloat   *wx,
 	gfloat   *wz
 ){
-	guint ntri;
 	guint i;
 	guint nc;
-	typedef struct {
-		gfloat x;
-		gfloat y;
-		gfloat z;
-	} Centre;
-	Centre *centres;
+	LfxVec3 *centres;
 	guint *parent;
 	guint *queue;
 	guint8 *seen;
@@ -3984,29 +4375,12 @@ floor_wish(
 	if (self->collision == NULL) {
 		return FALSE;
 	}
-	if (self->floor_centres == NULL) {
-		self->floor_centres = g_array_new(FALSE, FALSE, sizeof(Centre));
-		ntri = self->collision->len / 3;
-		for (i = 0; i < ntri; i++) {
-			LfxVec3 *tri;
-			Centre centre;
-
-			tri = &g_array_index(self->collision, LfxVec3, i * 3);
-			if (!triangle_is_floor(tri)) {
-				continue;
-			}
-			centre.x = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
-			centre.y = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
-			centre.z = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
-			g_array_append_val(self->floor_centres, centre);
-		}
-
-	}
+	ensure_floor_centres(self);
 	nc = self->floor_centres->len;
 	if (nc < 2) {
 		return FALSE;
 	}
-	centres = (Centre *)self->floor_centres->data;
+	centres = (LfxVec3 *)self->floor_centres->data;
 	/*
 	 * A full search of every floor centre is quadratic.  L2S2a
 	 * has thousands, and one query never returns.  Keep a centre
@@ -4054,7 +4428,7 @@ floor_wish(
 			qz = az + t * vz;
 			off = (centres[i].x - qx) * (centres[i].x - qx)
 				+ (centres[i].z - qz) * (centres[i].z - qz);
-			if (off < 144.0f) {
+			if (off < 6400.0f) {
 				band[nband++] = i;
 			}
 		}
@@ -4120,7 +4494,7 @@ floor_wish(
 			if (d > 16.0f) {
 				continue;
 			}
-			if (!floor_reachable(self, ax, ay, az, centres[bi].x, centres[bi].y, centres[bi].z)) {
+			if (!floor_reachable(self, ax, ay - 1.2f, az, centres[bi].x, centres[bi].y, centres[bi].z)) {
 				continue;
 			}
 			/*
@@ -4215,16 +4589,6 @@ floor_wish(
 				if (span > 64.0f) {
 					continue;
 				}
-				/*
-				 * A long step the standing eye cannot see
-				 * walks into a corner.  Raying every candidate
-				 * on a map with thousands of floors never
-				 * returns, so a step past 4 m is refused.
-				 * floor_reachable still checks the short step.
-				 */
-				if (span > 16.0f) {
-					continue;
-				}
 			}
 			/*
 			 * A climb the capsule cannot see from this centre is
@@ -4289,15 +4653,15 @@ floor_wish(
 	}
 	/*
 	 * The exit volume can sit above the floor the capsule walks.
-	 * A reached centre inside 6 m of that volume is the exit, not
-	 * a miss.  The stored path then ends on the floor under it.
+	 * A partial path may get us to a door that splits the mesh. Pick
+	 * a reachable centre closer to the goal and let movement check arrival.
 	 */
 	if (parent[goal_i] == G_MAXUINT) {
 		guint near_i;
 		gfloat near_d;
 		gboolean near_found;
 
-		near_d = 36.0f;
+		near_d = MAX(36.0f, (ax - px) * (ax - px) + (az - pz) * (az - pz) - 1.0f);
 		near_found = FALSE;
 		near_i = seed;
 		for (i = 0; i < nband; i++) {
@@ -4398,7 +4762,7 @@ floor_wish(
 			if (dy < -3.0f || dy > 6.0f) {
 				continue;
 			}
-			if (dx * dx + dz * dz > 64.0f) {
+			if (dx * dx + dz * dz > 16.0f) {
 				continue;
 			}
 			if (dx * dx + dz * dz < 0.16f) {
@@ -4509,40 +4873,8 @@ nav_wish(
 		snap_ext[1] = 4.0f;
 		snap_ext[2] = 2.0f;
 		if (!lrg_nav_poly_mesh_find_nearest(nav, start, snap_ext, nearest, NULL)) {
-			gfloat best;
-			guint ti;
-
-			best = 1e12f;
-			for (ti = 0; ti + 2 < self->collision->len; ti += 3) {
-				LfxVec3 *tri;
-				gfloat cx;
-				gfloat cy;
-				gfloat cz;
-				gfloat ddx;
-				gfloat ddy;
-				gfloat ddz;
-				gfloat d;
-
-				tri = &g_array_index(self->collision, LfxVec3, ti);
-				if (!triangle_is_floor(tri)) {
-					continue;
-				}
-				cx = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
-				cy = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
-				cz = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
-				ddx = cx - ax;
-				ddy = cy - ay;
-				ddz = cz - az;
-				d = ddx * ddx + ddy * ddy + ddz * ddz;
-				if (d < best && d < 16.0f) {
-					best = d;
-					start[0] = cx;
-					start[1] = cy + 0.2f;
-					start[2] = cz;
-				}
-			}
+			snap_to_floor(self, start, 16.0f, 0.2f);
 		}
-		(void)nearest;
 	}
 	/*
 	 * An exit centre can sit in the air or in a wall.  Snap it only
@@ -4563,38 +4895,7 @@ nav_wish(
 		snap_ext[2] = 2.0f;
 		on_mesh = lrg_nav_poly_mesh_find_nearest(nav, goal, snap_ext, nearest, NULL);
 		if (!on_mesh) {
-			gfloat best;
-			guint ti;
-
-			best = 1e12f;
-			for (ti = 0; ti + 2 < self->collision->len; ti += 3) {
-				LfxVec3 *tri;
-				gfloat cx;
-				gfloat cy;
-				gfloat cz;
-				gfloat ddx;
-				gfloat ddy;
-				gfloat ddz;
-				gfloat d;
-
-				tri = &g_array_index(self->collision, LfxVec3, ti);
-				if (!triangle_is_floor(tri)) {
-					continue;
-				}
-				cx = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
-				cy = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
-				cz = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
-				ddx = cx - px;
-				ddy = cy - py;
-				ddz = cz - pz;
-				d = ddx * ddx + ddy * ddy + ddz * ddz;
-				if (d < best && d < 64.0f) {
-					best = d;
-					goal[0] = cx;
-					goal[1] = cy;
-					goal[2] = cz;
-				}
-			}
+			snap_to_floor(self, goal, 64.0f, 0.0f);
 		}
 	}
 	extents[0] = 2.0f;
@@ -4633,7 +4934,11 @@ nav_wish(
 		 * graph is what finds the stair when the exit sits above
 		 * this floor.  A miss with a clear line stays a miss.
 		 */
-		if (!floor_search || message == NULL
+		/* A pursuing actor must never consume the player's cached route. */
+		if (!floor_search) {
+			return FALSE;
+		}
+		if (message == NULL
 			|| (strstr(message, "another region") == NULL
 				&& strstr(message, "off the mesh") == NULL)) {
 			if (self->route_set && route_clear(self, ax, ay, az, self->route_x, self->route_z)) {
@@ -4756,7 +5061,7 @@ nav_wish(
 		    (px - self->route_goal_x) * (px - self->route_goal_x) +
 		    (pz - self->route_goal_z) * (pz - self->route_goal_z) < 4.0f &&
 		    (ax - self->route_from_x) * (ax - self->route_from_x) +
-		    (az - self->route_from_z) * (az - self->route_from_z) < 9.0f) {
+		    (az - self->route_from_z) * (az - self->route_from_z) < 144.0f) {
 			guint hops;
 			gfloat hx;
 			gfloat hz;
@@ -4799,37 +5104,6 @@ nav_wish(
 					break;
 				}
 				if (dx * dx + dz * dz > 1.0f) {
-					/*
-					 * A hop the capsule cannot step toward is
-					 * a wall.  Keep the hop already under the
-					 * feet.  A thin slab that only clips the
-					 * first 0.05 m is not that wall.
-					 */
-					if (self->collision_mesh != NULL && dx * dx + dz * dz > 0.01f) {
-						gfloat step_len;
-						gfloat feet[3];
-						gfloat motion[3];
-						LrgCollisionHit slide_hit;
-
-						step_len = sqrtf(dx * dx + dz * dz);
-						feet[0] = ax;
-						feet[1] = ay - 1.2f;
-						feet[2] = az;
-						motion[0] = dx / step_len * 1.5f;
-						motion[1] = 0.0f;
-						motion[2] = dz / step_len * 1.5f;
-						if (lrg_collision_mesh_sweep_capsule(
-							self->collision_mesh,
-							feet,
-							0.35f,
-							1.8f,
-							motion,
-							&slide_hit
-						) && slide_hit.distance < 0.05f) {
-							self->route_hop++;
-							break;
-						}
-					}
 					break;
 				}
 				self->route_hop--;
@@ -5014,7 +5288,7 @@ nav_wish(
 				 * caller searches again.  Returning a farther
 				 * hop walks the corridor already passed.
 				 */
-				if (toward + 1.0f < here && self->collision_mesh != NULL) {
+				if ((toward + 1.0f < here || self->route_still < 30) && self->collision_mesh != NULL) {
 					gfloat motion[3];
 					LrgCollisionHit slide_hit;
 					gfloat step_len;
@@ -5076,6 +5350,9 @@ nav_wish(
 
 			*wx = points[i];
 			*wz = points[i + 2];
+			if (!floor_search) {
+				return TRUE;
+			}
 			here = (px - ax) * (px - ax) + (pz - az) * (pz - az);
 			toward = (px - *wx) * (px - *wx) + (pz - *wz) * (pz - *wz);
 			if (!self->route_set || toward < (px - self->route_x) * (px - self->route_x) + (pz - self->route_z) * (pz - self->route_z)) {
@@ -5277,6 +5554,7 @@ lfx_level_step_hostiles(
 		gfloat dz;
 		gfloat dist;
 		gfloat step;
+		gfloat reach;
 		gboolean clear;
 
 		actor = &g_array_index(self->actors, LfxActor, i);
@@ -5285,7 +5563,9 @@ lfx_level_step_hostiles(
 		 * or a hit sets alert.  Friendliness above 0 is not an
 		 * enemy.
 		 */
-		if (actor->dead || actor->friendliness > 0 || actor->life <= 0.0f || !actor->alert) {
+		if (actor->dead || actor->friendliness > 0 || actor->life <= 0.0f || !actor->alert
+			|| g_strcmp0(actor->klass, "APC") == 0
+			|| g_strcmp0(actor->klass, "fish") == 0) {
 			continue;
 		}
 		dx = px - actor->x;
@@ -5336,15 +5616,18 @@ lfx_level_step_hostiles(
 			}
 		}
 		/*
-		 * Melee ignores the wall only when the bodies already
-		 * overlap.  A wall between the eyes blocks the shot.
+		 * Require line of sight and three-dimensional reach. Actors on
+		 * stacked floors can share the player's horizontal coordinates.
 		 */
-		if (dist <= LFX_HOSTILE_MELEE) {
+		if (clear && dist * dist + dy * dy <= LFX_HOSTILE_MELEE * LFX_HOSTILE_MELEE) {
 			dealt += LFX_HOSTILE_MELEE_DPS * dt;
 			hit = TRUE;
 			continue;
 		}
-		if (clear && dist <= LFX_HOSTILE_RANGE && dist > LFX_HOSTILE_MELEE) {
+		/* The unarmed fish stays passive. The larger creature's
+		 * sonar uses the shorter AI range from the weapon table. */
+		reach = g_strcmp0(actor->klass, "Sea_Creature") == 0 ? LFX_SONAR_RANGE : LFX_HOSTILE_RANGE;
+		if (clear && dist * dist + dy * dy <= reach * reach) {
 			dealt += LFX_HOSTILE_SHOT_DPS * dt;
 			hit = TRUE;
 		}
@@ -5870,7 +6153,36 @@ lfx_level_trigger_at(
 		dz = z - trigger->z;
 		d = dx * dx + dy * dy + dz * dz;
 		if (d > trigger->radius * trigger->radius) {
-			continue;
+			guint axis;
+			gint link;
+
+			/* Tall hangar exits span multiple decks. Project onto
+			 * the stored local axes beyond the interaction radius. */
+			if (trigger->size[2] <= 2.0f * trigger->radius || fabsf(dy) <= trigger->radius) {
+				continue;
+			}
+			for (axis = 0; axis < 3; axis++) {
+				const gfloat *v;
+
+				v = &trigger->axes[axis * 3];
+				if (!(fabsf(dx * v[0] + dy * v[1] + dz * v[2]) <= trigger->size[axis] * 0.5f)) {
+					break;
+				}
+			}
+			if (axis < 3) {
+				continue;
+			}
+			for (link = 0; link < trigger->n_links; link++) {
+				gint event;
+
+				event = lfx_level_exit_event(self, trigger->links[link], NULL);
+				if (trigger->in_vehicle || (event >= 0 && g_strcmp0(lfx_level_event_kind(self, event), "Load_Level") == 0)) {
+					break;
+				}
+			}
+			if (link == trigger->n_links) {
+				continue;
+			}
 		}
 		if (!found || d < best_d) {
 			best = i;
@@ -6006,6 +6318,59 @@ lfx_level_trigger_is_automatic(
 	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
 	trigger = trigger_at_index(self, index);
 	return trigger != NULL && trigger->automatic;
+}
+
+gint
+lfx_level_exit_event(
+	LfxLevel *self,
+	gint      uid,
+	gfloat   *delay
+){
+	gint index;
+	gint target;
+	LfxEvent *event;
+
+	if (delay != NULL) {
+		*delay = 0.0f;
+	}
+	index = lfx_level_event_for_uid(self, uid);
+	if (index < 0) {
+		return -1;
+	}
+	event = &g_array_index(self->events, LfxEvent, index);
+	/* A particle switch can start the exit timer. Follow just the
+	 * stored timer link, never an arbitrary chain of effects. */
+	if (g_strcmp0(event->kind, "Particle_State") == 0 && event->link >= 0) {
+		target = lfx_level_event_for_uid(self, event->link);
+		if (target < 0 || g_strcmp0(lfx_level_event_kind(self, target), "Delay") != 0) {
+			return index;
+		}
+		event = &g_array_index(self->events, LfxEvent, target);
+	}
+	/* Resolve a timer and at most one camera sequence. Never follow
+	 * arbitrary links, which can cycle or refer to world objects. */
+	if (event->link < 0 || (g_strcmp0(event->kind, "Delay") != 0
+		&& g_strcmp0(event->kind, "Cutscene") != 0)) {
+		return index;
+	}
+	target = lfx_level_event_for_uid(self, event->link);
+	if (target >= 0 && g_strcmp0(event->kind, "Delay") == 0
+		&& g_strcmp0(lfx_level_event_kind(self, target), "Cutscene") == 0) {
+		LfxEvent *scene;
+
+		scene = &g_array_index(self->events, LfxEvent, target);
+		target = lfx_level_event_for_uid(self, scene->link);
+		if (target >= 0 && delay != NULL && g_strcmp0(lfx_level_event_kind(self, target), "Load_Level") == 0) {
+			*delay = scene->delay;
+		}
+	}
+	if (target < 0 || g_strcmp0(lfx_level_event_kind(self, target), "Load_Level") != 0) {
+		return index;
+	}
+	if (delay != NULL && isfinite(event->delay) && event->delay > 0.0f) {
+		*delay += event->delay;
+	}
+	return target;
 }
 
 gint
@@ -6202,7 +6567,10 @@ inject_closed_movers(LfxLevel *level)
 				continue;
 			}
 			g_array_append_vals(level->collision, tri, 3);
-			append_blank_paint(level);
+			if (level->paints == NULL) {
+				level->paints = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
+			}
+			append_mover_paint(level->paints, i + 1);
 			added = TRUE;
 		}
 	}
@@ -6226,19 +6594,26 @@ inject_closed_movers(LfxLevel *level)
 	rebuild_mesh_from_collision(level);
 }
 
+/* A door group that rises one doorway height is a shutter. Its
+ * remote switch opens it without lifting the player at the switch. */
+static gboolean
+short_shutter(const LfxMover *mover)
+{
+	return mover->is_door && mover->travel_dy >= 2.0f && mover->travel_dy < 4.0f;
+}
+
 /*
- * Drop the closed copy of a mover and append the slid copy.  The
- * closed triangles were added at load, so a vertex match against the
- * placed slab removes them.  The open pose is origin plus the
- * keyframe delta.  A second call finds the slab already open.
+ * Remove exactly the faces placed by this mover. A shared vertex
+ * alone does not distinguish a slab from a neighbouring floor.
  */
 static gboolean
-slide_mover(LfxLevel *self, LfxMover *mover)
+slide_part(LfxLevel *self, LfxMover *mover)
 {
 	GArray *kept;
 	guint i;
 	gint k;
 	gboolean removed;
+	guint owner;
 
 	if (mover == NULL || mover->open || mover->local == NULL) {
 		return FALSE;
@@ -6252,7 +6627,8 @@ slide_mover(LfxLevel *self, LfxMover *mover)
 	 * first call marks it and leaves the slab where it is.  Later
 	 * frames nudge it.  A sideways door still slides in one call.
 	 */
-	if (fabsf(mover->travel_dy) >= 2.0f || fabsf(mover->open_dy) >= 2.0f) {
+	if (!short_shutter(mover)
+		&& (fabsf(mover->travel_dy) >= 2.0f || fabsf(mover->open_dy) >= 2.0f)) {
 		if (mover->riding) {
 			return FALSE;
 		}
@@ -6272,6 +6648,7 @@ slide_mover(LfxLevel *self, LfxMover *mover)
 		}
 		return TRUE;
 	}
+	owner = (guint)(mover - (LfxMover *)self->movers->data) + 1;
 	kept = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
 	{
 		GArray *kept_paint;
@@ -6280,47 +6657,11 @@ slide_mover(LfxLevel *self, LfxMover *mover)
 	removed = FALSE;
 	for (i = 0; i + 2 < self->collision->len; i += 3) {
 		LfxVec3 *tri;
-		gboolean mine;
-		gint v;
 		LfxFacePaint paint;
 
 		tri = &g_array_index(self->collision, LfxVec3, i);
-		if (self->paints != NULL && i / 3 < self->paints->len) {
-			paint = g_array_index(self->paints, LfxFacePaint, i / 3);
-		} else {
-			memset(&paint, 0, sizeof(paint));
-			paint.tex = -1;
-			paint.lm = -1;
-		}
-		/*
-		 * The closed slab was appended from this brush.  A room
-		 * triangle near the origin is not one of those verts.
-		 * Match a vertex of the stored local mesh, rotated and
-		 * placed, within a centimetre.
-		 */
-		mine = FALSE;
-		for (v = 0; v < 3 && !mine; v++) {
-			gint s;
-
-			for (s = 0; s < (gint)mover->local->len; s++) {
-				LfxVec3 world;
-				LfxVec3 *src;
-				gfloat dx;
-				gfloat dy;
-				gfloat dz;
-
-				src = &g_array_index(mover->local, LfxVec3, s);
-				mover_world_vert(mover, src->x, src->y, src->z, 0.0f, 0.0f, 0.0f, &world);
-				dx = tri[v].x - world.x;
-				dy = tri[v].y - world.y;
-				dz = tri[v].z - world.z;
-				if (dx * dx + dy * dy + dz * dz < 1e-4f) {
-					mine = TRUE;
-					break;
-				}
-			}
-		}
-		if (mine) {
+		paint = paint_at(self, i / 3);
+		if (paint.mover == owner) {
 			removed = TRUE;
 			continue;
 		}
@@ -6364,7 +6705,7 @@ slide_mover(LfxLevel *self, LfxMover *mover)
 			);
 		}
 		g_array_append_vals(kept, tri, 3);
-		append_blank_paint(self);
+		append_mover_paint(self->paints, owner);
 	}
 	g_array_unref(self->collision);
 	self->collision = kept;
@@ -6547,10 +6888,12 @@ nudge_mover(
 	GArray *kept;
 	guint i;
 	gboolean removed;
+	guint owner;
 
 	if (mover == NULL || mover->local == NULL || self->collision == NULL) {
 		return FALSE;
 	}
+	owner = (guint)(mover - (LfxMover *)self->movers->data) + 1;
 	kept = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
 	{
 		GArray *kept_paint;
@@ -6559,35 +6902,11 @@ nudge_mover(
 	removed = FALSE;
 	for (i = 0; i + 2 < self->collision->len; i += 3) {
 		LfxVec3 *tri;
-		gboolean mine;
-		gint v;
 		LfxFacePaint paint;
 
 		tri = &g_array_index(self->collision, LfxVec3, i);
 		paint = paint_at(self, i / 3);
-		mine = FALSE;
-		for (v = 0; v < 3 && !mine; v++) {
-			gint s;
-
-			for (s = 0; s < (gint)mover->local->len; s++) {
-				LfxVec3 world;
-				LfxVec3 *src;
-				gfloat dx;
-				gfloat ddy;
-				gfloat dz;
-
-				src = &g_array_index(mover->local, LfxVec3, s);
-				mover_world_vert(mover, src->x, src->y, src->z, 0.0f, 0.0f, 0.0f, &world);
-				dx = tri[v].x - world.x;
-				ddy = tri[v].y - world.y;
-				dz = tri[v].z - world.z;
-				if (dx * dx + ddy * ddy + dz * dz < 1e-3f) {
-					mine = TRUE;
-					break;
-				}
-			}
-		}
-		if (mine) {
+		if (paint.mover == owner) {
 			removed = TRUE;
 			continue;
 		}
@@ -6614,7 +6933,7 @@ nudge_mover(
 				mover_world_vert(mover, src->x, src->y, src->z, 0.0f, 0.0f, 0.0f, &tri[v]);
 			}
 			g_array_append_vals(kept, tri, 3);
-			append_blank_paint(self);
+			append_mover_paint(kept_paint, owner);
 		}
 	}
 	g_array_unref(self->collision);
@@ -6633,6 +6952,168 @@ nudge_mover(
 	return TRUE;
 }
 
+/* Only tracks whose terminal event resolves to a level load are
+ * campaign trains. Ordinary gates also have end-of-travel events. */
+static LfxMover *
+exit_train(LfxLevel *self)
+{
+	guint i;
+
+	for (i = 0; self->movers != NULL && i < self->movers->len; i++) {
+		LfxMover *part;
+		gint event;
+
+		part = &g_array_index(self->movers, LfxMover, i);
+		if (part->track_len < 2) {
+			continue;
+		}
+		event = lfx_level_exit_event(self, part->terminal, NULL);
+		if (event >= 0 && g_strcmp0(lfx_level_event_kind(self, event), "Load_Level") == 0) {
+			return part;
+		}
+	}
+	return NULL;
+}
+
+/* The first switch calls the train directly or through a timer.
+ * Subsequent platforms have a trigger centred on the track key. */
+static gint
+station_trigger(LfxLevel *self, LfxMover *car, gint stop)
+{
+	guint i;
+
+	for (i = 0; i < lfx_level_get_n_triggers(self); i++) {
+		LfxTrigger *trigger;
+		gint n;
+
+		trigger = trigger_at_index(self, i);
+		if (stop > 0) {
+			if (hypotf(trigger->x - car->track[stop].x, trigger->z - car->track[stop].z) < 1.0f
+				&& fabsf(trigger->y - car->track[stop].y) < 2.0f && trigger->n_links > 0) {
+				return (gint)i;
+			}
+			continue;
+		}
+		for (n = 0; n < trigger->n_links; n++) {
+			gint link;
+			gint event;
+
+			link = trigger->links[n];
+			event = lfx_level_event_for_uid(self, link);
+			if (event >= 0 && g_strcmp0(lfx_level_event_kind(self, event), "Delay") == 0) {
+				link = lfx_level_event_link(self, event);
+			}
+			if (link == car->key_uids[0]) {
+				return (gint)i;
+			}
+		}
+	}
+	return -1;
+}
+
+gint
+lfx_level_train_stop(LfxLevel *self)
+{
+	LfxMover *car;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), -1);
+	car = exit_train(self);
+	return car != NULL ? station_trigger(self, car, car->stop) : -1;
+}
+
+gboolean
+lfx_level_train_use(
+	LfxLevel *self,
+	guint     index,
+	gfloat   *feet,
+	gint     *event
+){
+	LfxMover *car;
+	LfxVec3 *start;
+	LfxVec3 *end;
+	LfxVec3 delta;
+	gint next;
+	guint i;
+	gboolean passenger;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	g_return_val_if_fail(feet != NULL && event != NULL, FALSE);
+	*event = -1;
+	car = exit_train(self);
+	if (car == NULL || car->stop >= car->track_len - 1
+		|| station_trigger(self, car, car->stop) != (gint)index) {
+		return FALSE;
+	}
+	start = &car->track[car->stop];
+	passenger = hypotf(feet[0] - start->x, feet[2] - start->z) < 3.5f
+		&& fabsf(feet[1] - start->y) < 3.5f;
+	{
+		LfxTrigger *trigger;
+
+		trigger = trigger_at_index(self, index);
+		if (trigger == NULL || hypotf(hypotf(feet[0] - trigger->x, feet[2] - trigger->z),
+			feet[1] + 0.9f - trigger->y) > trigger->radius) {
+			return FALSE;
+		}
+	}
+	next = car->stop + 1;
+	while (next < car->track_len - 1 && station_trigger(self, car, next) < 0) {
+		next++;
+	}
+	if (!passenger && (car->stop != 0 || next == car->track_len - 1)) {
+		return FALSE;
+	}
+	end = &car->track[next];
+	delta.x = end->x - start->x;
+	delta.y = end->y - start->y;
+	delta.z = end->z - start->z;
+	/* Translate owned faces together, preserving the cabin's local
+	 * geometry and avoiding a mesh rebuild per individual brush. */
+	for (i = 0; i + 2 < self->collision->len; i += 3) {
+		guint owner;
+		guint j;
+
+		owner = paint_at(self, i / 3).mover;
+		if (owner == 0 || owner > self->movers->len
+			|| g_array_index(self->movers, LfxMover, owner - 1).group_uid != car->group_uid) {
+			continue;
+		}
+		for (j = i; j < i + 3; j++) {
+			LfxVec3 *v;
+
+			v = &g_array_index(self->collision, LfxVec3, j);
+			v->x += delta.x;
+			v->y += delta.y;
+			v->z += delta.z;
+		}
+	}
+	for (i = 0; i < self->movers->len; i++) {
+		LfxMover *part;
+
+		part = &g_array_index(self->movers, LfxMover, i);
+		if (part->group_uid == car->group_uid) {
+			part->origin[0] += delta.x;
+			part->origin[1] += delta.y;
+			part->origin[2] += delta.z;
+			part->stop = next;
+		}
+	}
+	g_clear_object(&self->collision_mesh);
+	g_clear_object(&self->nav);
+	g_clear_pointer(&self->floor_centres, g_array_unref);
+	self->route_set = FALSE;
+	rebuild_mesh_from_collision(self);
+	if (passenger) {
+		feet[0] += delta.x;
+		feet[1] += delta.y;
+		feet[2] += delta.z;
+		if (next == car->track_len - 1) {
+			*event = car->terminal;
+		}
+	}
+	return TRUE;
+}
+
 gboolean
 lfx_level_ride_movers(
 	LfxLevel *self,
@@ -6646,6 +7127,8 @@ lfx_level_ride_movers(
 	guint i;
 	gboolean rode;
 	gfloat ny;
+	gfloat start_x = x;
+	gfloat start_z = z;
 
 	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
 	if (self->movers == NULL) {
@@ -6665,6 +7148,41 @@ lfx_level_ride_movers(
 
 		mover = &g_array_index(self->movers, LfxMover, i);
 		if (!mover->riding || mover->open) {
+			continue;
+		}
+		if (mover->transit.x != 0.0f || mover->transit.z != 0.0f) {
+			guint j;
+
+			mover->riding = FALSE;
+			/* The boarding switch sits at the edge of the platform.
+			 * Accept the player on the apron or inside the cabin. */
+			if (hypotf(start_x - mover->origin[0], start_z - mover->origin[2]) > 3.0f
+				|| y < mover->origin[1] - 2.5f || y > mover->origin[1] + 1.0f) {
+				continue;
+			}
+			for (j = 0; j < self->movers->len; j++) {
+				LfxMover *part;
+
+				part = &g_array_index(self->movers, LfxMover, j);
+				if (part->group_uid != mover->group_uid || part->open) {
+					continue;
+				}
+				part->origin[0] += mover->transit.x;
+				part->origin[2] += mover->transit.z;
+				nudge_mover(self, part, mover->transit.y);
+				part->open = TRUE;
+				part->riding = FALSE;
+			}
+			if (!rode) {
+				x += mover->transit.x;
+				ny += mover->transit.y;
+				z += mover->transit.z;
+				rode = TRUE;
+			}
+			rebuild_mesh_from_collision(self);
+			g_clear_object(&self->nav);
+			g_clear_pointer(&self->floor_centres, g_array_unref);
+			self->route_set = FALSE;
 			continue;
 		}
 		left = fabsf(mover->open_dy) - mover->ridden;
@@ -6742,40 +7260,11 @@ lfx_level_ride_movers(
 					kept_paint = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
 				for (ti = 0; ti + 2 < self->collision->len; ti += 3) {
 					LfxVec3 *tri;
-					gboolean mine;
-					gint v;
 					LfxFacePaint paint;
 
 					tri = &g_array_index(self->collision, LfxVec3, ti);
 					paint = paint_at(self, ti / 3);
-					mine = FALSE;
-					for (v = 0; v < 3 && !mine; v++) {
-						gint s;
-
-						for (s = 0; s < (gint)mover->local->len; s++) {
-							LfxVec3 world;
-							LfxVec3 *src;
-							gfloat ddx;
-							gfloat ddy;
-							gfloat ddz;
-
-							src = &g_array_index(mover->local, LfxVec3, s);
-							mover_world_vert(mover, src->x, src->y, src->z, 0.0f, 0.0f, 0.0f, &world);
-							ddx = tri[v].x - world.x;
-							ddy = tri[v].y - world.y;
-							ddz = tri[v].z - world.z;
-							if (ddx * ddx + ddy * ddy + ddz * ddz < 1e-3f) {
-								mine = TRUE;
-								break;
-							}
-						}
-					}
-					/*
-					 * The arrived car is the doorway.  Its
-					 * floor and its rim both stop the walk.
-					 * The hall floor is the static mesh.
-					 */
-					if (mine) {
+					if (paint.mover == i + 1) {
 						continue;
 					}
 					g_array_append_vals(kept, tri, 3);
@@ -6817,6 +7306,35 @@ lfx_level_ride_movers(
 		*out_z = z;
 	}
 	return rode;
+}
+
+/* A trigger addresses any key in the group. Move each closed part
+ * exactly once, even if several linked keys refer to the same gate. */
+static gboolean
+slide_mover(LfxLevel *self, LfxMover *mover)
+{
+	gboolean moved;
+	guint i;
+
+	/* Defer departure until the controller supplies the passenger
+	 * position. A distant switch must not carry a bystander. */
+	if (mover->transit.x != 0.0f || mover->transit.z != 0.0f) {
+		mover->riding = !mover->open;
+		return mover->riding;
+	}
+	moved = slide_part(self, mover);
+	if (mover->group_uid < 0 || fabsf(mover->travel_dy) >= 2.0f) {
+		return moved;
+	}
+	for (i = 0; i < self->movers->len; i++) {
+		LfxMover *part;
+
+		part = &g_array_index(self->movers, LfxMover, i);
+		if (part != mover && part->group_uid == mover->group_uid && slide_part(self, part)) {
+			moved = TRUE;
+		}
+	}
+	return moved;
 }
 
 gboolean
@@ -6927,7 +7445,14 @@ lfx_level_slide_linked(
 				stood = before;
 				if (lfx_level_ride_movers(self, mover->origin[0], before + 0.5f, mover->origin[2], NULL, NULL, NULL)
 					|| mover->open) {
+					/* Return the platform this switch actually moved. */
 					rise += mover->origin[1] - stood;
+					if (px != NULL) {
+						*px = mover->origin[0];
+					}
+					if (pz != NULL) {
+						*pz = mover->origin[2];
+					}
 					moved = TRUE;
 					self->mover_moved = TRUE;
 				}
@@ -6941,22 +7466,6 @@ lfx_level_slide_linked(
 	}
 	if (dy != NULL) {
 		*dy = rise;
-	}
-	if (px != NULL && self->movers != NULL) {
-		guint mi;
-
-		for (mi = 0; mi < self->movers->len; mi++) {
-			LfxMover *done;
-
-			done = &g_array_index(self->movers, LfxMover, mi);
-			if (fabsf(done->travel_dy) < 2.0f) {
-				continue;
-			}
-			*px = done->origin[0];
-			if (pz != NULL) {
-				*pz = done->origin[2];
-			}
-		}
 	}
 	/*
 	 * slide_mover already rebuilds the drawn mesh and drops the
@@ -7009,6 +7518,12 @@ lfx_level_open_door(
 			 * when the volume covers it on XZ.  A lift whose
 			 * travel is many metres is not that slab.
 			 */
+			if (mover != NULL && short_shutter(mover)) {
+				if (slide_mover(self, mover)) {
+					self->mover_moved = TRUE;
+				}
+				continue;
+			}
 			if (mover != NULL && fabsf(mover->travel_dy) < 2.0f) {
 				gfloat dx;
 				gfloat dy;
@@ -7304,6 +7819,21 @@ lfx_level_mover_travel(
 		*dz = mover->open_dz;
 	}
 	return TRUE;
+}
+
+gboolean
+lfx_level_mover_is_lift(LfxLevel *self, guint index)
+{
+	LfxMover *mover;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	if (self->movers == NULL || index >= self->movers->len) {
+		return FALSE;
+	}
+	mover = &g_array_index(self->movers, LfxMover, index);
+	/* Short vertical doors share the travel of one-storey lifts.
+	 * Long shaft platforms sometimes also carry the door flag. */
+	return fabsf(mover->travel_dy) >= (mover->is_door ? 8.0f : 4.0f);
 }
 
 gboolean
@@ -10590,22 +11120,133 @@ rebuild_mesh_from_collision(LfxLevel *self)
 	g_clear_object(&self->collision_mesh);
 }
 
+/* Water is rendered in the normal face list. Only a horizontal
+ * USERBMAP at a stored liquid surface is permeable to the capsule. */
+static gboolean
+liquid_face(LfxLevel *self, guint offset)
+{
+	LfxVec3 *tri;
+	LfxFacePaint paint;
+	gfloat surface;
+	gfloat x;
+	gfloat z;
+
+	tri = &g_array_index(self->collision, LfxVec3, offset);
+	if (fabsf(tri[0].y - tri[1].y) > 0.001f || fabsf(tri[0].y - tri[2].y) > 0.001f) {
+		return FALSE;
+	}
+	paint = paint_at(self, offset / 3);
+	if (paint.tex < 0 || g_strcmp0(lfx_level_get_texture_name(self, paint.tex), "USERBMAP") != 0) {
+		return FALSE;
+	}
+	x = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
+	z = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
+	return lfx_level_liquid_surface(self, x, tri[0].y - 0.01f, z, &surface)
+		&& fabsf(surface - tri[0].y) < 0.02f;
+}
+
 static gboolean
 ensure_collision(
 	LfxLevel *self,
 	GError  **error
 ){
+	g_autoptr(GArray) solid = NULL;
+	g_autofree guint32 *tags = NULL;
+	GArray *faces;
+	guint i;
+
 	if (self->collision_mesh != NULL) {
 		return TRUE;
 	}
+	faces = self->collision;
+	tags = g_new(guint32, faces->len / 3);
+	if (self->has_water) {
+		solid = g_array_sized_new(FALSE, FALSE, sizeof(LfxVec3), faces->len);
+		for (i = 0; i + 2 < faces->len; i += 3) {
+			if (!liquid_face(self, i)) {
+				tags[solid->len / 3] = paint_at(self, i / 3).pane;
+				g_array_append_vals(solid, &g_array_index(faces, LfxVec3, i), 3);
+			}
+		}
+		faces = solid;
+	} else {
+		for (i = 0; i < faces->len / 3; i++) {
+			tags[i] = paint_at(self, i).pane;
+		}
+	}
 	self->collision_mesh = lrg_collision_mesh_new();
-	return lrg_collision_mesh_set_triangles(
-		self->collision_mesh,
-		(const gfloat *)self->collision->data,
-		self->collision->len * 3,
-		NULL,
-		error
-	);
+	if (!lrg_collision_mesh_set_triangles(self->collision_mesh, (const gfloat *)faces->data,
+		faces->len * 3, tags, error)) {
+		g_clear_object(&self->collision_mesh);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static void
+remove_pane(
+	LfxLevel *self,
+	guint32   pane
+){
+	guint i;
+	guint kept;
+
+	/* Compact vertices and their paint together. Adjacent panes and
+	 * the metal frame can share vertices with the broken polygon. */
+	kept = 0;
+	for (i = 0; i < self->collision->len / 3; i++) {
+		LfxFacePaint paint;
+
+		paint = paint_at(self, i);
+		if (paint.pane == pane) {
+			continue;
+		}
+		if (kept != i) {
+			memcpy(&g_array_index(self->collision, LfxVec3, 3 * kept),
+				&g_array_index(self->collision, LfxVec3, 3 * i), 3 * sizeof(LfxVec3));
+			g_array_index(self->paints, LfxFacePaint, kept) = paint;
+		}
+		kept++;
+	}
+	g_array_set_size(self->collision, 3 * kept);
+	g_array_set_size(self->paints, kept);
+	g_clear_object(&self->nav);
+	g_clear_pointer(&self->floor_centres, g_array_unref);
+	g_clear_pointer(&self->route_path, g_array_unref);
+	self->route_set = FALSE;
+	self->route_hold = FALSE;
+	self->route_still = 0;
+	self->route_gain_set = FALSE;
+	rebuild_mesh_from_collision(self);
+}
+
+gboolean
+lfx_level_shatter_window(
+	LfxLevel     *self,
+	const gfloat  origin[3],
+	const gfloat  direction[3],
+	gfloat        range
+){
+	LrgCollisionHit hit;
+	gfloat limit;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	g_return_val_if_fail(origin != NULL && direction != NULL, FALSE);
+	if (!ensure_collision(self, NULL)
+		|| !lrg_collision_mesh_raycast(self->collision_mesh, origin, direction, range, &hit)
+		|| hit.tag == 0) {
+		return FALSE;
+	}
+	/* Some windows have two coincident, oppositely wound polygons.
+	 * Only remove a second face at the original contact distance. */
+	limit = hit.distance + 0.001f;
+	remove_pane(self, hit.tag);
+	if (ensure_collision(self, NULL)
+		&& lrg_collision_mesh_raycast(self->collision_mesh, origin, direction, limit, &hit)
+		&& hit.tag != 0 && hit.distance >= limit - 0.002f) {
+		remove_pane(self, hit.tag);
+	}
+	return TRUE;
 }
 
 LrgMeshData *
