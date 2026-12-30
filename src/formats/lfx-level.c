@@ -6131,6 +6131,75 @@ lfx_level_take_item(
 	return TRUE;
 }
 
+/* Store indices into this installation's map, never pack members.
+ * The four lists represent consumed items, kills, events and doors. */
+GVariant *
+lfx_level_checkpoint(LfxLevel *self)
+{
+	GVariantBuilder lists[4];
+	guint i;
+
+	for (i = 0; i < 4; i++) {
+		g_variant_builder_init(&lists[i], G_VARIANT_TYPE("au"));
+	}
+	for (i = 0; i < self->items->len; i++) {
+		if (g_array_index(self->items, LfxItem, i).taken) {
+			g_variant_builder_add(&lists[0], "u", i);
+		}
+	}
+	for (i = 0; i < self->actors->len; i++) {
+		if (g_array_index(self->actors, LfxActor, i).dead) {
+			g_variant_builder_add(&lists[1], "u", i);
+		}
+	}
+	for (i = 0; i < self->events->len; i++) {
+		if (lfx_level_event_fired(self, i)) {
+			g_variant_builder_add(&lists[2], "u", i);
+		}
+	}
+	for (i = 0; i < self->triggers->len; i++) {
+		if (lfx_level_door_is_open(self, i)) {
+			g_variant_builder_add(&lists[3], "u", i);
+		}
+	}
+	return g_variant_new("(auauauau)", &lists[0], &lists[1], &lists[2], &lists[3]);
+}
+
+/* Reapply state without shooting characters or replaying pickup rewards.
+ * Out-of-range references can come from a different map revision. */
+void
+lfx_level_restore_checkpoint(
+	LfxLevel *self,
+	GVariant *state
+){
+	guint list;
+
+	for (list = 0; list < 4; list++) {
+		g_autoptr(GVariant) indices = g_variant_get_child_value(state, list);
+		GVariantIter iter;
+		guint i;
+
+		g_variant_iter_init(&iter, indices);
+		while (g_variant_iter_next(&iter, "u", &i)) {
+			if (list == 0 && i < self->items->len) {
+				lfx_level_take_item(self, i);
+			} else if (list == 1 && i < self->actors->len) {
+				LfxActor *actor;
+
+				actor = &g_array_index(self->actors, LfxActor, i);
+				actor->dead = TRUE;
+				actor->life = 0;
+				actor->death_duration = 0;
+			} else if (list == 2 && i < self->events->len) {
+				lfx_level_mark_event(self, i);
+			} else if (list == 3 && i < self->triggers->len && !lfx_level_door_is_open(self, i)
+				&& lfx_level_open_door(self, i)) {
+				lfx_level_door_cut(self, i);
+			}
+		}
+	}
+}
+
 guint
 lfx_level_add_event(
 	LfxLevel    *self,

@@ -503,6 +503,11 @@ test_save_and_vehicle(void)
 	lfx_session_get_feet(session, &x, &y, &z);
 	before = lfx_level_get_file_name(lfx_session_get_level(session));
 	g_assert_cmpstr(before, ==, "L1S1.rfl");
+	/* Save state that cannot be recovered from a fresh map load. */
+	lfx_level_damage_hostile(level, 0, 10000);
+	g_assert_true(lfx_level_take_item(level, 0));
+	lfx_level_add_item(level, "Shotgun", x, y + 0.9f, z, 8);
+	lfx_session_set_difficulty(session, LFX_DIFFICULTY_HARD);
 	path = g_build_filename(g_get_tmp_dir(), "librefaction-play-save.txt", NULL);
 	remove(path);
 	/*
@@ -528,6 +533,11 @@ test_save_and_vehicle(void)
 	g_assert_cmpstr(lfx_session_get_shot(restored), ==, "loaded");
 	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(restored)), ==, "L1S1.rfl");
 	g_assert_cmpfloat(lfx_session_get_health(restored), ==, 65.0f);
+	g_assert_cmpstr(lfx_session_get_weapon(restored), ==, "Shotgun");
+	g_assert_cmpfloat(lfx_session_hostile_life(restored, 0), ==, 0);
+	g_assert_false(lfx_level_take_item(lfx_session_get_level(restored), 0));
+	lfx_session_damage(restored, 10);
+	g_assert_cmpfloat(lfx_session_get_health(restored), ==, 50);
 	{
 		gfloat rx;
 		gfloat ry;
@@ -1624,6 +1634,11 @@ test_pickup_and_credits(void)
 	}
 	g_assert_cmpstr(lfx_session_get_shot(loaded), ==, "next level");
 	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(loaded)), ==, "L1S2.rfl");
+	/* Entering the next map readies the rifle, but keeps the last pickup. */
+	lfx_session_hold_key(GRL_KEY_Q, TRUE);
+	lfx_session_frame_loaded(menu, 1.0f / 60);
+	lfx_session_hold_key(GRL_KEY_Q, FALSE);
+	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Remote Charges");
 
 	/* Use only finishes the campaign inside the final console volume. */
 	{
@@ -1697,6 +1712,12 @@ test_rifle_reload(void)
 	blob = lfx_session_save(session, "room");
 	g_assert_nonnull(strstr(blob, "reserve 188\n"));
 	g_assert_true(lfx_session_load_save(session, "lfx-save 1\nlevel room\nfeet 0 0 0\nhealth 100\nammo 0\nreserve 3\n", NULL, &error));
+	/* A truncated checkpoint must leave the current session intact. */
+	g_assert_false(lfx_session_load_save(session, "lfx-save 1\nlevel room\nfeet 0 0 0\nhealth 1\nammo 10\nreserve 3\nstate (", NULL, &error));
+	g_assert_nonnull(error);
+	g_clear_error(&error);
+	g_assert_cmpfloat(lfx_session_get_health(session), ==, 100);
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 0);
 	g_assert_no_error(error);
 	for (i = 0; i < 180; i++) {
 		lfx_session_tick(session, LFX_MOVE_RELOAD, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);

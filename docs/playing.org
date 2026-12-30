@@ -29,7 +29,7 @@ The front menu accepts mouse hover and left click, or W/S and Enter. Escape back
 | Mouse | Look.  Pitch is clamped. |
 | Shift | Sprint |
 | 1 | Equip the assault rifle without reloading. |
-| Q | Cycle through the weapons collected in this level, starting with the most recent pickup when switching from the rifle. |
+| Q | Cycle through collected weapons, starting with the most recent new weapon when switching from the rifle. |
 | R | Reload the rifle. The magazine holds 42 rounds and the reserve starts at 200 per map. Reloading takes 1.35 seconds and equips the rifle. |
 | Left click | Hold to repeat rifle fire. Hitscan with the held weapon.  A riot stick only connects inside 2.5 m.  A character loaded with the level loses life. |
 | E or F | Use.  Opens a door the capsule is inside.  Finishes an armed exit by loading the file that volume's Load_Level names.  A volume the player has not left does not finish the map, so use in the start room stays on that file.  An armed automatic exit fires when the capsule walks into it.  The window reads this key every frame. |
@@ -52,7 +52,7 @@ The fighter HUD shows remaining hull as a percentage and rounds in the mounted g
 
 The segmented white reticle flashes red diagonals when an attack damages an enemy. A wall still stops the ray. Human targets use a standing cylinder, so a shot at the boots can connect and a shot clear of the shoulder misses. Friendly bystanders can run from nearby impacts. Their escape move uses local terrain and collision checks; it does not plan a route to safety.
 
-Automatic collection checks for a clear line within 1.65 m of the torso. At full health, healing items remain in the world and other items beside them can still be collected. Suit repair currently shares the health pool. Weapons still share ammunition and the inventory resets on map changes.
+Automatic collection checks for a clear line within 1.65 m of the torso. At full health, healing items remain in the world and other items beside them can still be collected. Suit repair currently shares the health pool.
 
 The first campaign room, textured from the install =maps*.vpp= members named by that level, from the file's player start.  The stored facing is yaw only.  The first look pitches down so the wall in front of the eye is in the frame.  =LIBREFACTION_PROOF_FEET= as =x y z= or =x y z yaw pitch= stands a proof frame past that start.  A normal launch leaves it unset.  Those members are dark rock.  The lightmap tints a corner and does not crush the member.  A face named =USERBMAP= stays the flat shade.  Walking into a wall stops the capsule.  G on a shallow panel nicks the wall and leaves the floor.  G on any other soft solid cuts a sphere.  A step that lands more than 20 m below every stored floor is refused, so a blast hole with no floor does not drop the player out of the map.  A click on a wall reports a distance.  Completing the level exit loads the next campaign file in install order.
 
@@ -98,4 +98,4 @@ These are basic encounter behaviours. Full patrol scripts, squad tactics, weapon
 
 Enter after death rebuilds the current level with fresh enemies and pickups. The retry preserves the entrance, facing, objectives from earlier levels and any fighter or APC carried through the boundary. Falling beyond the bottom of the level now counts as death. F9 remains available after death. F5 cannot overwrite a save while dead.
 
-The weapon list is local to the current map. The save format records the existing ammunition and health fields. It does not serialize the list of collected weapons. Firearms still share an ammunition pool.
+Collected weapons carry across map changes. Each new map readies the rifle and refreshes health and ammunition. Q returns to the latest pickup. Firearms still share ammunition. New saves append a typed state record to the version 1 prefix. F9 and Load Game restore facing, difficulty, inventory, equipped weapon, rockets, goal names and map-local lists of consumed items, kills, fired events and opened doors. Map indices assume the same edition of the installed data. Old saves without the extension still load. Active vehicle state, moving platforms, damaged terrain and living NPC positions are not restored.

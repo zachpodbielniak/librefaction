@@ -407,7 +407,8 @@ lfx_session_save(
  * @level_name: (out) (transfer full) (optional): restored level file
  * @error: (nullable): return location for a #GError
  *
- * Restores position and health.  The caller loads the named level.
+ * Restores player state. The caller loads the named level. Use
+ * lfx_session_read_save() to restore the map checkpoint as well.
  *
  * Returns: %TRUE when the blob was applied
  */
@@ -694,8 +695,8 @@ lfx_session_write_save(
  * @path: a file from #lfx_session_write_save
  * @error: (nullable): return location for a #GError
  *
- * Loads the named level from the session install and restores feet
- * and health.  F9 in the play loop calls this.
+ * Loads the named level from the session install and restores player
+ * state, pickups, kills, fired events and doors. F9 uses this path.
  *
  * Returns: %TRUE when the save was applied
  */

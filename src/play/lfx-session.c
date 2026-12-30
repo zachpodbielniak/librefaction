@@ -115,6 +115,7 @@ typedef struct {
 	gboolean flying, apc;
 	gfloat hull, max_hull;
 	gint cannon_ammo, rockets;
+	guint weapons;
 	GHashTable *goals;
 } LfxEntry;
 
@@ -1349,6 +1350,7 @@ remember_entry(LfxSession *self)
 	entry->max_hull = self->max_hull;
 	entry->cannon_ammo = self->cannon_ammo;
 	entry->rockets = self->rockets;
+	entry->weapons = self->inventory->len;
 	g_clear_pointer(&entry->goals, g_hash_table_unref);
 	entry->goals = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	g_hash_table_iter_init(&iter, self->goals);
@@ -2691,24 +2693,50 @@ lfx_session_save(
 	LfxSession  *self,
 	const gchar *level_name
 ){
+	g_autofree gchar *text = NULL;
+	g_autoptr(GVariant) state = NULL;
+	GVariantBuilder inventory, goals;
+	GHashTableIter iter;
+	gpointer key;
+	guint i;
+
 	g_return_val_if_fail(LFX_IS_SESSION(self), NULL);
+	/* Keep the old prefix readable by earlier versions. Byte strings
+	 * preserve table identifiers even on non-UTF8 installations. */
+	g_variant_builder_init(&inventory, G_VARIANT_TYPE("aay"));
+	for (i = 0; i < self->inventory->len; i++) {
+		g_variant_builder_add(&inventory, "^ay", (const gchar *)self->inventory->pdata[i]);
+	}
+	g_variant_builder_init(&goals, G_VARIANT_TYPE("aay"));
+	g_hash_table_iter_init(&iter, self->goals);
+	while (g_hash_table_iter_next(&iter, &key, NULL)) {
+		g_variant_builder_add(&goals, "^ay", (const gchar *)key);
+	}
+	state = g_variant_ref_sink(g_variant_new("(ddiiuaayaay@(auauauau))",
+		(gdouble)self->yaw, (gdouble)self->pitch, (gint)self->difficulty,
+		self->rockets, self->weapon, &inventory, &goals,
+		self->level ? lfx_level_checkpoint(self->level) :
+			g_variant_new("(auauauau)", NULL, NULL, NULL, NULL)));
+	text = g_variant_print(state, FALSE);
 	return g_strdup_printf(
-		"lfx-save 1\nlevel %s\nfeet %.4f %.4f %.4f\nhealth %.1f\nammo %d\nreserve %d\n",
+		"lfx-save 1\nlevel %s\nfeet %.4f %.4f %.4f\nhealth %.1f\nammo %d\nreserve %d\nstate %s\n",
 		level_name != NULL ? level_name : "",
 		self->feet[0],
 		self->feet[1],
 		self->feet[2],
 		self->health,
 		self->ammo,
-		self->reserve
+		self->reserve, text
 	);
 }
 
-gboolean
-lfx_session_load_save(
+/* Validate the complete extension before modifying the active player. */
+static gboolean
+parse_save(
 	LfxSession  *self,
 	const gchar *blob,
 	gchar      **level_name,
+	GVariant   **world,
 	GError     **error
 ){
 	gchar level[128];
@@ -2718,6 +2746,7 @@ lfx_session_load_save(
 	gfloat health;
 	gint ammo;
 	gint reserve;
+	const gchar *extension;
 
 	reserve = 200;
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
@@ -2732,9 +2761,47 @@ lfx_session_load_save(
 		&health,
 		&ammo,
 		&reserve
-	) < 6) {
+	) < 6 || !isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(health)
+		|| ammo < 0 || ammo > 1000000) {
 		g_set_error(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "save blob is not a librefaction save");
 		return FALSE;
+	}
+	extension = strstr(blob, "\nstate ");
+	if (extension) {
+		g_autoptr(GVariant) state = NULL;
+		g_auto(GStrv) weapons = NULL;
+		g_auto(GStrv) goals = NULL;
+		gdouble yaw, pitch;
+		gint difficulty, rockets;
+		guint weapon, i;
+
+		state = g_variant_parse(G_VARIANT_TYPE("(ddiiuaayaay(auauauau))"),
+			extension + 7, NULL, NULL, error);
+		if (!state) {
+			return FALSE;
+		}
+		g_variant_get(state, "(ddiiu^aay^aay@(auauauau))", &yaw, &pitch,
+			&difficulty, &rockets, &weapon, &weapons, &goals, world);
+		if (!isfinite(yaw) || fabs(yaw) > G_MAXFLOAT || !isfinite(pitch) ||
+			difficulty < 0 || difficulty > LFX_DIFFICULTY_HARD ||
+			rockets < 0 || rockets > 1000000 || weapon >= g_strv_length(weapons) ||
+			g_strcmp0(weapons[0], "Assault Rifle") != 0) {
+			g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Invalid saved player state");
+			return FALSE;
+		}
+		self->difficulty = (LfxDifficulty)difficulty;
+		self->rockets = rockets;
+		lfx_session_set_look(self, yaw, pitch);
+		self->weapon_name = NULL;
+		g_ptr_array_set_size(self->inventory, 0);
+		for (i = 0; weapons[i]; i++) {
+			g_ptr_array_add(self->inventory, g_strdup(weapons[i]));
+		}
+		select_weapon(self, weapon);
+		g_hash_table_remove_all(self->goals);
+		for (i = 0; goals[i]; i++) {
+			g_hash_table_add(self->goals, g_strdup(goals[i]));
+		}
 	}
 	self->feet[0] = x;
 	self->feet[1] = y;
@@ -2747,6 +2814,18 @@ lfx_session_load_save(
 		*level_name = g_strdup(level);
 	}
 	return TRUE;
+}
+
+gboolean
+lfx_session_load_save(
+	LfxSession  *self,
+	const gchar *blob,
+	gchar      **level_name,
+	GError     **error
+){
+	g_autoptr(GVariant) world = NULL;
+
+	return parse_save(self, blob, level_name, &world, error);
 }
 
 static gboolean
@@ -2783,7 +2862,6 @@ swap_level(
 	self->reserve = 200;
 	self->reload_wait = 0.0f;
 	select_weapon(self, 0);
-	g_ptr_array_set_size(self->inventory, 1);
 	self->in_vehicle = FALSE;
 	self->flying = FALSE;
 	self->driving = FALSE;
@@ -2963,6 +3041,10 @@ retry_entry(LfxSession *self)
 	lfx_session_set_look(self, entry.yaw, entry.pitch);
 	self->grounded = entry.grounded;
 	self->rockets = entry.rockets;
+	/* Pickups only append; roll back acquisitions made after entry. */
+	if (entry.weapons && entry.weapons < self->inventory->len) {
+		g_ptr_array_set_size(self->inventory, entry.weapons);
+	}
 	if (entry.flying || entry.apc) {
 		self->in_vehicle = TRUE;
 		self->flying = entry.flying;
@@ -4756,6 +4838,7 @@ lfx_session_read_save(
 	g_autofree gchar *blob = NULL;
 	g_autofree gchar *name = NULL;
 	g_autoptr(LfxSession) saved = NULL;
+	g_autoptr(GVariant) world = NULL;
 	LfxInstall *install;
 
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
@@ -4765,12 +4848,34 @@ lfx_session_read_save(
 	}
 	/* Stage the saved values until the named map and collision world load. */
 	saved = g_object_new(LFX_TYPE_SESSION, NULL);
-	if (!lfx_session_load_save(saved, blob, &name, error)) {
+	if (!parse_save(saved, blob, &name, &world, error)) {
 		return FALSE;
 	}
 	install = self->campaign != NULL ? self->campaign : self->install;
-	if (install != NULL && !lfx_session_load_level(self, install, name, error)) {
-		return FALSE;
+	if (install) {
+		g_autoptr(LfxLevel) loaded = lfx_level_load_named_file(install, name, error);
+
+		if (!loaded) {
+			return FALSE;
+		}
+		if (world) {
+			lfx_level_restore_checkpoint(loaded, world);
+		}
+		if (!swap_level(self, loaded, error)) {
+			return FALSE;
+		}
+	}
+	if (world) {
+		self->difficulty = saved->difficulty;
+		self->rockets = saved->rockets;
+		g_hash_table_unref(self->goals);
+		self->goals = g_steal_pointer(&saved->goals);
+		g_ptr_array_unref(self->inventory);
+		self->inventory = g_steal_pointer(&saved->inventory);
+		self->weapon_name = NULL;
+		select_weapon(self, saved->weapon);
+		remember_entry(self);
+		lfx_session_set_look(self, saved->yaw, saved->pitch);
 	}
 	memcpy(self->feet, saved->feet, sizeof(self->feet));
 	lfx_session_set_health(self, saved->health);
