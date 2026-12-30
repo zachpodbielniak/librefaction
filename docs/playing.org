@@ -24,7 +24,8 @@ Wayland ignores a resize after the window exists, so the size is chosen before t
 | Left click | Hitscan with the held weapon.  A riot stick only connects inside 2.5 m.  A character loaded with the level loses life. |
 | E or F | Use.  Opens a door the capsule is inside.  Finishes an armed exit by loading the file that volume's Load_Level names.  A volume the player has not left does not finish the map, so use in the start room stays on that file.  An armed automatic exit fires when the capsule walks into it.  The window reads this key every frame. |
 | G | Blast.  Subtracts a volume from destructible geometry.  A rocket launcher spends a rocket. |
-| V | Enter the vehicle.  W and S drive it.  A vehicle exit refuses on foot. |
+| V | Enter the vehicle. W and S drive it. A vehicle exit refuses on foot. |
+| Fighter | Board within 3 m of the aircraft. Hold Space to rise, use W or S with mouse pitch to climb or dive, and hold the primary fire button for the mounted gun. Use the hatch switch on ascent. |
 | F5 | Write the save. |
 | F9 | Read the save and reload that level. |
 | Escape | Close the window from the menu.  During play, return to the menu. |
@@ -32,6 +33,8 @@ Wayland ignores a resize after the window exists, so the size is chosen before t
 Deathmatch and Capture the Flag on the menu host that map.  Two =LfxClient= objects join the same host.  A kill scores when the shot is within 2 m of the other client.  A flag capture scores when the client has the flag and stands at the base.
 
 The body is a capsule of radius 0.35 m and height 1.8 m against the solid triangles.  Gravity is 12 m/s².  Space on the ground starts a 5.5 m/s jump. Hold forward at the apex to pull up onto a ledge within 1 m ahead and 2.15 m above the feet. The pull-up is instantaneous and requires clearance above and across the edge.  The step height is 0.45 m and the slope limit is 60 degrees.  A grounded wish is several 0.04 m steps, so a shallow ramp is climbed instead of slid along.  A step that stops while a crouch-height ray ahead is clear lowers the capsule to 1.1 m and stands again when the ceiling is clear.  A living hostile that is already alert walks toward the player at 3.5 m/s.  A catatonic or hidden actor does not shoot until it is alert.  A wall blocks the shot and the straight step.  The walk then follows a baked route around that wall.  Inside 1.2 m it deals 15 hit points a second.  With a clear line of sight inside 40 m it deals 8 hit points a second.  Standing still next to one, or in the open in front of one, dies.  A wall with no way around still stops the walk.
+
+The fighter HUD shows remaining hull as a percentage and rounds in the mounted gun. Hull strength comes from the placed actor. Gun capacity, damage and firing intervals use fixed values from the installed weapon table. Saving and restoring an active flight and manual dismount are still unsupported.
 
 * What you should see
 
@@ -50,7 +53,7 @@ tests/window/run-display.sh headless build/release/librefaction --frames 2 --wid
 
 * Campaign verification
 
-The installed-data test =/campaign/reached= selects New Game on Medium and runs one session from L1S1 through 24 maps into L7S2. It takes the L4S3 → L4S5 → L4S4 branch and checks the entrance positions in L4S5 and L5S4. It steers with map data and waypoints, sets the view direction and submits movement and action inputs at 60 Hz. It approaches the vehicle on foot, operates lifts in both directions and crosses between ladders at the shaft walkway. The descent in L4S1a checks the player height every frame to catch false progress from a lift launching the player above the shaft. It never places the player at an exit or arms a trigger by hand.
+The installed-data test =/campaign/reached= selects New Game on Medium and runs one session from L1S1 through 32 maps into L9S2. It takes the L4S3 → L4S5 → L4S4 branch and checks the entrance positions in L4S5 and L5S4. It steers with map data and waypoints, sets the view direction and submits movement and action inputs at 60 Hz. It approaches the vehicle on foot, operates lifts in both directions and crosses between ladders at the shaft walkway. The descent in L4S1a checks the player height every frame to catch false progress from a lift launching the player above the shaft. It boards the hangar fighter, checks that the aircraft crosses the launch shaft into L7S3, steers through the canyon and waits for the delayed L7S4 transition. It never places the player at an exit or arms a trigger by hand.
 
 This verifies session controls. It does not test physical keyboard or mouse input, rendering, every mission objective or the remainder of the campaign. The separate =/campaign/stored-exits-chain= test places the player near exits and can use campaign-order fallbacks. Its credits result measures map loading and transitions only.
 

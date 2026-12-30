@@ -130,6 +130,11 @@ struct _LfxSession {
 	gboolean                credits;
 	gboolean                dead;
 	gboolean                in_vehicle;
+	gboolean                flying;
+	gfloat                  hull;
+	gfloat                  max_hull;
+	gint                    cannon_ammo;
+	gfloat                  cannon_wait;
 	gfloat                  exit_delay;
 	guint                   exit_trigger;
 	gfloat                  vehicle[3];
@@ -802,13 +807,13 @@ composite_hud_art(
 	if (box < 48) {
 		box = 48;
 	}
-	frame = lfx_shell_hud_art(self->shell, (gint)self->health, self->ammo, &frame_size);
+	frame = lfx_shell_hud_art(self->shell, (gint)lfx_session_get_health(self), lfx_session_get_ammo(self), &frame_size);
 	decoded = frame != NULL ? lfx_image_decode_rgba(frame, frame_size, &fw, &fh, NULL) : NULL;
 	if (decoded != NULL) {
 		paint_rgba_into(rgba, width, height, decoded, fw, fh, 16, height - box - 16, box, box);
 		g_free(decoded);
 	}
-	frame = lfx_shell_hud_ammo_art(self->shell, self->ammo, &frame_size);
+	frame = lfx_shell_hud_ammo_art(self->shell, lfx_session_get_ammo(self), &frame_size);
 	decoded = frame != NULL ? lfx_image_decode_rgba(frame, frame_size, &fw, &fh, NULL) : NULL;
 	if (decoded != NULL && fw > 0) {
 		gint bar_w;
@@ -1978,20 +1983,23 @@ gfloat
 lfx_session_get_health(LfxSession *self)
 {
 	g_return_val_if_fail(LFX_IS_SESSION(self), 0.0f);
-	return self->health;
+	return self->flying ? 100.0f * self->hull / self->max_hull : self->health;
 }
 
 gint
 lfx_session_get_ammo(LfxSession *self)
 {
 	g_return_val_if_fail(LFX_IS_SESSION(self), 0);
-	return self->ammo;
+	return self->flying ? self->cannon_ammo : self->ammo;
 }
 
 const gchar *
 lfx_session_get_weapon(LfxSession *self)
 {
 	g_return_val_if_fail(LFX_IS_SESSION(self), NULL);
+	if (self->flying) {
+		return "Fighter Minigun";
+	}
 	return self->weapon_name != NULL ? self->weapon_name : "";
 }
 
@@ -2055,6 +2063,12 @@ lfx_session_damage(
 	} else if (self->difficulty == LFX_DIFFICULTY_HARD) {
 		scaled *= 1.5f;
 	}
+	/* The hull absorbs hits until the fighter is destroyed. */
+	if (self->flying) {
+		self->hull = MAX(0.0f, self->hull - scaled);
+		self->dead = self->hull <= 0.0f;
+		return;
+	}
 	lfx_session_set_health(self, self->health - scaled);
 }
 
@@ -2072,10 +2086,18 @@ lfx_session_fire(LfxSession *self)
 	guint index;
 
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
-	if (self->dead || self->ammo <= 0 || self->level == NULL) {
+	if (self->dead || lfx_session_get_ammo(self) <= 0 || self->level == NULL) {
 		return FALSE;
 	}
-	self->ammo--;
+	if (self->flying) {
+		if (self->cannon_wait > 0.0f) {
+			return FALSE;
+		}
+		self->cannon_ammo--;
+		self->cannon_wait = 0.05f;
+	} else {
+		self->ammo--;
+	}
 	look_vector(self, &dir[0], &dir[1], &dir[2]);
 	/*
 	 * A riot stick only connects inside 2.5 m and deals less.  A
@@ -2087,7 +2109,9 @@ lfx_session_fire(LfxSession *self)
 
 		damage = 25.0f;
 		range = FIRE_RANGE;
-		if (self->weapon_name != NULL && g_ascii_strcasecmp(self->weapon_name, "Riot Stick") == 0) {
+		if (self->flying) {
+			damage = 100.0f;
+		} else if (self->weapon_name != NULL && g_ascii_strcasecmp(self->weapon_name, "Riot Stick") == 0) {
 			damage = 15.0f;
 			range = 2.5f;
 		} else if (self->weapon_name != NULL && g_ascii_strcasecmp(self->weapon_name, "rail gun") == 0) {
@@ -2243,7 +2267,33 @@ lfx_session_use_door(
 void
 lfx_session_enter_vehicle(LfxSession *self)
 {
+	guint i;
+
 	g_return_if_fail(LFX_IS_SESSION(self));
+	if (self->in_vehicle) {
+		return;
+	}
+	/* Keep ground vehicle controls unless the player boards a fighter. */
+	self->flying = FALSE;
+	for (i = 0; self->level != NULL && i < lfx_level_get_n_entities(self->level); i++) {
+		const gchar *klass;
+		gfloat x;
+		gfloat y;
+		gfloat z;
+
+		if (lfx_level_actor_pose(self->level, i, &klass, &x, &y, &z)
+			&& g_strcmp0(klass, "Fighter01") == 0
+			&& lfx_level_hostile_life(self->level, i) > 0.0f
+			&& hypotf(x - self->feet[0], z - self->feet[2]) < 3.0f
+			&& fabsf(y - self->feet[1]) < 3.0f) {
+			self->max_hull = lfx_level_hostile_life(self->level, i);
+			self->hull = self->max_hull;
+			self->cannon_ammo = 900;
+			self->cannon_wait = 0.1f;
+			self->flying = TRUE;
+			break;
+		}
+	}
 	self->in_vehicle = TRUE;
 	/*
 	 * Mount where the capsule is now.  A caller that stood the
@@ -2303,7 +2353,7 @@ lfx_session_drive(
 		 * the hit is under 0.05 m the raised sweep starts
 		 * inside the solid and every lift fails.
 		 */
-		if (along < 0.4f) {
+		if (!self->flying && along < 0.4f) {
 			gfloat raised[3];
 			LrgCollisionHit up;
 			gboolean climbed;
@@ -2445,6 +2495,7 @@ swap_level(
 	g_free(self->weapon_name);
 	self->weapon_name = g_strdup("Assault Rifle");
 	self->in_vehicle = FALSE;
+	self->flying = FALSE;
 	self->credits = FALSE;
 	self->mantle_set = FALSE;
 	self->mantle_have = FALSE;
@@ -2612,7 +2663,12 @@ step_play(
 	 */
 	move = keys_to_move();
 	jump = edge_down(keys_to_jump() || self->wish_jump, &self->jump_latch);
-	fire = grl_input_is_mouse_button_pressed(GRL_MOUSE_BUTTON_LEFT) || self->wish_fire;
+	/* Flight thrust and the mounted gun accept held controls. */
+	if (self->flying && keys_to_jump()) {
+		jump = TRUE;
+	}
+	fire = (self->flying ? grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_LEFT)
+		: grl_input_is_mouse_button_pressed(GRL_MOUSE_BUTTON_LEFT)) || self->wish_fire;
 	use = edge_down(
 		grl_input_is_key_down(GRL_KEY_E)
 			|| grl_input_is_key_down(GRL_KEY_F)
@@ -3227,6 +3283,45 @@ level_has_later_load(LfxSession *self)
 }
 
 /*
+ * An aircraft crossing a vertical boundary can have different load
+ * identifiers on either side. Match the hatch by its mover keys and
+ * horizontal offset from the shaft before carrying flight across.
+ */
+static gboolean
+shared_hatch(
+	LfxLevel *from,
+	LfxLevel *to,
+	gfloat    x,
+	gfloat    z,
+	gfloat    tx,
+	gfloat    tz
+){
+	guint i;
+
+	for (i = 0; i < lfx_level_get_n_movers(from); i++) {
+		gfloat a, b, c, dx, dy, dz;
+		gint key;
+		guint j;
+
+		key = lfx_level_mover_key(from, i, 0);
+		if (key < 0 || !lfx_level_mover_travel(from, i, &a, &b, &c, &dx, &dy, &dz)
+			|| hypotf(a - x, c - z) > 4.0f) {
+			continue;
+		}
+		for (j = 0; j < lfx_level_get_n_movers(to); j++) {
+			gfloat u, v, w;
+
+			if (lfx_level_mover_key(to, j, 0) == key
+				&& lfx_level_mover_travel(to, j, &u, &v, &w, &dx, &dy, &dz)
+				&& hypotf((a - x) - (u - tx), (c - z) - (w - tz)) < 0.2f) {
+				return TRUE;
+			}
+		}
+	}
+	return FALSE;
+}
+
+/*
  * Some junctions share corridors with more than one incoming map.
  * When the default spawn is in another corridor, check that the new
  * map repeats the Load_Level boundary and has room for the body.
@@ -3264,6 +3359,7 @@ shared_entry(
 		gint n;
 		gboolean match;
 		gboolean translated;
+		gboolean hatch;
 
 		lfx_level_trigger_position(next, i, &tx, &ty, &tz, &r);
 
@@ -3271,7 +3367,8 @@ shared_entry(
 			continue;
 		}
 		translated = fabsf(tx - x) > 0.01f || fabsf(ty - y) > 0.01f || fabsf(tz - z) > 0.01f;
-		if (translated && (sx != 0.0f || sy != 0.0f || sz != 0.0f)) {
+		hatch = self->flying && shared_hatch(self->level, next, x, z, tx, tz);
+		if (translated && !hatch && (sx != 0.0f || sy != 0.0f || sz != 0.0f)) {
 			continue;
 		}
 		match = FALSE;
@@ -3282,7 +3379,7 @@ shared_entry(
 			gchar name[64];
 
 			link = lfx_level_trigger_link_at(next, i, n);
-			if (translated && link != uid) {
+			if (translated && !hatch && link != uid) {
 				continue;
 			}
 			event = lfx_level_event_for_uid(next, link);
@@ -3304,7 +3401,8 @@ shared_entry(
 		feet[2] = self->feet[2] + (tz - z);
 		world = lfx_level_collision(next, NULL);
 		return world != NULL
-			&& !lrg_collision_mesh_overlap_capsule(world, feet, CAPSULE_RADIUS, CAPSULE_HEIGHT)
+			&& !lrg_collision_mesh_overlap_capsule(world, feet,
+				self->flying ? 0.9f : CAPSULE_RADIUS, self->flying ? 1.6f : CAPSULE_HEIGHT)
 			&& lfx_level_raycast(next, feet[0], feet[1] + 0.2f, feet[2],
 				0.0f, -1.0f, 0.0f, 32.0f, NULL, NULL, NULL, NULL);
 	}
@@ -3390,6 +3488,7 @@ fire_exit(
 			{
 				g_autoptr(LfxLevel) named = NULL;
 				gboolean shared;
+				gboolean flying;
 				gfloat feet[3];
 				gfloat yaw;
 				gfloat pitch;
@@ -3411,6 +3510,7 @@ fire_exit(
 					&& g_ascii_strcasecmp(lfx_level_get_file_name(named), current) == 0) {
 					continue;
 				}
+				flying = self->flying;
 				shared = shared_entry(self, index,
 					lfx_level_trigger_link_at(self->level, index, nth), named, feet);
 				yaw = self->yaw;
@@ -3418,6 +3518,11 @@ fire_exit(
 				if (swap_level(self, named, NULL)) {
 					if (shared) {
 						memcpy(self->feet, feet, sizeof(feet));
+						if (flying) {
+							memcpy(self->vehicle, feet, sizeof(feet));
+							self->in_vehicle = TRUE;
+							self->flying = TRUE;
+						}
 						lfx_session_set_look(self, yaw, pitch);
 						self->grounded = FALSE;
 					}
@@ -3501,7 +3606,8 @@ apply_use(LfxSession *self)
 		gfloat dir[3];
 		guint faced;
 
-		if (switch_calls_lift(self->level, index)) {
+		if (switch_calls_lift(self->level, index)
+			|| (lfx_level_trigger_armed(self->level, index) && link_is_later(self, index))) {
 			goto door_chosen;
 		}
 		look_vector(self, &dir[0], &dir[1], &dir[2]);
@@ -4035,11 +4141,21 @@ lfx_session_tick(
 
 		look_vector(self, &dir[0], &dir[1], &dir[2]);
 		step = 8.0f * dt;
+		/* Pitch steers a fighter. Space lifts it vertically in a shaft. */
+		if (self->flying) {
+			self->cannon_wait = MAX(0.0f, self->cannon_wait - dt);
+		}
+		if (self->flying && (move & LFX_MOVE_JUMP)) {
+			lfx_session_drive(self, 0.0f, step, 0.0f);
+		}
+		if (!self->flying) {
+			dir[1] = 0.0f;
+		}
 		if (move & LFX_MOVE_FORWARD) {
-			lfx_session_drive(self, dir[0] * step, 0.0f, dir[2] * step);
+			lfx_session_drive(self, dir[0] * step, dir[1] * step, dir[2] * step);
 		}
 		if (move & LFX_MOVE_BACK) {
-			lfx_session_drive(self, -dir[0] * step, 0.0f, -dir[2] * step);
+			lfx_session_drive(self, -dir[0] * step, -dir[1] * step, -dir[2] * step);
 		}
 	} else {
 		lfx_session_move(self, move, dt);

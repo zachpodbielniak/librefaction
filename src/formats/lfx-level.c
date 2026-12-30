@@ -1006,6 +1006,7 @@ parse_entity(
 	gsize tail;
 	gsize next;
 	gboolean found_next;
+	gboolean fighter;
 
 	if (!read_i32(reader, &uid) || !read_vstr(reader, &script_name)) {
 		return FALSE;
@@ -1020,6 +1021,9 @@ parse_entity(
 			return FALSE;
 		}
 	}
+	/* The hangar aircraft has an individual name after its transform.
+	 * The first identifier still records the vehicle type. */
+	fighter = g_ascii_strcasecmp(script_name, "Fighter01") == 0;
 	g_free(script_name);
 	if (!skip(reader, 36) || !read_vstr(reader, &class_name)) {
 		return FALSE;
@@ -1118,7 +1122,7 @@ parse_entity(
 		actor.hidden = hidden == 1;
 		actor.alert = ai_mode != 0 && hidden != 1;
 		actor.dead = life <= 0.0f;
-		actor.klass = g_strdup(class_name);
+		actor.klass = g_strdup(fighter ? "Fighter01" : class_name);
 		g_array_append_val(level->actors, actor);
 		}
 	}
@@ -1181,7 +1185,7 @@ parse_entities(
 		gsize mark;
 
 		mark = reader->pos;
-		if (!parse_entity(level, reader, section_end)) {
+		if (mark >= section_end || !parse_entity(level, reader, section_end)) {
 			if (level->actors->len > (guint)i) {
 				level->n_entities = (guint)count;
 				return TRUE;

@@ -805,7 +805,9 @@ walk_to_exit(
 	gint frames;
 	gboolean reached;
 	gfloat radius;
+	gboolean hangar;
 
+	hangar = g_str_equal(from, "L7S2.rfl");
 	session = lfx_session_frame_loaded(menu, 1.0f / 60.0f);
 	level = lfx_session_get_level(session);
 	g_assert_cmpstr(lfx_level_get_file_name(level), ==, from);
@@ -838,9 +840,21 @@ walk_to_exit(
 		level = lfx_session_get_level(session);
 		g_assert_cmpstr(lfx_level_get_file_name(level), ==, from);
 		lfx_session_get_feet(session, &x, &y, &z);
-		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == index) {
+		/* Walk beyond the first of the paired door leaves at the lab. */
+		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == index
+			&& (!g_str_equal(from, "L8S4.rfl") || hypotf(x - ex, z - ez) < 1.5f)) {
 			reached = TRUE;
 			break;
+		}
+		/* Board only beside the hangar fighter, then hold Space. Use
+		 * the hatch switch on ascent before reaching the boundary. */
+		if (hangar && (lfx_session_in_vehicle(session)
+			|| (hypotf(x - ex, z - ez) < 0.15f && y < -33.0f))) {
+			lfx_session_set_wish(menu, LFX_MOVE_JUMP, FALSE,
+				y > -19.0f && y < -16.0f, FALSE,
+				!lfx_session_in_vehicle(session), FALSE, FALSE);
+			g_assert_true(lfx_session_frame_loaded(menu, 1.0f / 60.0f) == session);
+			continue;
 		}
 		use = FALSE;
 		if (frames == 0 && g_str_equal(from, "L4S5.rfl")) {
@@ -893,7 +907,11 @@ walk_to_exit(
 		}
 		move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
 		/* Delay the takeoff at the junction until the edge of the platform. */
-		if (g_str_equal(from, "L4S5.rfl") && frames >= 350) {
+		if (g_str_equal(from, "L8S4.rfl") && frames >= 420) {
+			if (frames % 60 == 27) {
+				move |= LFX_MOVE_JUMP;
+			}
+		} else if (g_str_equal(from, "L4S5.rfl") && frames >= 350) {
 			if (frames % 60 == 4) {
 				move |= LFX_MOVE_JUMP;
 			}
@@ -904,6 +922,11 @@ walk_to_exit(
 		if (route == shaft && frames % 30 == 0
 			&& lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door <= 2) {
 			use = TRUE;
+		}
+		/* Walk off the descending lift without recalling it. */
+		if (hangar && x > 40.0f && y < -5.0f) {
+			use = FALSE;
+			move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
 		}
 		control_frame(menu, (use || fire) ? LFX_MOVE_NONE : move, fire, use);
 		/* A facing door can win over a closer switch in the same volume.
@@ -931,6 +954,71 @@ walk_to_exit(
 	g_assert_cmpstr(lfx_session_get_shot(session), ==, "next level");
 	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, to);
 
+}
+
+/* Follow the flight corridor at varying altitudes. The same movement
+ * flags as the window drive the aircraft, including the shaft hatch. */
+static void
+fly_canyon(
+	LfxSession *menu,
+	LfxSession *session
+){
+	static const gfloat course[][3] = {
+		{ -195, -21, 63 }, { -147, -21, 51 }, { -127, -21, 39 }, { -103, -25, 15 },
+		{ -83, -21, -9 }, { -71, -9, -21 }, { -55, -9, -17 }, { -39, -9, -5 },
+		{ 1, -13, -5 }, { 41, 7, 7 }, { 53, 15, 7 }, { 85, 15, -5 },
+		{ 89, 15, -9 }, { 153, 11, 7 }, { 177, 7, 11 }, { 205, 23, 19 },
+		{ 209, 19, 19 }, { 229, 23, 19 }, { 233, 19, 19 }, { 273, 11, -21 },
+		{ 277, 15, -25 }, { 281, 3, -65 }, { 290, 2, -68 }, { 299.3, 1, -68.5 }
+	};
+	LfxLevel *level;
+	guint target;
+	guint frames;
+	guint near;
+
+	level = lfx_session_get_level(session);
+	g_assert_cmpstr(lfx_level_get_file_name(level), ==, "L7S3.rfl");
+	g_assert_true(lfx_session_in_vehicle(session));
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 900);
+	target = 0;
+	for (frames = 0; frames < 6000; frames++) {
+		gfloat x, y, z;
+		gfloat dx, dy, dz;
+		gboolean hatch;
+
+		g_assert_false(lfx_session_is_dead(session));
+		g_assert_true(lfx_session_get_level(session) == level);
+		lfx_session_get_feet(session, &x, &y, &z);
+		hatch = lfx_level_trigger_at(level, x, y + 0.9f, z, TRUE, &near) && near == 2;
+		dx = course[target][0] - x;
+		dy = course[target][1] - y;
+		dz = course[target][2] - z;
+		if (hypotf(hypotf(dx, dz), dy) < 0.17f) {
+			target++;
+			if (target == G_N_ELEMENTS(course)) {
+				break;
+			}
+			dx = course[target][0] - x;
+			dy = course[target][1] - y;
+			dz = course[target][2] - z;
+		}
+		lfx_session_set_look(session, atan2f(dx, dz), atan2f(dy, hypotf(dx, dz)));
+		if (aim_at_enemy(session)) {
+			control_frame(menu, LFX_MOVE_NONE, TRUE, FALSE);
+			continue;
+		}
+		control_frame(menu, frames < 115 ? LFX_MOVE_JUMP : LFX_MOVE_FORWARD,
+			FALSE, hatch && frames % 15 == 0);
+	}
+	g_assert_cmpuint(target, ==, G_N_ELEMENTS(course));
+	g_assert_cmpint(lfx_session_get_ammo(session), <, 900);
+	control_frame(menu, LFX_MOVE_NONE, FALSE, TRUE);
+	g_assert_cmpstr(lfx_session_get_shot(session), ==, "exit pending");
+	for (frames = 0; frames < 90 && lfx_session_get_level(session) == level; frames++) {
+		control_frame(menu, LFX_MOVE_NONE, FALSE, FALSE);
+	}
+	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, "L7S4.rfl");
+	g_assert_false(lfx_session_in_vehicle(session));
 }
 
 /* Run the same walk in isolation for faster diagnosis. */
@@ -1858,6 +1946,51 @@ test_campaign_reached(void)
 			{ 33, -8 }, { 40, -13 }, { 43, -18 }, { 51, -20 }
 		};
 
+		/* Walk under the ramp, descend to the hangar and approach the aircraft. */
+		static const gfloat hangar[][2] = {
+			{ -27, -36 }, { -17, -36 }, { -10, -34 }, { -10, -21 }, { -3, -21 },
+			{ -1, -10 }, { -1, 0 }, { -4, 1 }, { -4, 14 }, { 2, 18 },
+			{ 13, 18 }, { 18, 15 }, { 43, 15 }, { 58, 15 }
+		};
+
+		/* Descend through the central opening to the lower passage. */
+		static const gfloat pit[][2] = {
+			{ 34, 24 }, { 34, 0 }, { 49, 0 }, { 58, 0 }, { 68, 0 },
+			{ 76, 10 }
+		};
+
+		/* Follow the two perpendicular ward corridors. */
+		static const gfloat ward[][2] = {
+			{ 5, 76 }, { 22, 76 }, { 22, 138 }, { 28, 138 }
+		};
+
+		/* Stay on the outside of the central rooms. */
+		static const gfloat perimeter[][2] = {
+			{ 42, 6 }, { 42, 37 }, { -6, 37 }
+		};
+
+		/* Go around the partition between the two doorways. */
+		static const gfloat partition[][2] = {
+			{ -25, 12 }, { -21, 8.6 }, { -15, 8.6 }, { -15, 16.5 }, { -10, 16.5 },
+			{ -10, 5 }, { -13, 3 }, { -15, 0 }, { -21, -2 }
+		};
+
+		/* Take the raised walkway past the lab and through the paired doors. */
+		static const gfloat lab[][2] = {
+			{ -15, 153 }, { -27, 152 }, { -27, 131 }, { -28.5, 117 }, { -28.5, 110 },
+			{ -40, 110 }, { -55, 108 }, { -65, 103 }, { -75, 98 }, { -79, 93 },
+			{ -83, 95 }
+		};
+
+		/* Follow the rim around the ravine before turning back to the exit. */
+		static const gfloat ravine[][2] = {
+			{ -24, 53 }, { -30, 43 }, { -30, 36 }, { -22, 24 }, { -22, 21 },
+			{ -26, 14 }, { -26, 10 }, { -26, -5 }, { -35, -10 }, { -36, -22 },
+			{ -30, -32 }, { -16, -37 }, { -5, -36 }, { 8, -30 }, { 9, -22 },
+			{ 2, -19 }, { 1, -9 }, { -4, 4 }, { -4, 24 }, { 18, 25 },
+			{ 26, 17 }
+		};
+
 		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
@@ -1879,10 +2012,21 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L6S2.rfl", "L6S3.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L6S3.rfl", "L7S1.rfl", underpass, G_N_ELEMENTS(underpass));
 		walk_to_exit(menu, names, "L7S1.rfl", "L7S2.rfl", bend, G_N_ELEMENTS(bend));
+		walk_to_exit(menu, names, "L7S2.rfl", "L7S3.rfl", hangar, G_N_ELEMENTS(hangar));
+		g_assert_true(lfx_session_in_vehicle(session));
+		lfx_session_get_feet(session, &x, &y, &z);
+		g_assert_cmpfloat(hypotf(x + 195.1f, z - 62.6f), <, 1.0f);
+		fly_canyon(menu, session);
+		walk_to_exit(menu, names, "L7S4.rfl", "L8S1.rfl", pit, G_N_ELEMENTS(pit));
+		walk_to_exit(menu, names, "L8S1.rfl", "L8S2.rfl", ward, G_N_ELEMENTS(ward));
+		walk_to_exit(menu, names, "L8S2.rfl", "L8S3.rfl", perimeter, G_N_ELEMENTS(perimeter));
+		walk_to_exit(menu, names, "L8S3.rfl", "L8S4.rfl", partition, G_N_ELEMENTS(partition));
+		walk_to_exit(menu, names, "L8S4.rfl", "L9S1.rfl", lab, G_N_ELEMENTS(lab));
+		walk_to_exit(menu, names, "L9S1.rfl", "L9S2.rfl", ravine, G_N_ELEMENTS(ravine));
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
 	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L7S2.rfl");
+	g_assert_cmpstr(file, ==, "L9S2.rfl");
 }
 
 static void
