@@ -188,7 +188,7 @@ lfx_session_get_health(LfxSession *self);
  * lfx_session_get_weapon:
  * @self: an #LfxSession
  *
- * Returns: (transfer none): the class name of the held weapon
+ * Returns: (transfer none): the held weapon class, or an empty string when unarmed
  */
 const gchar *
 lfx_session_get_weapon(LfxSession *self);

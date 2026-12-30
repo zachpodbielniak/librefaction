@@ -34,6 +34,15 @@ player_frame(
 	LfxSession *result;
 
 	n = 0;
+	/* Aiming in place with the pistol requires a separate release
+	 * sample. Keep the route's movement and jump cadence independent. */
+	if (fire && move == LFX_MOVE_NONE && lfx_session_get_shell(menu)) {
+		LfxSession *active = lfx_shell_session(lfx_session_get_shell(menu));
+
+		if (active && !g_ascii_strcasecmp(lfx_session_get_weapon(active), "12mm handgun")) {
+			lfx_session_frame_loaded(menu, 1.0f / 60);
+		}
+	}
 	if (move & LFX_MOVE_FORWARD) {
 		keys[n++] = GRL_KEY_W;
 	}
@@ -68,8 +77,7 @@ player_frame(
 		lfx_session_hold_key(keys[i], TRUE);
 	}
 	if (fire) {
-		/* Select the rifle before engaging instead of holding the
-		 * trigger on a single-shot weapon picked up en route. */
+		/* Prefer a collected firearm once one is available. */
 		lfx_session_hold_key(GRL_KEY_ONE, TRUE);
 		lfx_session_hold_mouse(GRL_MOUSE_BUTTON_LEFT, TRUE);
 	}
@@ -727,6 +735,8 @@ walk_from_new_game(void)
 	gint frames;
 	gboolean reached;
 	LfxMove move;
+	gboolean saw_drop = FALSE;
+	gboolean took_pistol = FALSE;
 
 	install = open_install();
 	names = lfx_campaign_level_names(install);
@@ -737,6 +747,9 @@ walk_from_new_game(void)
 	session = lfx_shell_session(lfx_session_get_shell(menu));
 	level = lfx_session_get_level(session);
 	g_assert_cmpstr(lfx_level_get_file_name(level), ==, "L1S1.rfl");
+	g_assert_cmpstr(lfx_session_get_weapon(session), ==, "");
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 0);
+	g_assert_cmpint(lfx_session_get_rockets(session), ==, 0);
 	g_assert_no_error(error);
 	g_assert_cmpuint(lfx_level_get_n_movers(level), >, 0);
 	g_assert_true(stored_exit(
@@ -765,6 +778,54 @@ walk_from_new_game(void)
 		}
 		level = lfx_session_get_level(session);
 		lfx_session_get_feet(session, &x, &y, &z);
+		/* Walk through the two activation volumes and witness the
+		 * confrontation before approaching the dropped stick. */
+		if (!saw_drop && !*lfx_session_get_weapon(session) && x < -70) {
+			if (x > -95 && x < -91) {
+				lfx_session_set_look(session, atan2f(-90.47f - x, 48.37f - z), 0);
+				player_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE);
+				continue;
+			}
+			if (z < 30 && z > 23 && x > -81) {
+				gfloat distance = hypotf(-73.94f - x, 27.97f - z);
+				gboolean dropped = lfx_level_event_fired(level, lfx_level_event_for_uid(level, 9494));
+
+				lfx_session_set_look(session, atan2f(-73.94f - x, 27.97f - z), -0.15f);
+				player_frame(menu, dropped && distance > 0.4f ? LFX_MOVE_FORWARD : LFX_MOVE_NONE,
+					FALSE, FALSE, FALSE, FALSE);
+				continue;
+			}
+		}
+		if (!saw_drop && *lfx_session_get_weapon(session)) {
+			g_assert_cmpstr(lfx_session_get_weapon(session), ==, "Riot Stick");
+			g_assert_cmpint(lfx_session_get_ammo(session), ==, 0);
+			saw_drop = TRUE;
+		}
+		/* Close with the pistol guard, swing, then walk over his gun.
+		 * The movement and button edges go through the window path. */
+		if (saw_drop && !took_pistol && !g_ascii_strcasecmp(lfx_session_get_weapon(session), "Riot Stick")) {
+			guint a;
+
+			for (a = 0; a < lfx_level_get_n_hostiles(level); a++) {
+				gfloat ax, ay, az, distance;
+
+				if (lfx_level_hostile_uid(level, a) != 8324) {
+					continue;
+				}
+				lfx_level_hostile_position(level, a, &ax, &ay, &az);
+				distance = hypotf(ax - x, az - z);
+				lfx_session_set_look(session, atan2f(ax - x, az - z), atan2f(ay - y - 0.5f, distance));
+				player_frame(menu, distance > 1.8f || !lfx_level_hostile_life(level, a) ?
+					LFX_MOVE_FORWARD | LFX_MOVE_SPRINT : LFX_MOVE_NONE,
+					distance < 2.3f && frames % 15 == 0, FALSE, FALSE, FALSE);
+				break;
+			}
+			continue;
+		}
+		if (saw_drop && !took_pistol) {
+			g_assert_cmpstr(lfx_session_get_weapon(session), ==, "12mm handgun");
+			took_pistol = TRUE;
+		}
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == index) {
 			reached = TRUE;
 			break;
@@ -796,8 +857,10 @@ walk_from_new_game(void)
 		if (!use && lfx_level_route_above(level, x, y, z)) {
 			move |= LFX_MOVE_JUMP;
 		}
-		g_assert_true(player_frame(menu, move, fire, use, FALSE, FALSE) == session);
+		g_assert_true(player_frame(menu, move, fire && frames % 6 == 0, use, FALSE, FALSE) == session);
 	}
+	g_assert_true(saw_drop);
+	g_assert_true(took_pistol);
 	g_test_message(
 		"frames %d dead %d feet %.1f %.1f %.1f health %.1f",
 		frames,
@@ -1062,7 +1125,7 @@ walk_to_exit(
 		jump_phase = 15;
 	} else if (g_str_equal(from, "L3S4.rfl") || g_str_equal(from, "L15S4.rfl")) {
 		jump_phase = 30;
-	} else if (g_str_equal(from, "L4S3.rfl")) {
+	} else if (g_str_equal(from, "L4S3.rfl") || g_str_equal(from, "L4S1a.rfl")) {
 		jump_phase = 45;
 	} else if (g_str_equal(from, "L9S3.rfl")) {
 		/* The newly activated claw attackers delay the ledge approach. */
@@ -1237,7 +1300,7 @@ walk_to_exit(
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == index
 			&& (!g_str_equal(from, "L17S4.rfl") || lfx_level_trigger_armed(level, index))
 			&& lfx_level_train_stop(level) < 0
-			&& (!(catwalk || g_str_equal(from, "L8S4.rfl") || g_str_equal(from, "L11S1.rfl"))
+			&& (!(catwalk || g_str_equal(from, "L3S4.rfl") || g_str_equal(from, "L8S4.rfl") || g_str_equal(from, "L11S1.rfl"))
 				|| hypotf(x - ex, z - ez) < 1.5f)) {
 			reached = TRUE;
 			break;
@@ -1441,7 +1504,19 @@ walk_to_exit(
 	if (g_strcmp0(lfx_session_get_shot(session), "exit pending") != 0) {
 		g_assert_true(reached);
 		g_assert_true(lfx_level_trigger_armed(level, index));
+		/* Release Use after a door switch so the boundary receives
+		 * a fresh press, even when both volumes overlap. */
+		if (g_str_equal(from, "L6S3.rfl")) {
+			lfx_session_set_look(session, atan2f(ex - x, ez - z), 0);
+			control_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE);
+		}
 		control_frame(menu, LFX_MOVE_NONE, FALSE, TRUE);
+		/* A nearby door can consume the first press at the boundary. */
+		if (lfx_session_get_level(session) == level &&
+			!g_strcmp0(lfx_session_get_shot(session), "door open")) {
+			control_frame(menu, LFX_MOVE_NONE, FALSE, FALSE);
+			control_frame(menu, LFX_MOVE_NONE, FALSE, TRUE);
+		}
 	}
 	/* A delayed boundary needs simulation time after the Use press. */
 	if (g_strcmp0(lfx_session_get_shot(session), "exit pending") == 0) {

@@ -421,6 +421,13 @@ typedef struct {
 	gchar *archetype;
 	gboolean armed;
 	gboolean melee_only;
+	gchar *weapon;
+	gchar *route;
+	gboolean loop;
+	gboolean ping_pong;
+	gboolean reverse;
+	gboolean following;
+	gfloat stalled;
 	GArray *path;
 	guint waypoint;
 	gfloat goal[3];
@@ -514,6 +521,8 @@ lfx_level_finalize(GObject *object)
 
 			actor = &g_array_index(self->actors, LfxActor, i);
 			g_free(actor->archetype);
+			g_free(actor->weapon);
+			g_free(actor->route);
 			g_free(actor->klass);
 		}
 		g_array_unref(self->actors);
@@ -1125,6 +1134,8 @@ parse_entity(
 ){
 	gint32 uid;
 	g_autofree gchar *script_name = NULL;
+	g_autofree gchar *route = NULL;
+	g_autofree gchar *mode = NULL;
 	gchar *class_name;
 	gfloat pos[3];
 	gfloat rotation[9];
@@ -1177,17 +1188,11 @@ parse_entity(
 		g_free(class_name);
 		return FALSE;
 	}
-	if (!read_vstr(reader, &text)) {
+	/* The placement can assign a patrol without any event. */
+	if (!read_vstr(reader, &route) || !read_vstr(reader, &mode)) {
 		g_free(class_name);
 		return FALSE;
 	}
-	g_free(text);
-	text = NULL;
-	if (!read_vstr(reader, &text)) {
-		g_free(class_name);
-		return FALSE;
-	}
-	g_free(text);
 	text = NULL;
 	/*
 	 * Six flags, two sweep angles, and three more flags.  That is 17
@@ -1230,6 +1235,7 @@ parse_entity(
 				}
 				if (s == 0 && *text && g_ascii_strcasecmp(text, "none")) {
 					actor.armed = TRUE;
+					actor.weapon = g_strdup(text);
 					actor.melee_only = !g_ascii_strcasecmp(text, "Reeper Claw") ||
 						!g_ascii_strcasecmp(text, "Baby Reeper Claw") ||
 						!g_ascii_strcasecmp(text, "Riot Stick");
@@ -1267,6 +1273,9 @@ parse_entity(
 		actor.phase = (gfloat)(uid & 255) / 100.0f;
 		actor.dead = life <= 0.0f;
 		actor.klass = g_strdup(fighter ? "Fighter01" : class_name);
+		actor.route = g_steal_pointer(&route);
+		actor.loop = !g_ascii_strcasecmp(mode, "Loop");
+		actor.ping_pong = !g_ascii_strcasecmp(mode, "Ping Pong");
 		actor.archetype = g_steal_pointer(&script_name);
 		g_array_append_val(level->actors, actor);
 		}
@@ -3701,6 +3710,7 @@ lfx_level_load(
 	 */
 	if (paths.bytes && points.bytes) {
 		read_paths(level, paths, points);
+		start_patrols(level);
 	}
 	if (level->n_entities == 0 && (level->n_events > 0 || level->n_triggers > 0)) {
 		level->n_entities = level->n_events + level->n_triggers;
@@ -4069,6 +4079,12 @@ lfx_level_damage_hostile(
 		actor->dead = TRUE;
 		actor->phase = 0.0f;
 		actor->death_duration = death_duration(self, actor->klass);
+		if (actor->human && actor->armed && actor->friendliness == 0) {
+			drop_weapon(self, actor);
+		}
+	}
+	if (amount > 0) {
+		scene_actor_hit(self, actor);
 	}
 	return actor->life;
 }
@@ -5693,18 +5709,46 @@ lfx_level_step_hostiles(
 			continue;
 		}
 		if (actor->going) {
+			if (actor->following) {
+				actor->goal[0] = px;
+				actor->goal[1] = py;
+				actor->goal[2] = pz;
+			}
 			dx = actor->goal[0] - actor->x;
 			dz = actor->goal[2] - actor->z;
 			dy = actor->goal[1] - actor->y;
 			dist = hypotf(dx, dz);
-			if (dist > 0.25f) {
+			/* Flying patrols have vertical segments. A horizontal
+			 * distance alone would skip the lift or descent. */
+			if (!actor->human && actor->path) {
+				gfloat length = hypotf(dist, dy);
+
+				if (length > 0.25f) {
+					gfloat fraction = MIN(1.0f, LFX_HOSTILE_SPEED * dt / length);
+
+					actor->yaw = atan2f(dx, dz);
+					slide_hostile(self, actor, dx * fraction, dy * fraction, dz * fraction);
+					actor->moving = TRUE;
+					continue;
+				}
+			}
+			if (dist > (actor->following ? 1.0f : 0.25f)) {
+				/* A straight segment can meet a wall or a ledge. Use
+				 * the walkable route after repeated blocked steps. */
+				if (actor->stalled > 0.3f) {
+					gfloat wx, wz;
+
+					if (nav_wish(self, actor->x, actor->y, actor->z,
+						actor->goal[0], actor->goal[1], actor->goal[2], &wx, &wz, FALSE)) {
+						dx = wx - actor->x;
+						dz = wz - actor->z;
+						dist = hypotf(dx, dz);
+					}
+				}
+				actor->stalled += dt;
 				goto walk;
 			}
-			if (actor->path && ++actor->waypoint < actor->path->len) {
-				memcpy(actor->goal, &g_array_index(actor->path, LfxVec3, actor->waypoint), sizeof(actor->goal));
-			} else {
-				actor->going = FALSE;
-			}
+			next_point(actor);
 			continue;
 		}
 		if (actor->flee_time > 0) {
@@ -5849,6 +5893,9 @@ walk:
 				dz / dist * step
 			);
 			actor->moving = hypotf(actor->x - start_x, actor->z - start_z) > 0.0001f;
+			if (actor->moving) {
+				actor->stalled = 0;
+			}
 		}
 	}
 	if (damage != NULL) {
@@ -6399,7 +6446,8 @@ lfx_level_mark_event(
 		guint i;
 
 		event = &g_array_index(self->events, LfxEvent, index);
-		if (event->fired) {
+		/* A queued movement reaction owns its delay and completion. */
+		if (event->fired || (event->pending && !g_ascii_strcasecmp(event->kind, "When_Dead"))) {
 			return;
 		}
 		event->fired = TRUE;

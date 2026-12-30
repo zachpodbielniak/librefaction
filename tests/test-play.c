@@ -1155,6 +1155,8 @@ test_frame_wires_keys(void)
 	lfx_session_set_look(loaded, 0.0f, 0.0f);
 	before = lfx_level_get_n_triangles(lfx_session_get_level(loaded));
 
+	lfx_session_get_feet(loaded, &x, &y, &z);
+	lfx_level_add_item(lfx_session_get_level(loaded), "Remote Charges", x, y + 0.9f, z, 1);
 	lfx_session_set_wish(menu, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, FALSE, FALSE);
 	stepped = lfx_session_frame_loaded(menu, 1.0f / 60.0f);
 	g_assert_true(stepped == loaded);
@@ -1221,6 +1223,8 @@ test_keys_drive_frame(void)
 	lfx_session_set_look(loaded, 0.0f, 0.0f);
 	before = lfx_level_get_n_triangles(lfx_session_get_level(loaded));
 
+	lfx_session_get_feet(loaded, &x, &y, &z);
+	lfx_level_add_item(lfx_session_get_level(loaded), "Remote Charges", x, y + 0.9f, z, 1);
 	lfx_session_hold_key(GRL_KEY_E, TRUE);
 	g_assert_true(lfx_session_frame_loaded(menu, 1.0f / 60.0f) == loaded);
 	lfx_session_hold_key(GRL_KEY_E, FALSE);
@@ -1510,6 +1514,9 @@ test_loaded_fight(void)
 	 * same record two metres ahead so the standing shot can reach it.
 	 */
 	lfx_level_place_hostile(level, 0, fx, fy, fz + 2.0f);
+	g_assert_false(lfx_session_fire(session));
+	lfx_level_add_item(level, "Handgun", fx, fy + 0.9f, fz, 16);
+	lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
 	ammo = lfx_session_get_ammo(session);
 	lfx_session_tick(session, LFX_MOVE_NONE, TRUE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
 	g_assert_cmpstr(lfx_session_get_shot(session), ==, "hostile hit");
@@ -1582,6 +1589,21 @@ test_pickup_and_credits(void)
 	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
 	g_assert_cmpfloat(lfx_session_get_health(loaded), ==, health);
 
+	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "");
+	/* An empty inventory survives a save into a separate session. */
+	{
+		g_autofree gchar *empty = lfx_session_save(loaded, "L1S1.rfl");
+		g_autoptr(LfxSession) restored = lfx_session_new(level);
+
+		g_assert_true(lfx_session_load_save(restored, empty, NULL, &error));
+		g_assert_no_error(error);
+		g_assert_cmpstr(lfx_session_get_weapon(restored), ==, "");
+		g_assert_false(lfx_session_fire(restored));
+		g_assert_false(lfx_session_blast(restored));
+		g_assert_cmpint(lfx_session_get_ammo(restored), ==, 0);
+	}
+	lfx_level_add_item(level, "Assault Rifle", x, y + 0.9f, z, 10);
+	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
 	lfx_level_add_item(level, "Shotgun", x, y + 0.9f, z, 8);
 	ammo = lfx_session_get_ammo(loaded);
 	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
@@ -1620,6 +1642,13 @@ test_pickup_and_credits(void)
 	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Riot Stick");
 	ammo = lfx_session_get_ammo(loaded);
 	lfx_session_fire(loaded);
+	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, ammo);
+	lfx_session_hold_key(GRL_KEY_ONE, TRUE);
+	lfx_session_frame_loaded(menu, 1.0f / 60);
+	lfx_session_hold_key(GRL_KEY_ONE, FALSE);
+	lfx_level_add_item(level, "Riot Stick", x, y + 0.9f, z, 1);
+	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Assault Rifle");
 	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, ammo);
 
 	lfx_level_add_item(level, "Remote Charges", x, y + 0.9f, z, 3);

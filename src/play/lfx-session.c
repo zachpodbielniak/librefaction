@@ -290,6 +290,11 @@ select_weapon(
 	LfxSession *self,
 	guint       index
 ){
+	if (!self->inventory->len) {
+		self->weapon = 0;
+		self->weapon_name = NULL;
+		return;
+	}
 	if (self->weapon_name && self->weapon == index) {
 		return;
 	}
@@ -297,6 +302,41 @@ select_weapon(
 	self->weapon_name = g_ptr_array_index(self->inventory, index);
 	self->shot_time = 0.0f;
 	self->repeat_wait = 0.0f;
+}
+
+/* Slot 1 and reload prefer an acquired rifle, then the first firearm.
+ * Neither operation can manufacture a weapon in an empty inventory. */
+static void
+select_primary(LfxSession *self)
+{
+	guint i, primary = 0;
+	gboolean found = FALSE;
+
+	for (i = 0; i < self->inventory->len; i++) {
+		const gchar *name = self->inventory->pdata[i];
+
+		if (!g_ascii_strcasecmp(name, "Assault Rifle")) {
+			primary = i;
+			break;
+		}
+		if (!found && g_ascii_strcasecmp(name, "Riot Stick") &&
+			g_ascii_strcasecmp(name, "Remote Charges") && g_ascii_strcasecmp(name, "Rocket Launcher")) {
+			primary = i;
+			found = TRUE;
+		}
+	}
+	select_weapon(self, primary);
+}
+
+/* Apply entry commands before the first simulation frame, including retry. */
+static void
+entry_loadout(LfxSession *self)
+{
+	if (lfx_level_starts_unarmed(self->level)) {
+		g_ptr_array_set_size(self->inventory, 0);
+		self->ammo = self->reserve = self->rockets = 0;
+	}
+	select_primary(self);
 }
 
 static void
@@ -380,6 +420,7 @@ lfx_session_new(LfxLevel *level)
 	g_return_val_if_fail(LFX_IS_LEVEL(level), NULL);
 	self = g_object_new(LFX_TYPE_SESSION, NULL);
 	self->level = g_object_ref(level);
+	entry_loadout(self);
 	/*
 	 * A direct --level launch has no menu, but the HUD still needs
 	 * ui.vpp.  The level already knows the install root.
@@ -490,7 +531,7 @@ banner_text(LfxSession *self)
 	if (self->notice_time > 0) {
 		return g_strdup(self->notice);
 	}
-	if (!self->in_vehicle && !self->ammo && g_ascii_strcasecmp(self->weapon_name, "Riot Stick")) {
+	if (!self->in_vehicle && self->weapon_name && !self->ammo && g_ascii_strcasecmp(self->weapon_name, "Riot Stick")) {
 		return g_strdup(self->reserve ? "R  Reload" : "Out of ammunition");
 	}
 	return NULL;
@@ -975,7 +1016,7 @@ composite_hud_art(
 	weapon = lfx_session_get_weapon(self);
 	rocket = !self->in_vehicle && (!g_ascii_strcasecmp(weapon, "Rocket Launcher") ||
 		!g_ascii_strcasecmp(weapon, "Remote Charges"));
-	melee = !self->in_vehicle && !g_ascii_strcasecmp(weapon, "Riot Stick");
+	melee = !self->in_vehicle && (!*weapon || !g_ascii_strcasecmp(weapon, "Riot Stick"));
 	values[0] = (gint)ceilf(lfx_session_get_health(self));
 	values[1] = (gint)ceilf(self->armor);
 	values[2] = rocket ? self->rockets : lfx_session_get_ammo(self);
@@ -993,7 +1034,7 @@ composite_hud_art(
 		hud_bitmap(self, rgba, width, height, values[2] ? "ammo_signal_green_0.tga" : "ammo_signal_red_0.tga", rocket ? 15 : 7);
 		hud_bitmap(self, rgba, width, height, icon, rocket ? 16 : 8);
 	}
-	if (!self->dead) {
+	if (!self->dead && *weapon) {
 		hud_bitmap(self, rgba, width, height, self->apc ? "reticle_apc_0.tga" :
 			rocket ? "reticle_rocket_0.tga" : "reticle_0.tga", -1);
 	}
@@ -1186,7 +1227,7 @@ draw_view(
 			self->feet[2],
 			80.0f
 		);
-		if (!self->in_vehicle && !self->dead) {
+		if (!self->in_vehicle && !self->dead && self->weapon_name) {
 			const gchar *action;
 			gfloat seconds;
 
@@ -2417,6 +2458,9 @@ lfx_session_fire(LfxSession *self)
 	gboolean melee;
 
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
+	if (!self->in_vehicle && !self->weapon_name) {
+		return FALSE;
+	}
 	melee = !self->in_vehicle && !g_ascii_strcasecmp(self->weapon_name, "Riot Stick");
 	if (self->dead || self->reload_wait > 0.0f || (!melee && lfx_session_get_ammo(self) <= 0) || self->level == NULL) {
 		return FALSE;
@@ -2566,6 +2610,9 @@ lfx_session_blast(LfxSession *self)
 	 * round.  Either way a hard wall stays and a soft wall loses
 	 * the volume.
 	 */
+	if (!self->in_vehicle && (!self->weapon_name || !g_ascii_strcasecmp(self->weapon_name, "Riot Stick"))) {
+		return FALSE;
+	}
 	if (kind_is_rocket(self->weapon_name)) {
 		if (self->rockets <= 0) {
 			return FALSE;
@@ -2907,8 +2954,7 @@ parse_save(
 			&difficulty, &rockets, &weapon, &weapons, &goals, world);
 		if (!isfinite(yaw) || fabs(yaw) > G_MAXFLOAT || !isfinite(pitch) ||
 			difficulty < 0 || difficulty > LFX_DIFFICULTY_HARD ||
-			rockets < 0 || rockets > 1000000 || weapon >= g_strv_length(weapons) ||
-			g_strcmp0(weapons[0], "Assault Rifle") != 0) {
+			rockets < 0 || rockets > 1000000 || (weapons[0] ? weapon >= g_strv_length(weapons) : weapon != 0)) {
 			g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Invalid saved player state");
 			return FALSE;
 		}
@@ -2987,7 +3033,7 @@ swap_level(
 	self->ammo = 30;
 	self->reserve = 200;
 	self->reload_wait = 0.0f;
-	select_weapon(self, 0);
+	entry_loadout(self);
 	self->in_vehicle = FALSE;
 	self->flying = FALSE;
 	self->driving = FALSE;
@@ -3169,8 +3215,10 @@ retry_entry(LfxSession *self)
 	self->rockets = entry.rockets;
 	self->armor = entry.armor;
 	/* Pickups only append; roll back acquisitions made after entry. */
-	if (entry.weapons && entry.weapons < self->inventory->len) {
+	if (entry.weapons < self->inventory->len) {
 		g_ptr_array_set_size(self->inventory, entry.weapons);
+		self->weapon_name = NULL;
+		select_primary(self);
 	}
 	if (entry.flying || entry.apc) {
 		self->in_vehicle = TRUE;
@@ -3207,9 +3255,9 @@ step_play(
 	 * F9 were unbound.  The wish only fills a key the array does
 	 * not already hold.
 	 */
-	if (!self->dead && !self->in_vehicle && self->reload_wait <= 0.0f) {
+	if (!self->dead && !self->in_vehicle && self->inventory->len && self->reload_wait <= 0.0f) {
 		if (grl_input_is_key_down(GRL_KEY_ONE)) {
-			select_weapon(self, 0);
+			select_primary(self);
 		} else if (edge_down(grl_input_is_key_down(GRL_KEY_Q), &self->cycle_latch)) {
 			select_weapon(self, self->weapon ? self->weapon - 1 : self->inventory->len - 1);
 		}
@@ -3566,9 +3614,17 @@ apply_pickup(LfxSession *self)
 	/* Ammo, keys and equipment do not replace the held model. */
 	kind = lfx_level_item_weapon(self->level, index);
 	if (kind) {
-		equip_pickup(self, kind);
+		/* Walking over another baton must not holster a loaded gun. */
+		if (g_ascii_strcasecmp(kind, "Riot Stick") || !self->weapon_name || !self->ammo ||
+			!g_ptr_array_find_with_equal_func(self->inventory, kind, g_str_equal, NULL)) {
+			equip_pickup(self, kind);
+		}
 	}
-	self->ammo += count;
+	if (kind && !g_ascii_strcasecmp(kind, "Riot Stick")) {
+		g_strlcpy(self->notice, kind, sizeof(self->notice));
+	} else {
+		self->ammo += count;
+	}
 	if (!shot_is_action(self)) {
 		note_shot(self, "pickup");
 	}
@@ -4720,7 +4776,8 @@ lfx_session_tick(
 		}
 	}
 	/* R readies the rifle and feeds it from the finite reserve. */
-	if (!self->in_vehicle && (move & LFX_MOVE_RELOAD) && self->reload_wait <= 0.0f
+	if (!self->in_vehicle && self->weapon_name && g_ascii_strcasecmp(self->weapon_name, "Riot Stick")
+		&& (move & LFX_MOVE_RELOAD) && self->reload_wait <= 0.0f
 		&& self->ammo < 42 && self->reserve > 0) {
 		self->reload_wait = 1.35f;
 		lfx_effect_play(self->effects, LFX_RELOAD);
@@ -4733,10 +4790,10 @@ lfx_session_tick(
 			rounds = CLAMP(42 - self->ammo, 0, self->reserve);
 			self->ammo += rounds;
 			self->reserve -= rounds;
-			select_weapon(self, 0);
+			select_primary(self);
 		}
 	}
-	if (fire && self->reload_wait <= 0.0f) {
+	if (fire && (self->in_vehicle || self->weapon_name) && self->reload_wait <= 0.0f) {
 		if (lfx_session_fire(self)) {
 			note_shot(self, "hostile hit");
 		} else if (lfx_session_hitscan(self, NULL)) {

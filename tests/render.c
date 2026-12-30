@@ -78,12 +78,77 @@ test_scene(void)
 		gfloat before = lfx_level_hostile_life(level, guard);
 
 		g_assert_true(lfx_session_prepare(session, NULL));
+		g_assert_cmpstr(lfx_session_get_weapon(session), ==, "");
+		g_assert_false(lfx_session_fire(session));
+		lfx_session_set_feet(session, -74.3f, -9.0f, 28);
+		lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+		g_assert_cmpstr(lfx_session_get_weapon(session), ==, "Riot Stick");
+		g_assert_cmpint(lfx_session_get_ammo(session), ==, 0);
 		lfx_level_hostile_position(level, guard, &x, &y, &z);
 		lfx_session_set_feet(session, x, y, z + 1.5f);
 		lfx_session_set_look(session, (gfloat)G_PI, -0.25f);
 		g_assert_true(lfx_session_fire(session));
 		g_assert_cmpfloat(lfx_level_hostile_life(level, guard), <, before);
 	}
+	/* Use a fresh map before scripted deaths can activate the monitor.
+	 * The movement commands precede both watched actors in the list. */
+	g_clear_object(&level);
+	level = lfx_level_load_named(install, "L1S1.rfl", NULL);
+	g_assert_nonnull(level);
+	for (i = 0; i < lfx_level_get_n_hostiles(level); i++) {
+		if (lfx_level_hostile_uid(level, i) == 8432) {
+			break;
+		}
+	}
+	g_assert_cmpuint(i, <, lfx_level_get_n_hostiles(level));
+	g_assert_false(lfx_level_event_fired(level, lfx_level_event_for_uid(level, 8436)));
+	lfx_level_damage_hostile(level, i, 1);
+	lfx_level_step_scripts(level, feet, FALSE, FALSE, 1.0f / 60, NULL, NULL);
+	lfx_level_step_scripts(level, feet, FALSE, FALSE, 1.0f / 60, NULL, NULL);
+	g_assert_true(lfx_level_event_fired(level, lfx_level_event_for_uid(level, 9360)));
+	g_assert_true(lfx_level_event_fired(level, lfx_level_event_for_uid(level, 9363)));
+}
+
+/* Placed routes must advance without the player crossing a trigger.
+ * Both a technician and a guard have independent patrols in this map. */
+static void
+test_patrols(void)
+{
+	g_autoptr(LfxInstallLocator) locator = lfx_install_locator_new(NULL);
+	g_autoptr(LfxInstall) install = lfx_install_locator_resolve(locator, NULL);
+	g_autoptr(LfxLevel) level = lfx_level_load_named(install, "L5S2.rfl", NULL);
+	const gint ids[] = { 3933, 4173, 4333, 4347, 4422 };
+	guint i, frame, moved = 0;
+	gfloat start[G_N_ELEMENTS(ids)][3];
+	guint indices[G_N_ELEMENTS(ids)];
+
+	g_assert_nonnull(level);
+	for (i = 0; i < G_N_ELEMENTS(ids); i++) {
+		guint a;
+
+		for (a = 0; a < lfx_level_get_n_hostiles(level); a++) {
+			if (lfx_level_hostile_uid(level, a) == ids[i]) {
+				break;
+			}
+		}
+		g_assert_cmpuint(a, <, lfx_level_get_n_hostiles(level));
+		indices[i] = a;
+		lfx_level_hostile_position(level, a, &start[i][0], &start[i][1], &start[i][2]);
+	}
+	for (frame = 0; frame < 120; frame++) {
+		lfx_level_step_hostiles(level, 1000, 0, 1000, 1.0f / 60, NULL);
+	}
+	for (i = 0; i < G_N_ELEMENTS(ids); i++) {
+		gfloat x, y, z, distance;
+
+		lfx_level_hostile_position(level, indices[i], &x, &y, &z);
+		distance = hypotf(x - start[i][0], z - start[i][2]);
+		g_test_message("Patrol %d moved %.2f m", ids[i], distance);
+		if (distance > 0.5f) {
+			moved++;
+		}
+	}
+	g_assert_cmpuint(moved, ==, G_N_ELEMENTS(ids));
 }
 
 /* Count changed pixels against black and compare successive poses without
@@ -198,6 +263,13 @@ test_models(void)
 	lfx_level_step_hostiles(level, 1000, -0.9f, 6, 3.0f, NULL);
 	lfx_level_draw_nearby(level, 1000, 0, 0, 3);
 	capture(&coverage);
+	/* Only the dropped weapon should remain after the death clip. */
+	g_assert_cmpuint(coverage, >, 0);
+	i = lfx_level_get_n_items(level) - 1;
+	g_assert_cmpstr(lfx_level_item_weapon(level, i), ==, "Riot Stick");
+	g_assert_true(lfx_level_take_item(level, i));
+	lfx_level_draw_nearby(level, 1000, 0, 0, 3);
+	capture(&coverage);
 	g_assert_cmpuint(coverage, ==, 0);
 	rlPopMatrix();
 
@@ -247,6 +319,7 @@ main(
 	rlDisableBackfaceCulling();
 	g_test_add_func("/render/models", test_models);
 	g_test_add_func("/render/scene", test_scene);
+	g_test_add_func("/render/patrols", test_patrols);
 	result = g_test_run();
 	rlglClose();
 	eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);

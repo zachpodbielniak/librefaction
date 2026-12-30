@@ -142,7 +142,7 @@ test_placed_and_hud(void)
 	g_assert_cmpuint(hud_size, ==, pack_size);
 	g_assert_cmpint(memcmp(hud, pack, pack_size), ==, 0);
 	/*
-	 * A new campaign holds the assault rifle.  weapons.tbl names
+	 * Check the rifle icon independently of the starting inventory.  weapons.tbl names
 	 * that frame in $Weapon Icon.  fifty_cal_0.tga is the ammo
 	 * glyph, so the held icon must not be that member.
 	 */
@@ -198,7 +198,7 @@ test_placed_and_hud(void)
 			lfx_level_item_position(level, item_i, &x, &y, &z);
 			lfx_session_set_feet(session, x, y - 0.9f, z);
 			lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
-			if (g_strcmp0(lfx_session_get_weapon(session), "Assault Rifle") == 0) {
+			if (!*lfx_session_get_weapon(session)) {
 				continue;
 			}
 			hud = lfx_shell_hud_weapon_art(shell, lfx_session_get_weapon(session), &hud_size);

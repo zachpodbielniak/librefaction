@@ -12,12 +12,15 @@ read_paths(LfxLevel *self, Reader paths, Reader points)
 	}
 	for (i = 0; i < count; i++) {
 		LfxVec3 pos;
-		gint32 oriented, links;
+		guint8 oriented;
+		gint32 links;
 
+		/* The orientation flag is one byte. Reading it as a word
+		 * consumes part of the matrix or the following flags. */
 		if (!skip(&points, 9) || !read_f32(&points, &pos.x) ||
 			!read_f32(&points, &pos.y) || !read_f32(&points, &pos.z) ||
-			!skip(&points, 8) || !read_i32(&points, &oriented) ||
-			(oriented && !skip(&points, 36)) || !skip(&points, 4) ||
+			!skip(&points, 8) || !read_u8(&points, &oriented) ||
+			(oriented && !skip(&points, 36)) || !skip(&points, 7) ||
 			!read_i32(&points, &links) || links < 0 || !skip(&points, (gsize)links * 4)) {
 			return;
 		}
@@ -36,13 +39,132 @@ read_paths(LfxLevel *self, Reader paths, Reader points)
 			return;
 		}
 		for (j = 0; j < n; j++) {
-			if (!read_i32(&paths, &index) || index < 0 || (guint)index >= positions->len) {
+			if (!read_i32(&paths, &index)) {
 				return;
+			}
+			/* Deleted points leave -1 slots, even before valid patrols. */
+			if (index < 0 || (guint)index >= positions->len) {
+				continue;
 			}
 			g_array_append_val(path, g_array_index(positions, LfxVec3, index));
 		}
 		g_hash_table_replace(self->paths, g_steal_pointer(&name), g_steal_pointer(&path));
 	}
+}
+
+/* Both placed patrols and event commands name the same path table. */
+static void
+begin_path(LfxLevel *self, LfxActor *actor, const gchar *name)
+{
+	GArray *path = self->paths && name && *name ? g_hash_table_lookup(self->paths, name) : NULL;
+
+	if (!path || !path->len) {
+		return;
+	}
+	actor->path = path;
+	actor->waypoint = 0;
+	actor->reverse = FALSE;
+	actor->following = FALSE;
+	actor->stalled = 0;
+	memcpy(actor->goal, path->data, sizeof(actor->goal));
+	actor->going = TRUE;
+}
+
+static void
+start_patrols(LfxLevel *self)
+{
+	guint i;
+
+	for (i = 0; i < self->actors->len; i++) {
+		LfxActor *actor = &g_array_index(self->actors, LfxActor, i);
+
+		if (actor->ai_mode != 0) {
+			begin_path(self, actor, actor->route);
+		}
+	}
+}
+
+/* Do not repeat either endpoint when reversing direction. */
+static void
+next_point(LfxActor *actor)
+{
+	GArray *path = actor->path;
+
+	if (!path || path->len < 2) {
+		actor->going = FALSE;
+		return;
+	}
+	if (actor->ping_pong) {
+		if (actor->waypoint == 0) {
+			actor->reverse = FALSE;
+		} else if (actor->waypoint + 1 == path->len) {
+			actor->reverse = TRUE;
+		}
+	}
+	if (actor->reverse) {
+		actor->waypoint--;
+	} else if (++actor->waypoint == path->len) {
+		if (!actor->loop) {
+			actor->going = FALSE;
+			return;
+		}
+		actor->waypoint = 0;
+	}
+	memcpy(actor->goal, &g_array_index(path, LfxVec3, actor->waypoint), sizeof(actor->goal));
+}
+
+/* Resolve zero-delay inventory resets before the first input or save. */
+gboolean
+lfx_level_starts_unarmed(LfxLevel *self)
+{
+	guint i;
+
+	for (i = 0; i < self->triggers->len; i++) {
+		LfxTrigger *trigger = &g_array_index(self->triggers, LfxTrigger, i);
+		gint j;
+
+		if (!trigger->automatic || !trigger->enabled) {
+			continue;
+		}
+		for (j = 0; j < trigger->n_links; j++) {
+			gint index = lfx_level_event_for_uid(self, trigger->links[j]);
+
+			if (index >= 0 && !g_ascii_strcasecmp(lfx_level_event_kind(self, index), "Strip_Player_Weapons") &&
+				g_array_index(self->events, LfxEvent, index).delay <= 0) {
+				return TRUE;
+			}
+		}
+	}
+	return FALSE;
+}
+
+/* A scripted disarm and a later death must never drop the same weapon twice.
+ * Weapon table names and the corresponding pickup classes can differ. */
+static void
+drop_weapon(LfxLevel *self, LfxActor *actor)
+{
+	const gchar *kind = actor->weapon;
+	gint count = 1;
+
+	if (!actor->armed || !kind) {
+		return;
+	}
+	if (!g_ascii_strcasecmp(kind, "12mm handgun")) {
+		kind = "Handgun";
+		count = 16;
+	} else if (!g_ascii_strcasecmp(kind, "Assault Rifle")) {
+		count = 42;
+	} else if (!g_ascii_strcasecmp(kind, "Shotgun")) {
+		count = 8;
+	} else if (g_ascii_strcasecmp(kind, "Riot Stick")) {
+		return;
+	}
+	lfx_level_add_item(self, kind, actor->x, actor->y + 0.15f, actor->z, count);
+	actor->armed = FALSE;
+	actor->melee_only = TRUE;
+	/* A disarmed guard remains a valid opponent. */
+	actor->friendliness = 0;
+	actor->alert = TRUE;
 }
 
 /* Message numbers are local to the map. Only keep the WAV member names. */
@@ -84,6 +206,53 @@ read_voices(LfxLevel *self, LfxVpp *pack, const gchar *name)
 	}
 }
 
+/* A monitor mixes actor and command IDs in arbitrary order. Only a
+ * fresh hit can activate it; loaded corpses never start an encounter. */
+static void
+scene_actor_hit(LfxLevel *self, LfxActor *actor)
+{
+	guint i;
+
+	if (!self->from_install || actor->uid < 0) {
+		return;
+	}
+	for (i = 0; i < self->events->len; i++) {
+		LfxEvent *event = &g_array_index(self->events, LfxEvent, i);
+		gboolean death = !g_ascii_strcasecmp(event->kind, "When_Dead");
+		gboolean watched = FALSE;
+		gboolean movement = FALSE;
+		guint j;
+
+		if (event->pending || event->fired || !event->outputs ||
+			(death ? !actor->dead : g_ascii_strcasecmp(event->kind, "When_Hit") != 0)) {
+			continue;
+		}
+		for (j = 0; j <= event->outputs->len; j++) {
+			gint32 uid = j ? g_array_index(event->outputs, gint32, j - 1) : event->link;
+			gint target;
+
+			if (uid == actor->uid) {
+				watched = TRUE;
+			}
+			target = lfx_level_event_for_uid(self, uid);
+			if (target >= 0) {
+				const gchar *kind = lfx_level_event_kind(self, target);
+
+				if (!g_ascii_strcasecmp(kind, "Goto") || !g_ascii_strcasecmp(kind, "Goto_Player") ||
+					!g_ascii_strcasecmp(kind, "Follow_Waypoints")) {
+					movement = TRUE;
+				}
+			}
+		}
+		/* Reinforcement and exit monitors have separate handling in
+		 * apply_events(). Only take ownership of movement reactions. */
+		if (watched && movement) {
+			event->pending = TRUE;
+			event->remaining = event->delay;
+		}
+	}
+}
+
 /* Queue once, including for graphs that link back to an earlier delay. */
 static void
 queue_scene_link(LfxLevel *self, gint32 uid)
@@ -94,7 +263,8 @@ queue_scene_link(LfxLevel *self, gint32 uid)
 	if (index >= 0) {
 		LfxEvent *event = &g_array_index(self->events, LfxEvent, index);
 
-		if (!event->pending && !event->fired) {
+		if (!event->pending && !event->fired && g_ascii_strcasecmp(event->kind, "When_Dead") &&
+			g_ascii_strcasecmp(event->kind, "When_Hit")) {
 			event->pending = TRUE;
 			event->remaining = event->delay;
 		}
@@ -173,6 +343,16 @@ scene_command(LfxLevel *self, LfxEvent *event, gint32 uid, const gfloat *feet)
 		if (!g_ascii_strcasecmp(kind, "Set_Friendliness")) {
 			actor->friendliness = event->argument;
 			actor->alert = event->argument == 0;
+		} else if (!g_ascii_strcasecmp(kind, "Drop_Weapon")) {
+			drop_weapon(self, actor);
+		} else if (!g_ascii_strcasecmp(kind, "Set_AI_Mode")) {
+			actor->ai_mode = event->argument;
+			actor->alert = actor->ai_mode != 0;
+			if (actor->alert) {
+				begin_path(self, actor, actor->route);
+			} else {
+				actor->going = FALSE;
+			}
 		} else if (!g_ascii_strcasecmp(kind, "UnHide")) {
 			actor->hidden = FALSE;
 			actor->alert = actor->ai_mode != 0;
@@ -192,16 +372,15 @@ scene_command(LfxLevel *self, LfxEvent *event, gint32 uid, const gfloat *feet)
 				}
 			}
 		} else if (!g_ascii_strcasecmp(kind, "Follow_Waypoints")) {
-			actor->path = self->paths ? g_hash_table_lookup(self->paths, event->text) : NULL;
-			if (actor->path && actor->path->len) {
-				actor->waypoint = 0;
-				memcpy(actor->goal, actor->path->data, sizeof(actor->goal));
-				actor->going = TRUE;
-			}
+			actor->loop = !g_ascii_strcasecmp(event->animation, "Loop");
+			actor->ping_pong = !g_ascii_strcasecmp(event->animation, "Ping Pong");
+			begin_path(self, actor, event->text);
 		} else if (!g_ascii_strcasecmp(kind, "Goto") || !g_ascii_strcasecmp(kind, "Goto_Player")) {
 			gfloat pos[] = { event->x, event->y, event->z };
 
 			actor->path = NULL;
+			actor->following = !g_ascii_strcasecmp(kind, "Goto_Player");
+			actor->stalled = 0;
 			memcpy(actor->goal, !g_ascii_strcasecmp(kind, "Goto") ? pos : feet, sizeof(actor->goal));
 			actor->going = TRUE;
 		}
@@ -278,13 +457,34 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 				sound(self, name, data);
 			}
 		} else if (!g_ascii_strcasecmp(kind, "Give_Item_To_Player")) {
-			if (*event->text) {
+			/* The nearby grant volume backs up the physical drop. */
+			gboolean dropped = FALSE;
+
+			for (j = 0; j < self->items->len; j++) {
+				LfxItem *item = &g_array_index(self->items, LfxItem, j);
+
+				if (!g_ascii_strcasecmp(item->kind, event->text) &&
+					hypotf(item->x - feet[0], item->z - feet[2]) < 3 && fabsf(item->y - feet[1]) < 2) {
+					dropped = TRUE;
+					break;
+				}
+			}
+			if (*event->text && !dropped) {
 				lfx_level_add_item(self, event->text, feet[0], feet[1] + 0.9f, feet[2], 1);
+			}
+		} else if (!g_ascii_strcasecmp(kind, "When_Dead") || !g_ascii_strcasecmp(kind, "When_Hit")) {
+			for (j = 0; j <= event->outputs->len; j++) {
+				gint32 uid = j ? g_array_index(event->outputs, gint32, j - 1) : event->link;
+
+				if (lfx_level_event_for_uid(self, uid) >= 0) {
+					queue_scene_link(self, uid);
+				}
 			}
 		} else if (!g_ascii_strcasecmp(kind, "Delay") || !g_ascii_strcasecmp(kind, "Goto") ||
 			!g_ascii_strcasecmp(kind, "Goto_Player") || !g_ascii_strcasecmp(kind, "Follow_Waypoints") ||
 			!g_ascii_strcasecmp(kind, "Play_Animation") || !g_ascii_strcasecmp(kind, "Look_At") ||
 			!g_ascii_strcasecmp(kind, "Slay_Object") || !g_ascii_strcasecmp(kind, "UnHide") ||
+			!g_ascii_strcasecmp(kind, "Drop_Weapon") || !g_ascii_strcasecmp(kind, "Set_AI_Mode") ||
 			!g_ascii_strcasecmp(kind, "Set_Friendliness")) {
 			for (j = 0; j <= (event->outputs ? event->outputs->len : 0); j++) {
 				gint32 uid = j ? g_array_index(event->outputs, gint32, j - 1) : event->link;

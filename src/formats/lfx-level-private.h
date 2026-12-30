@@ -3,6 +3,7 @@
 #pragma once
 
 GVariant *lfx_level_checkpoint(LfxLevel *self);
+gboolean lfx_level_starts_unarmed(LfxLevel *self);
 gboolean lfx_level_actor_is_threat(LfxLevel *self, guint index);
 void lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 	gboolean vehicle, gfloat dt, void (*sound)(LfxLevel *, const gchar *, gpointer),
