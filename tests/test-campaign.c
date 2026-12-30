@@ -1085,6 +1085,15 @@ walk_to_exit(
 			&& !lfx_level_door_is_open(level, door)) {
 			use = TRUE;
 		}
+		/* Call the car from its boarding apron. */
+		if (g_str_equal(from, "L12S1.rfl") && g_str_equal(to, "L13S1.rfl")) {
+			if (x < 0.0f && x > -50.0f) {
+				g_assert_cmpfloat(y, >, 10.0f);
+			}
+			if (hypotf(x - 62.5f, z - 26.0f) < 1.0f && y > 0.0f && y < 0.5f) {
+				use = TRUE;
+			}
+		}
 		/* Try a blast when the player has spent two seconds against a panel. */
 		if (frames % 120 == 0) {
 			last_x = x;
@@ -2351,6 +2360,13 @@ test_campaign_reached(void)
 			{ 78, 63 }, { 78, 56 }, { 84, 49 }
 		};
 
+		/* Approach the car from the east and leave along the far platform. */
+		static const gfloat cable_car[][2] = {
+			{ 84, 44 }, { 84, 37 }, { 78, 34 }, { 70, 31 }, { 69, 26 },
+			{ 68, 22 }, { 67, 22 }, { 67, 26 }, { 62.5, 26 }, { -50, 27 },
+			{ -53, 26 }, { -63, 26 }, { -84, 15 }, { -94, 17 }, { -94, 25 }
+		};
+
 		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
@@ -2396,10 +2412,11 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L12S2.rfl", "L12S1.rfl", upper_tunnel, G_N_ELEMENTS(upper_tunnel));
 		lfx_session_get_feet(session, &x, &y, &z);
 		g_assert_cmpfloat(hypotf(x - 84.0f, z - 49.0f), <, 4.0f);
+		walk_to_exit(menu, names, "L12S1.rfl", "L13S1.rfl", cable_car, G_N_ELEMENTS(cable_car));
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
 	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L12S1.rfl");
+	g_assert_cmpstr(file, ==, "L13S1.rfl");
 }
 
 static void

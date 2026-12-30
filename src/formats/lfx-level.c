@@ -351,6 +351,7 @@ typedef struct {
 	gfloat open_dz;
 	gfloat home_y;
 	gfloat travel_dy;
+	LfxVec3 transit;
 	gfloat ridden;
 	gboolean open;
 	gboolean riding;
@@ -2092,6 +2093,7 @@ parse_moving_groups(
 		guint8 moving;
 		gfloat closed[3];
 		gfloat opened[3];
+		LfxVec3 transit = { 0 };
 		gint32 key_uids[4];
 		gint n_key_uids;
 		gboolean have_closed;
@@ -2164,6 +2166,16 @@ parse_moving_groups(
 				}
 				if (!read_f32(reader, &unused_f)) {
 					return FALSE;
+				}
+				/* A long multi-stop car can start horizontally before
+				 * climbing. Keep its terminal displacement separately
+				 * from the first segment used by ordinary doors. */
+				if (k == n_keys - 1 && k >= 2
+					&& hypotf(pos[0] - closed[0], pos[2] - closed[2]) > 16.0f
+					&& fabsf(opened[1] - closed[1]) < 2.0f) {
+					transit.x = pos[0] - closed[0];
+					transit.y = pos[1] - closed[1];
+					transit.z = pos[2] - closed[2];
 				}
 				if (n_key_uids < 4) {
 					key_uids[n_key_uids++] = uid;
@@ -2285,6 +2297,7 @@ parse_moving_groups(
 					}
 				}
 				mover->group_uid = brush_uid;
+				mover->transit = transit;
 				mover->is_door = is_door;
 				mover->n_keys = n_key_uids;
 				for (k = 0; k < n_key_uids && k < 4; k++) {
@@ -6804,6 +6817,8 @@ lfx_level_ride_movers(
 	guint i;
 	gboolean rode;
 	gfloat ny;
+	gfloat start_x = x;
+	gfloat start_z = z;
 
 	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
 	if (self->movers == NULL) {
@@ -6823,6 +6838,41 @@ lfx_level_ride_movers(
 
 		mover = &g_array_index(self->movers, LfxMover, i);
 		if (!mover->riding || mover->open) {
+			continue;
+		}
+		if (mover->transit.x != 0.0f || mover->transit.z != 0.0f) {
+			guint j;
+
+			mover->riding = FALSE;
+			/* The boarding switch sits at the edge of the platform.
+			 * Accept the player on the apron or inside the cabin. */
+			if (hypotf(start_x - mover->origin[0], start_z - mover->origin[2]) > 3.0f
+				|| y < mover->origin[1] - 2.5f || y > mover->origin[1] + 1.0f) {
+				continue;
+			}
+			for (j = 0; j < self->movers->len; j++) {
+				LfxMover *part;
+
+				part = &g_array_index(self->movers, LfxMover, j);
+				if (part->group_uid != mover->group_uid || part->open) {
+					continue;
+				}
+				part->origin[0] += mover->transit.x;
+				part->origin[2] += mover->transit.z;
+				nudge_mover(self, part, mover->transit.y);
+				part->open = TRUE;
+				part->riding = FALSE;
+			}
+			if (!rode) {
+				x += mover->transit.x;
+				ny += mover->transit.y;
+				z += mover->transit.z;
+				rode = TRUE;
+			}
+			rebuild_mesh_from_collision(self);
+			g_clear_object(&self->nav);
+			g_clear_pointer(&self->floor_centres, g_array_unref);
+			self->route_set = FALSE;
 			continue;
 		}
 		left = fabsf(mover->open_dy) - mover->ridden;
@@ -6956,6 +7006,12 @@ slide_mover(LfxLevel *self, LfxMover *mover)
 	gboolean moved;
 	guint i;
 
+	/* Defer departure until the controller supplies the passenger
+	 * position. A distant switch must not carry a bystander. */
+	if (mover->transit.x != 0.0f || mover->transit.z != 0.0f) {
+		mover->riding = !mover->open;
+		return mover->riding;
+	}
 	moved = slide_part(self, mover);
 	if (mover->group_uid < 0 || fabsf(mover->travel_dy) >= 2.0f) {
 		return moved;
