@@ -6,7 +6,7 @@
 # A native GLib/GObject player for Red Faction, built on libregnum.
 #
 #   make              build libregnum, the library, and librefaction
-#   make tests        build and run the hermetic GTest suite
+#   make tests        build and run the windowless GTest suite
 #   make gir          build Librefaction-1.gir/.typelib
 #   make DEBUG=1      debug build into build/debug
 #   make help         list every target
@@ -70,20 +70,23 @@ tests: lib
 	for t in $(TEST_BINS); do \
 		echo "  TEST    $$t"; \
 		LD_LIBRARY_PATH=$(PROJECT_ROOT)/$(OUTDIR):$(LRG_LIBDIR) \
-			LIBREFACTION_NO_AUTODETECT=1 \
+			LIBREFACTION_NO_AUTODETECT=1 LIBREFACTION_TEST_WINDOW=0 \
 			$$t || fail=1; \
 	done; \
 	exit $$fail
 
 test: tests
 
-# One short window on a private compositor.  Does not use WAYLAND_DISPLAY.
-test-window: bin
+# Window and GPU checks on a private compositor.  Does not use WAYLAND_DISPLAY.
+test-window: bin $(OUTDIR)/tests/test-actors-hud
 	@mkdir -p $(OUTDIR)/screenshots
 	WINDOW_SIZE=$(WINDOW_SIZE) \
 		$(CURDIR)/tests/window/run-display.sh $(WINDOW_DISPLAY) \
 		$(CURDIR)/$(BIN) --frames 2 --width 1280 --height 720 \
 		--screenshot $(CURDIR)/$(OUTDIR)/screenshots/l1s1.png
+	WINDOW_SIZE=$(WINDOW_SIZE) LIBREFACTION_TEST_WINDOW=1 \
+		$(CURDIR)/tests/window/run-display.sh $(WINDOW_DISPLAY) \
+		$(CURDIR)/$(OUTDIR)/tests/test-actors-hud
 
 print-deps:
 	@echo "Fedora packages to build librefaction:"
@@ -98,8 +101,8 @@ print-deps:
 help:
 	@echo "make            release build"
 	@echo "make DEBUG=1    debug build"
-	@echo "make tests      hermetic GTest suite"
-	@echo "make test-window  one window on private headless mutter (WINDOW_DISPLAY=headless|host|xvfb; default headless)"
+	@echo "make tests      windowless GTest suite"
+	@echo "make test-window  window and GPU checks on private headless mutter (WINDOW_DISPLAY=headless|host|xvfb; default headless)"
 	@echo "make gir        GObject Introspection"
 	@echo "make print-deps Fedora package names"
 	@echo "make show-config"

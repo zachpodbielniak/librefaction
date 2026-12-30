@@ -213,6 +213,8 @@ build_room(void)
 		put_f32(player, i == 4 ? 1.0f : 0.0f);
 	}
 
+	/* The synthetic faces have no lightmap surfaces. */
+	put_i32(geom, 0);
 	put_i32(file, 0x100);
 	put_i32(file, (gint32)geom->len);
 	g_byte_array_append(file, geom->data, geom->len);
@@ -362,6 +364,8 @@ build_wall(
 		put_f32(player, i == 4 ? 1.0f : 0.0f);
 	}
 
+	/* The synthetic faces have no lightmap surfaces. */
+	put_i32(geom, 0);
 	put_i32(file, 0x100);
 	put_i32(file, (gint32)geom->len);
 	g_byte_array_append(file, geom->data, geom->len);
@@ -825,6 +829,8 @@ build_ledge(void)
 		put_f32(player, i == 4 ? 1.0f : 0.0f);
 	}
 
+	/* The synthetic faces have no lightmap surfaces. */
+	put_i32(geom, 0);
 	put_i32(file, 0x100);
 	put_i32(file, (gint32)geom->len);
 	g_byte_array_append(file, geom->data, geom->len);
@@ -915,6 +921,8 @@ build_bypass(void)
 		put_f32(player, i == 4 ? 1.0f : 0.0f);
 	}
 
+	/* The synthetic faces have no lightmap surfaces. */
+	put_i32(geom, 0);
 	put_i32(file, 0x100);
 	put_i32(file, (gint32)geom->len);
 	g_byte_array_append(file, geom->data, geom->len);
@@ -1210,6 +1218,17 @@ test_keys_drive_frame(void)
 		==,
 		"L1S2.rfl"
 	);
+
+	/* Reuse the path retained by F5 after the level transition. */
+	lfx_session_hold_key(GRL_KEY_F9, TRUE);
+	g_assert_true(lfx_session_frame_loaded(menu, 1.0f / 60.0f) == loaded);
+	lfx_session_hold_key(GRL_KEY_F9, FALSE);
+	g_assert_cmpstr(lfx_session_get_shot(loaded), ==, "loaded");
+	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(loaded)), ==, "L1S1.rfl");
+	lfx_session_get_feet(loaded, &x, &y, &z);
+	g_assert_cmpfloat_with_epsilon(x, x1, 0.001f);
+	g_assert_cmpfloat_with_epsilon(z, z1, 0.001f);
+	remove(path);
 }
 
 static void

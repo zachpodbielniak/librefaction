@@ -138,6 +138,29 @@ gboolean
 lfx_level_from_install(LfxLevel *self);
 
 /**
+ * lfx_level_climb_axis:
+ * @self: an #LfxLevel
+ * @x: body centre X
+ * @y: body centre Y
+ * @z: body centre Z
+ * @dx: (out) (optional): climb direction X
+ * @dy: (out) (optional): climb direction Y
+ * @dz: (out) (optional): climb direction Z
+ *
+ * Returns: %TRUE if the point is in a climbing region
+ */
+gboolean
+lfx_level_climb_axis(
+	LfxLevel *self,
+	gfloat    x,
+	gfloat    y,
+	gfloat    z,
+	gfloat   *dx,
+	gfloat   *dy,
+	gfloat   *dz
+);
+
+/**
  * lfx_level_install_root:
  * @self: an #LfxLevel
  *

@@ -149,6 +149,7 @@ struct _LfxSession {
 	gboolean                jump_latch;
 	gfloat                  vy;
 	gboolean                grounded;
+	gboolean                climbing;
 	gboolean                step_blocked;
 	gboolean                mantle_set;
 	gboolean                mantle_have;
@@ -1392,6 +1393,49 @@ lfx_session_get_feet(
 	}
 }
 
+/*
+ * Pitch selects climbing so a level look still walks off a landing.
+ * Keep the ordinary controller in the loop for ceilings and obstructions.
+ */
+static gboolean
+move_on_climb(
+	LfxSession *self,
+	LfxMove     move,
+	gfloat      dt
+){
+	gfloat axis[3];
+	gfloat distance;
+	gfloat motion[3];
+	LrgCharacterMove result;
+	gint i;
+
+	if (fabsf(self->pitch) < 0.55f || (move & (LFX_MOVE_JUMP | LFX_MOVE_LEFT | LFX_MOVE_RIGHT))) {
+		return FALSE;
+	}
+	if (!lfx_level_climb_axis(self->level, self->feet[0],
+		self->feet[1] + CAPSULE_HEIGHT * 0.5f, self->feet[2],
+		&axis[0], &axis[1], &axis[2])) {
+		return FALSE;
+	}
+	self->climbing = TRUE;
+	self->vy = 0.0f;
+	self->grounded = FALSE;
+	self->step_blocked = FALSE;
+	distance = ((move & LFX_MOVE_FORWARD) != 0) - ((move & LFX_MOVE_BACK) != 0);
+	if (distance == 0.0f) {
+		return TRUE;
+	}
+	distance *= (self->pitch > 0.0f ? WALK_SPEED : -WALK_SPEED) * dt;
+	for (i = 0; i < 3; i++) {
+		motion[i] = axis[i] * distance;
+	}
+	if (lrg_character_controller_move(self->body, self->feet, motion, FALSE, &result)) {
+		memcpy(self->feet, result.position, sizeof(self->feet));
+		self->grounded = result.grounded;
+	}
+	return TRUE;
+}
+
 void
 lfx_session_move(
 	LfxSession *self,
@@ -1415,6 +1459,14 @@ lfx_session_move(
 	if (dt <= 0.0f || dt > 0.1f) {
 		dt = 1.0f / 60.0f;
 	}
+	if (move_on_climb(self, move, dt)) {
+		return;
+	}
+	/* A jump detaches from a ladder just as it leaves a floor. */
+	if (self->climbing && (move & LFX_MOVE_JUMP)) {
+		self->grounded = TRUE;
+	}
+	self->climbing = FALSE;
 	look_vector(self, &forward[0], &forward[1], &forward[2]);
 	right_x = cosf(self->yaw);
 	right_z = -sinf(self->yaw);
@@ -1691,7 +1743,7 @@ lfx_session_move(
 						}
 					}
 				}
-				for (lift = 0.2f; lift <= 0.8f; lift += 0.2f) {
+				for (lift = 0.2f; lift <= STEP_HEIGHT; lift += 0.2f) {
 					raised[1] = self->feet[1] + lift;
 					if (!lrg_collision_mesh_sweep_capsule(
 						lfx_level_collision(self->level, NULL),
@@ -2302,8 +2354,17 @@ swap_level(
 	LfxLevel   *loaded,
 	GError    **error
 ){
+	/* Validate collision before replacing a playable map, including on F9. */
+	if (lfx_level_collision(loaded, error) == NULL) {
+		return FALSE;
+	}
 	g_clear_object(&self->body);
 	g_set_object(&self->level, loaded);
+	self->vy = 0.0f;
+	self->climbing = FALSE;
+	self->grounded = TRUE;
+	self->step_blocked = FALSE;
+	g_array_set_size(self->holes, 0);
 	self->dead = FALSE;
 	self->health = 100.0f;
 	/*
@@ -2450,10 +2511,15 @@ apply_keys(
 
 	lfx_session_tick(self, move, fire, use, blast, vehicle, dt);
 	if (save && self->save_path != NULL) {
-		lfx_session_write_save(self, self->save_path, &error);
+		if (!lfx_session_write_save(self, self->save_path, &error)) {
+			g_printerr("Cannot save %s (%s)\n", self->save_path, error->message);
+			g_clear_error(&error);
+		}
 	}
 	if (load && self->save_path != NULL) {
-		lfx_session_read_save(self, self->save_path, &error);
+		if (!lfx_session_read_save(self, self->save_path, &error)) {
+			g_printerr("Cannot load %s (%s)\n", self->save_path, error->message);
+		}
 	}
 }
 
@@ -2542,8 +2608,7 @@ lfx_session_set_save_path(
 ){
 	g_return_if_fail(LFX_IS_SESSION(self));
 	g_return_if_fail(path != NULL);
-	g_free(self->save_path);
-	self->save_path = g_strdup(path);
+	g_set_str(&self->save_path, path);
 }
 
 void
@@ -2622,7 +2687,8 @@ lfx_session_frame_loaded(
 	 * The shell's map list has to follow that file or the banner and
 	 * the next launch stay on the map the player already left.
 	 */
-	if (self->shell != NULL && g_strcmp0(lfx_session_get_shot(play), "next level") == 0) {
+	if (self->shell != NULL && (g_strcmp0(play->shot, "next level") == 0
+		|| g_strcmp0(play->shot, "loaded") == 0)) {
 		lfx_shell_note_advanced(self->shell);
 	}
 	return play;
@@ -2867,6 +2933,10 @@ apply_events(
 				continue;
 			}
 			lfx_level_mark_event(self->level, i);
+			/* An actor UID identifies the watched death, not a map exit. */
+			if (watched >= 0) {
+				continue;
+			}
 			install = self->campaign != NULL ? self->campaign : self->install;
 			if (install != NULL && lfx_session_complete_exit(self, install, NULL)) {
 				note_shot(self, "next level");
@@ -3197,6 +3267,40 @@ fire_exit(
 	return FALSE;
 }
 
+/* A landing switch can link both the door and the car. Check the
+ * stored span because the car may already be at its open keyframe.
+ */
+static gboolean
+switch_calls_lift(
+	LfxLevel *level,
+	guint     index
+){
+	guint mi;
+	gint count;
+
+	count = lfx_level_trigger_n_links(level, index);
+	for (mi = 0; mi < lfx_level_get_n_movers(level); mi++) {
+		gfloat span;
+		gint nth;
+
+		if (!lfx_level_mover_span(level, mi, &span) || fabsf(span) < 8.0f) {
+			continue;
+		}
+		for (nth = 0; nth < count; nth++) {
+			gint link;
+			gint key;
+
+			link = lfx_level_trigger_link_at(level, index, nth);
+			for (key = 0; link >= 0 && key < 4; key++) {
+				if (link == lfx_level_mover_key(level, mi, key)) {
+					return TRUE;
+				}
+			}
+		}
+	}
+	return FALSE;
+}
+
 static void
 apply_use(LfxSession *self)
 {
@@ -3221,6 +3325,9 @@ apply_use(LfxSession *self)
 		gfloat dir[3];
 		guint faced;
 
+		if (switch_calls_lift(self->level, index)) {
+			goto door_chosen;
+		}
 		look_vector(self, &dir[0], &dir[1], &dir[2]);
 		if (lfx_level_door_in_front(
 			self->level,
@@ -3390,8 +3497,8 @@ door_chosen:
 	 * it links.  L1S3's elevator call is that switch.  Opening only
 	 * door-flagged volumes left the platform at the top of the shaft.
 	 */
-	if (!lfx_level_trigger_is_door(self->level, index)
-		&& !lfx_level_trigger_is_exit(self->level, index)) {
+	if (!lfx_level_trigger_is_exit(self->level, index)
+		&& (!lfx_level_trigger_is_door(self->level, index) || switch_calls_lift(self->level, index))) {
 		gfloat rise;
 
 		rise = 0.0f;
@@ -3407,41 +3514,8 @@ door_chosen:
 				gfloat px;
 				gfloat py;
 				gfloat pz;
-				gfloat tx;
-				gfloat ty;
-				gfloat tz;
-				gfloat radius;
-
-				/*
-				 * The platform and the player move together.
-				 * A rise applied to someone outside the shaft
-				 * would throw them through the ceiling, so
-				 * only feet near this volume are carried.
-				 */
-				/*
-				 * The switch can sit beside the shaft.  Carry
-				 * anyone within 8 m of the volume or of the
-				 * platform the rise just moved.  A player in
-				 * the next room stays put.
-				 */
-				/*
-				 * Carry feet that are standing on the platform,
-				 * not everyone inside the switch.  The platform
-				 * origin after the ride is the new height; the
-				 * old height is that minus the rise.
-				 */
+				/* Recover the departure height from the moved deck. */
 				lfx_session_get_feet(self, &px, &py, &pz);
-				/*
-				 * The platform has already moved.  Feet that
-				 * were on it are within 4 m of its XZ and
-				 * within 3 m of the height it left.
-				 */
-				/*
-				 * plat_y is not returned.  The slab left the
-				 * height the feet are on when those feet are
-				 * within 3 m of (current platform Y - rise).
-				 * Query the mover for that current Y.
-				 */
 				{
 					guint mi;
 					gboolean on_platform;
@@ -3465,30 +3539,26 @@ door_chosen:
 						)) {
 							continue;
 						}
-						if (fabsf(mdy) < 2.0f) {
+						if (fabsf(mdy) < 2.0f || mx != plat_x || mz != plat_z) {
 							continue;
 						}
 						left_y = my - rise;
-						/*
-						 * The first call drops the car onto the
-						 * floor the player is already on.  The
-						 * return call lifts them.  Match either
-						 * height.  The rail keeps a walk off the
-						 * car, so the switch beside the shaft is
-						 * close enough.  A switch in another
-						 * room is more than 12 m away.
+						/* A call from the destination brings the car to
+						 * the caller. Only riders at the departure height
+						 * travel with it, in either direction.
 						 */
-						if (rise > 0.0f
-							&& (px - mx) * (px - mx) + (pz - mz) * (pz - mz) < 144.0f
-							&& ((py > left_y - 1.5f && py < left_y + 3.0f)
-								|| (py > my - 1.5f && py < my + 3.0f))) {
+						if ((px - mx) * (px - mx) + (pz - mz) * (pz - mz) < 144.0f
+							&& py > left_y - 1.5f && py < left_y + 3.0f) {
 							on_platform = TRUE;
 							deck_y = my;
 							deck_z = mz;
 							break;
 						}
 					}
-					if (on_platform) {
+					if (on_platform && rise < 0.0f) {
+						/* Keep the rider above the descending deck. */
+						lfx_session_set_feet(self, px, py + rise, deck_z);
+					} else if (on_platform) {
 						gfloat land;
 						gfloat hx;
 						gfloat hy;
@@ -3577,10 +3647,6 @@ door_chosen:
 						lfx_session_set_feet(self, px, land, pz);
 					}
 				}
-				(void)tx;
-				(void)ty;
-				(void)tz;
-				(void)radius;
 			}
 			if (lfx_level_mover_moved(self->level)) {
 				rebind_body(self);
@@ -3917,8 +3983,9 @@ lfx_session_tick(
 			gint nth;
 			gint n_links;
 
-			if (lfx_level_trigger_is_exit(self->level, index)) {
-				(void)fire_exit(self, index);
+			if (lfx_level_trigger_is_exit(self->level, index) && fire_exit(self, index)) {
+				/* The old trigger index is invalid after a map change. */
+				return;
 			}
 			/*
 			 * An automatic volume that links Explode is the
@@ -4026,8 +4093,7 @@ lfx_session_write_save(
 	if (!g_file_set_contents(path, blob, -1, error)) {
 		return FALSE;
 	}
-	g_free(self->save_path);
-	self->save_path = g_strdup(path);
+	g_set_str(&self->save_path, path);
 	note_shot(self, "saved");
 	return TRUE;
 }
@@ -4040,7 +4106,7 @@ lfx_session_read_save(
 ){
 	g_autofree gchar *blob = NULL;
 	g_autofree gchar *name = NULL;
-	g_autoptr(LfxLevel) loaded = NULL;
+	g_autoptr(LfxSession) saved = NULL;
 	LfxInstall *install;
 
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
@@ -4048,43 +4114,18 @@ lfx_session_read_save(
 	if (!g_file_get_contents(path, &blob, NULL, error)) {
 		return FALSE;
 	}
-	if (!lfx_session_load_save(self, blob, &name, error)) {
+	/* Stage the saved values until the named map and collision world load. */
+	saved = g_object_new(LFX_TYPE_SESSION, NULL);
+	if (!lfx_session_load_save(saved, blob, &name, error)) {
 		return FALSE;
 	}
 	install = self->campaign != NULL ? self->campaign : self->install;
-	if (install != NULL && name != NULL && name[0] != '\0') {
-		gfloat health;
-		gint ammo;
-
-		loaded = lfx_level_load_named(install, name, error);
-		if (loaded == NULL) {
-			return FALSE;
-		}
-		health = self->health;
-		ammo = self->ammo;
-		g_clear_object(&self->body);
-		g_set_object(&self->level, loaded);
-		if (!lfx_session_prepare(self, error)) {
-			return FALSE;
-		}
-		/*
-		 * prepare() stands the capsule at the file start.  Health and
-		 * ammo were applied by load_save and are not reset there.
-		 * Feet are, so put them back from the blob.
-		 */
-		lfx_session_set_health(self, health);
-		self->ammo = ammo;
-		if (sscanf(
-			blob,
-			"lfx-save 1\nlevel %*s\nfeet %f %f %f\n",
-			&self->feet[0],
-			&self->feet[1],
-			&self->feet[2]
-		) != 3) {
-			g_set_error(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "save has no feet");
-			return FALSE;
-		}
+	if (install != NULL && !lfx_session_load_level(self, install, name, error)) {
+		return FALSE;
 	}
+	memcpy(self->feet, saved->feet, sizeof(self->feet));
+	lfx_session_set_health(self, saved->health);
+	self->ammo = saved->ammo;
 	note_shot(self, "loaded");
 	return TRUE;
 }
@@ -4296,7 +4337,8 @@ lfx_session_run(
 		if (dt <= 0.0f || dt > 0.1f) {
 			dt = 1.0f / 60.0f;
 		}
-		if (self->shell != NULL) {
+		if (self->level == NULL && self->shell != NULL) {
+			/* Only menu sessions own the front-end input loop. */
 			lfx_shell_apply_script(self->shell, frame);
 			lfx_shell_input(self->shell);
 			if (lfx_shell_wants_quit(self->shell)) {
@@ -4313,7 +4355,7 @@ lfx_session_run(
 		if (play == NULL) {
 			play = self;
 		}
-		if (play == self && self->shell != NULL && lfx_shell_get_mode(self->shell) == LFX_SHELL_MENU) {
+		if (play->level == NULL) {
 			step_look(self);
 		} else {
 			step_look(play);

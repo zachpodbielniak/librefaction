@@ -159,6 +159,8 @@ build_level(void)
 		}
 	}
 
+	/* The synthetic faces have no lightmap surfaces. */
+	put_i32(geom, 0);
 	put_i32(file, 0x100);
 	put_i32(file, (gint32)geom->len);
 	g_byte_array_append(file, geom->data, geom->len);
@@ -195,6 +197,85 @@ test_load(void)
 	g_assert_cmpfloat(z, ==, 3.0f);
 }
 
+/* Replace the end marker with a single vertical climbing region. */
+static GByteArray *
+build_climb(gboolean truncated)
+{
+	g_autoptr(GByteArray) file = build_level();
+	g_autoptr(GByteArray) body = g_byte_array_new();
+	gint i;
+
+	g_byte_array_set_size(file, file->len - 8);
+	file->data[20] = 4;
+	put_i32(body, 1);
+	put_i32(body, 7);
+	put_vstr(body, "climb");
+	put_f32(body, 1.0f);
+	put_f32(body, 3.0f);
+	put_f32(body, 3.0f);
+	for (i = 0; i < 9; i++) {
+		put_f32(body, i == 2 || i == 3 || i == 7 ? 1.0f : 0.0f);
+	}
+	put_vstr(body, "test");
+	put_u8(body, 0);
+	put_i32(body, 1);
+	put_f32(body, 2.0f);
+	put_f32(body, 6.0f);
+	put_f32(body, 1.0f);
+	put_i32(file, 0xd00);
+	put_i32(file, body->len - (truncated ? 1 : 0));
+	g_byte_array_append(file, body->data, body->len);
+	put_i32(file, 0);
+	put_i32(file, 0);
+	return g_steal_pointer(&file);
+}
+
+/* W climbs while looking up, S reverses, and looking level releases. */
+static void
+test_climb(void)
+{
+	g_autoptr(GByteArray) file = build_climb(FALSE);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, &error);
+	g_autoptr(LfxSession) session = NULL;
+	gfloat y;
+	gfloat high;
+	gint i;
+
+	g_assert_no_error(error);
+	g_assert_true(lfx_level_climb_axis(level, 1.9f, 3.0f, 3.0f, NULL, &y, NULL));
+	g_assert_cmpfloat(y, ==, 1.0f);
+	g_assert_false(lfx_level_climb_axis(level, 1.0f, 3.0f, 3.6f, NULL, NULL, NULL));
+	session = lfx_session_new(level);
+	g_assert_true(lfx_session_prepare(session, &error));
+	g_assert_no_error(error);
+	lfx_session_get_feet(session, NULL, &y, NULL);
+	lfx_session_set_look(session, 0.0f, 1.2f);
+	for (i = 0; i < 20; i++) {
+		lfx_session_move(session, LFX_MOVE_FORWARD, 1.0f / 60.0f);
+	}
+	lfx_session_get_feet(session, NULL, &high, NULL);
+	g_assert_cmpfloat(high, >, y + 1.0f);
+	lfx_session_move(session, LFX_MOVE_BACK, 1.0f / 60.0f);
+	lfx_session_get_feet(session, NULL, &y, NULL);
+	g_assert_cmpfloat(y, <, high);
+	lfx_session_set_look(session, 0.0f, 0.0f);
+	lfx_session_move(session, LFX_MOVE_NONE, 1.0f / 60.0f);
+	lfx_session_get_feet(session, NULL, &high, NULL);
+	g_assert_cmpfloat(high, <, y);
+}
+
+/* The following section must never provide missing bytes of a climb. */
+static void
+test_truncated_climb(void)
+{
+	g_autoptr(GByteArray) file = build_climb(TRUE);
+	g_autoptr(GError) error = NULL;
+
+	g_assert_null(lfx_level_load(file->data, file->len, &error));
+	g_assert_error(error, LFX_ERROR, LFX_ERROR_INVALID_DATA);
+}
+
 static void
 test_reject_version(void)
 {
@@ -219,6 +300,8 @@ main(
 ){
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/level/synthetic", test_load);
+	g_test_add_func("/level/climb", test_climb);
+	g_test_add_func("/level/truncated-climb", test_truncated_climb);
 	g_test_add_func("/level/reject-version", test_reject_version);
 	return g_test_run();
 }

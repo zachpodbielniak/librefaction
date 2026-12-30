@@ -17,6 +17,7 @@ Wayland ignores a resize after the window exists, so the size is chosen before t
 | Key | Action |
 |-----+--------|
 | W A S D | Walk relative to the look direction |
+| W / S on a ladder | Look up or down at least 32 degrees. W follows the look direction along the ladder and S reverses it. Release both to hold. Look level, strafe or jump to leave. |
 | Space | Jump.  Gravity lands the capsule.  A grounded walk climbs a shallow ramp. |
 | Mouse | Look.  Pitch is clamped. |
 | Shift | Sprint |
@@ -46,3 +47,14 @@ tests/window/run-display.sh headless build/release/librefaction --frames 2 --wid
 #+end_src
 
 =WINDOW_DISPLAY=host= is the only mode that opens on your display.
+
+* Campaign verification
+
+The installed-data test =/campaign/reached= selects New Game on Medium and runs one session from L1S1 through L1S2, L1S3, L2S1, L2S2a, L2S3, L3S1, L3S2, L3S3, L3S4 and L4S1a into L4S1b. It steers with map data and waypoints, sets the view direction and submits movement and action inputs at 60 Hz. It approaches the vehicle on foot, operates lifts in both directions and crosses between ladders at the shaft walkway. The descent in L4S1a checks the player height every frame to catch false progress from a lift launching the player above the shaft. It never places the player at an exit or arms a trigger by hand.
+
+This verifies session controls. It does not test physical keyboard or mouse input, rendering, every mission objective or the remainder of the campaign. The separate =/campaign/stored-exits-chain= test places the player near exits and can use campaign-order fallbacks. Its credits result measures map loading and transitions only.
+
+#+begin_src bash
+make tests
+build/release/tests/test-campaign -p /campaign/reached
+#+end_src

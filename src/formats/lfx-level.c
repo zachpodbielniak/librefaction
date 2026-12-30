@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * The reader walks the section table by the length each section
- * declares, then parses only static geometry (0x100) and the player
+ * declares, including static geometry (0x100), ladders (0xD00) and the player
  * start (0x70000).  Room records are variable: a liquid room and a
  * room with ambient light carry extra fields, and version 0xB4 stores
  * an EAX name on every room.  Faces carry a lightmap UV only when
@@ -44,6 +44,7 @@ extern void rlSetTexture(unsigned int id);
 #define LFX_SECTION_ITEMS ((gint32)0x00040000)
 #define LFX_SECTION_TRIGGERS ((gint32)0x00060000)
 #define LFX_SECTION_PLAYER ((gint32)0x00070000)
+#define LFX_SECTION_CLIMB ((gint32)0x00000D00)
 #define LFX_SECTION_LIGHTMAPS ((gint32)0x00001200)
 #define LFX_SECTION_LIGHTS ((gint32)0x00000300)
 #define LFX_SECTION_PROPS ((gint32)0x00000900)
@@ -169,8 +170,16 @@ typedef struct {
 	gfloat rot[9];
 } LfxClutter;
 
+/* The stored basis is forward, right, up. Region sizes are full spans. */
+typedef struct {
+	gfloat centre[3];
+	gfloat axis[3][3];
+	gfloat size[3];
+} LfxClimbRegion;
+
 struct _LfxLevel {
 	GObject           parent_instance;
+	GArray           *climbs;
 	gchar            *name;
 	gchar            *file_name;
 	gboolean          from_install;
@@ -470,6 +479,7 @@ lfx_level_finalize(GObject *object)
 		}
 		g_array_unref(self->items);
 	}
+	g_clear_pointer(&self->climbs, g_array_unref);
 	if (self->events != NULL) {
 		guint i;
 
@@ -724,6 +734,111 @@ read_vstr(
 	*out = g_strndup((const gchar *)reader->bytes + reader->pos, len);
 	reader->pos += len;
 	return TRUE;
+}
+
+/* Stay within the section even if a record's variable strings are truncated. */
+static gboolean
+parse_climbs(
+	LfxLevel *level,
+	Reader   *reader,
+	gsize     end
+){
+	Reader section = *reader;
+	gint32 count;
+	gint32 i;
+
+	section.length = end;
+	section.error = NULL;
+	if (!read_i32(&section, &count) || count < 0 || (gsize)count > (end - section.pos) / 73) {
+		g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "bad climbing region count");
+		return FALSE;
+	}
+	for (i = 0; i < count; i++) {
+		LfxClimbRegion region;
+		guint16 len;
+		gint j;
+
+		/* UID, class, location, basis, script name, flags and subtype. */
+		if (!skip(&section, 4) || !read_u16(&section, &len) || !skip(&section, len)) {
+			goto invalid;
+		}
+		for (j = 0; j < 3; j++) {
+			if (!read_f32(&section, &region.centre[j]) || !isfinite(region.centre[j])) {
+				goto invalid;
+			}
+		}
+		for (j = 0; j < 9; j++) {
+			if (!read_f32(&section, &region.axis[j / 3][j % 3])
+				|| !isfinite(region.axis[j / 3][j % 3])) {
+				goto invalid;
+			}
+		}
+		if (!read_u16(&section, &len) || !skip(&section, len + 5)) {
+			goto invalid;
+		}
+		for (j = 0; j < 3; j++) {
+			if (!read_f32(&section, &region.size[j]) || !isfinite(region.size[j])) {
+				goto invalid;
+			}
+		}
+		if (level->climbs == NULL) {
+			level->climbs = g_array_new(FALSE, FALSE, sizeof(LfxClimbRegion));
+		}
+		g_array_append_val(level->climbs, region);
+	}
+	reader->pos = section.pos;
+	return TRUE;
+
+invalid:
+	g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "bad climbing region %d", i);
+	return FALSE;
+}
+
+/* Project the body centre onto each local axis of the oriented region. */
+gboolean
+lfx_level_climb_axis(
+	LfxLevel *self,
+	gfloat    x,
+	gfloat    y,
+	gfloat    z,
+	gfloat   *dx,
+	gfloat   *dy,
+	gfloat   *dz
+){
+	guint i;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	for (i = 0; self->climbs != NULL && i < self->climbs->len; i++) {
+		const LfxClimbRegion *region;
+		gint j;
+
+		region = &g_array_index(self->climbs, LfxClimbRegion, i);
+		for (j = 0; j < 3; j++) {
+			static const guint dimension[] = { 2, 0, 1 };
+			const gfloat *axis = region->axis[j];
+			gfloat distance;
+
+			distance = (x - region->centre[0]) * axis[0]
+				+ (y - region->centre[1]) * axis[1]
+				+ (z - region->centre[2]) * axis[2];
+			if (fabsf(distance) > 0.5f * region->size[dimension[j]]) {
+				break;
+			}
+		}
+		if (j == 3) {
+			if (dx != NULL) {
+				*dx = region->axis[2][0];
+			}
+			if (dy != NULL) {
+				*dy = region->axis[2][1];
+			}
+			if (dz != NULL) {
+				*dz = region->axis[2][2];
+			}
+			return TRUE;
+		}
+	}
+	return FALSE;
 }
 
 static gboolean
@@ -1895,6 +2010,7 @@ parse_moving_groups(
 		gboolean have_closed;
 		gboolean have_open;
 		gint32 brush_uid;
+		gfloat deck_y;
 		gboolean is_door;
 		gint k;
 
@@ -1903,6 +2019,7 @@ parse_moving_groups(
 		have_open = FALSE;
 		n_key_uids = 0;
 		brush_uid = -1;
+		deck_y = G_MAXFLOAT;
 		is_door = FALSE;
 		closed[0] = closed[1] = closed[2] = 0.0f;
 		opened[0] = opened[1] = opened[2] = 0.0f;
@@ -1990,6 +2107,22 @@ parse_moving_groups(
 				}
 				if (k == 0) {
 					brush_uid = uid;
+				}
+				/* A lift group may list a sliding gate first. Carry the
+				 * lowest brush (the deck) so the gate keeps its own keys.
+				 */
+				if (level->movers != NULL && fabsf(opened[1] - closed[1]) >= 8.0f) {
+					guint m;
+
+					for (m = 0; m < level->movers->len; m++) {
+						const LfxMover *part;
+
+						part = &g_array_index(level->movers, LfxMover, m);
+						if (part->uid == uid && part->origin[1] < deck_y) {
+							deck_y = part->origin[1];
+							brush_uid = uid;
+						}
+					}
 				}
 			}
 			for (s = 0; s < 6; s++) {
@@ -3209,6 +3342,10 @@ lfx_level_load(
 			if (!parse_entities(level, &reader, section_end)) {
 				return NULL;
 			}
+		} else if (type == LFX_SECTION_CLIMB) {
+			if (!parse_climbs(level, &reader, section_end)) {
+				return NULL;
+			}
 		} else if (type == LFX_SECTION_EVENTS) {
 			if (!parse_events(level, &reader, section_end)) {
 				return NULL;
@@ -3905,32 +4042,10 @@ floor_reachable(
 
 	dy = fy - ay;
 	/*
-	 * A climb above 1.5 m is a shelf.  A drop past 2.5 m is the
-	 * void.  A drop past 0.8 m is a hole unless the standing eye
-	 * can see the lower floor, which is a ramp.
+	 * A triangle centre can sit farther up a ramp than one controller
+	 * step. The controller still checks each movement along the edge.
 	 */
-	/*
-	 * A drop below 0.8 m is the basement detour.  The climb to
-	 * the exit stays at or above the feet.  A shallow ramp is
-	 * still a step.
-	 */
-	/*
-	 * The controller climbs 0.45 m.  A centre a metre up is a
-	 * lip the walk enters and cannot leave.  Keep the step on
-	 * the floor the capsule is already standing on.
-	 */
-	if (dy > 0.45f || dy < -0.8f) {
-		return FALSE;
-	}
-	if (dy < -0.8f && !lfx_level_sight_clear(
-		self,
-		ax,
-		ay + 1.2f,
-		az,
-		fx,
-		fy + 1.2f,
-		fz
-	)) {
+	if (dy > 1.5f || dy < -2.5f) {
 		return FALSE;
 	}
 	return lfx_level_sight_clear(
@@ -4054,7 +4169,7 @@ floor_wish(
 			qz = az + t * vz;
 			off = (centres[i].x - qx) * (centres[i].x - qx)
 				+ (centres[i].z - qz) * (centres[i].z - qz);
-			if (off < 144.0f) {
+			if (off < 6400.0f) {
 				band[nband++] = i;
 			}
 		}
@@ -4120,7 +4235,7 @@ floor_wish(
 			if (d > 16.0f) {
 				continue;
 			}
-			if (!floor_reachable(self, ax, ay, az, centres[bi].x, centres[bi].y, centres[bi].z)) {
+			if (!floor_reachable(self, ax, ay - 1.2f, az, centres[bi].x, centres[bi].y, centres[bi].z)) {
 				continue;
 			}
 			/*
@@ -4215,16 +4330,6 @@ floor_wish(
 				if (span > 64.0f) {
 					continue;
 				}
-				/*
-				 * A long step the standing eye cannot see
-				 * walks into a corner.  Raying every candidate
-				 * on a map with thousands of floors never
-				 * returns, so a step past 4 m is refused.
-				 * floor_reachable still checks the short step.
-				 */
-				if (span > 16.0f) {
-					continue;
-				}
 			}
 			/*
 			 * A climb the capsule cannot see from this centre is
@@ -4289,15 +4394,15 @@ floor_wish(
 	}
 	/*
 	 * The exit volume can sit above the floor the capsule walks.
-	 * A reached centre inside 6 m of that volume is the exit, not
-	 * a miss.  The stored path then ends on the floor under it.
+	 * A partial path may get us to a door that splits the mesh. Pick
+	 * a reachable centre closer to the goal and let movement check arrival.
 	 */
 	if (parent[goal_i] == G_MAXUINT) {
 		guint near_i;
 		gfloat near_d;
 		gboolean near_found;
 
-		near_d = 36.0f;
+		near_d = MAX(36.0f, (ax - px) * (ax - px) + (az - pz) * (az - pz) - 1.0f);
 		near_found = FALSE;
 		near_i = seed;
 		for (i = 0; i < nband; i++) {
@@ -4398,7 +4503,7 @@ floor_wish(
 			if (dy < -3.0f || dy > 6.0f) {
 				continue;
 			}
-			if (dx * dx + dz * dz > 64.0f) {
+			if (dx * dx + dz * dz > 16.0f) {
 				continue;
 			}
 			if (dx * dx + dz * dz < 0.16f) {
@@ -4633,7 +4738,11 @@ nav_wish(
 		 * graph is what finds the stair when the exit sits above
 		 * this floor.  A miss with a clear line stays a miss.
 		 */
-		if (!floor_search || message == NULL
+		/* A pursuing actor must never consume the player's cached route. */
+		if (!floor_search) {
+			return FALSE;
+		}
+		if (message == NULL
 			|| (strstr(message, "another region") == NULL
 				&& strstr(message, "off the mesh") == NULL)) {
 			if (self->route_set && route_clear(self, ax, ay, az, self->route_x, self->route_z)) {
@@ -4756,7 +4865,7 @@ nav_wish(
 		    (px - self->route_goal_x) * (px - self->route_goal_x) +
 		    (pz - self->route_goal_z) * (pz - self->route_goal_z) < 4.0f &&
 		    (ax - self->route_from_x) * (ax - self->route_from_x) +
-		    (az - self->route_from_z) * (az - self->route_from_z) < 9.0f) {
+		    (az - self->route_from_z) * (az - self->route_from_z) < 144.0f) {
 			guint hops;
 			gfloat hx;
 			gfloat hz;
@@ -4799,37 +4908,6 @@ nav_wish(
 					break;
 				}
 				if (dx * dx + dz * dz > 1.0f) {
-					/*
-					 * A hop the capsule cannot step toward is
-					 * a wall.  Keep the hop already under the
-					 * feet.  A thin slab that only clips the
-					 * first 0.05 m is not that wall.
-					 */
-					if (self->collision_mesh != NULL && dx * dx + dz * dz > 0.01f) {
-						gfloat step_len;
-						gfloat feet[3];
-						gfloat motion[3];
-						LrgCollisionHit slide_hit;
-
-						step_len = sqrtf(dx * dx + dz * dz);
-						feet[0] = ax;
-						feet[1] = ay - 1.2f;
-						feet[2] = az;
-						motion[0] = dx / step_len * 1.5f;
-						motion[1] = 0.0f;
-						motion[2] = dz / step_len * 1.5f;
-						if (lrg_collision_mesh_sweep_capsule(
-							self->collision_mesh,
-							feet,
-							0.35f,
-							1.8f,
-							motion,
-							&slide_hit
-						) && slide_hit.distance < 0.05f) {
-							self->route_hop++;
-							break;
-						}
-					}
 					break;
 				}
 				self->route_hop--;
@@ -5014,7 +5092,7 @@ nav_wish(
 				 * caller searches again.  Returning a farther
 				 * hop walks the corridor already passed.
 				 */
-				if (toward + 1.0f < here && self->collision_mesh != NULL) {
+				if ((toward + 1.0f < here || self->route_still < 30) && self->collision_mesh != NULL) {
 					gfloat motion[3];
 					LrgCollisionHit slide_hit;
 					gfloat step_len;
@@ -5076,6 +5154,9 @@ nav_wish(
 
 			*wx = points[i];
 			*wz = points[i + 2];
+			if (!floor_search) {
+				return TRUE;
+			}
 			here = (px - ax) * (px - ax) + (pz - az) * (pz - az);
 			toward = (px - *wx) * (px - *wx) + (pz - *wz) * (pz - *wz);
 			if (!self->route_set || toward < (px - self->route_x) * (px - self->route_x) + (pz - self->route_z) * (pz - self->route_z)) {
@@ -5336,15 +5417,15 @@ lfx_level_step_hostiles(
 			}
 		}
 		/*
-		 * Melee ignores the wall only when the bodies already
-		 * overlap.  A wall between the eyes blocks the shot.
+		 * Require line of sight and three-dimensional reach. Actors on
+		 * stacked floors can share the player's horizontal coordinates.
 		 */
-		if (dist <= LFX_HOSTILE_MELEE) {
+		if (clear && dist * dist + dy * dy <= LFX_HOSTILE_MELEE * LFX_HOSTILE_MELEE) {
 			dealt += LFX_HOSTILE_MELEE_DPS * dt;
 			hit = TRUE;
 			continue;
 		}
-		if (clear && dist <= LFX_HOSTILE_RANGE && dist > LFX_HOSTILE_MELEE) {
+		if (clear && dist * dist + dy * dy <= LFX_HOSTILE_RANGE * LFX_HOSTILE_RANGE) {
 			dealt += LFX_HOSTILE_SHOT_DPS * dt;
 			hit = TRUE;
 		}
@@ -6927,7 +7008,14 @@ lfx_level_slide_linked(
 				stood = before;
 				if (lfx_level_ride_movers(self, mover->origin[0], before + 0.5f, mover->origin[2], NULL, NULL, NULL)
 					|| mover->open) {
+					/* Return the platform this switch actually moved. */
 					rise += mover->origin[1] - stood;
+					if (px != NULL) {
+						*px = mover->origin[0];
+					}
+					if (pz != NULL) {
+						*pz = mover->origin[2];
+					}
 					moved = TRUE;
 					self->mover_moved = TRUE;
 				}
@@ -6941,22 +7029,6 @@ lfx_level_slide_linked(
 	}
 	if (dy != NULL) {
 		*dy = rise;
-	}
-	if (px != NULL && self->movers != NULL) {
-		guint mi;
-
-		for (mi = 0; mi < self->movers->len; mi++) {
-			LfxMover *done;
-
-			done = &g_array_index(self->movers, LfxMover, mi);
-			if (fabsf(done->travel_dy) < 2.0f) {
-				continue;
-			}
-			*px = done->origin[0];
-			if (pz != NULL) {
-				*pz = done->origin[2];
-			}
-		}
 	}
 	/*
 	 * slide_mover already rebuilds the drawn mesh and drops the
