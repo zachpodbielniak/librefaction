@@ -142,6 +142,7 @@ struct _LfxSession {
 	gfloat                  exit_delay;
 	guint                   exit_trigger;
 	gint                    train_event;
+	GHashTable             *goals;
 	gfloat                  vehicle[3];
 	GArray                 *holes;
 	gchar                  *save_path;
@@ -209,6 +210,7 @@ lfx_session_dispose(GObject *object)
 	g_clear_object(&self->shell);
 	g_clear_object(&self->install);
 	g_clear_object(&self->campaign);
+	g_clear_pointer(&self->goals, g_hash_table_unref);
 	g_clear_object(&self->level);
 	G_OBJECT_CLASS(lfx_session_parent_class)->dispose(object);
 }
@@ -244,6 +246,7 @@ lfx_session_init(LfxSession *self)
 {
 
 	self->train_event = -1;
+	self->goals = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	self->install = NULL;
 	self->shell = NULL;
 	self->level = NULL;
@@ -3247,7 +3250,7 @@ campaign_stem_index(
 }
 
 /* Some side passages return to an earlier map through a different
- * entrance. Two boundaries to the same earlier file and no forward
+ * entrance. A paired boundary or objective with no forward
  * destination distinguish a return route from a spawn checkpoint. */
 static gint
 return_destination(
@@ -3256,6 +3259,7 @@ return_destination(
 	gint       here
 ){
 	gint earlier = -1;
+	gboolean objective = FALSE;
 	guint count = 0;
 	guint i;
 
@@ -3265,6 +3269,9 @@ return_destination(
 		gint dest;
 		gchar linked[64];
 
+		if (g_strcmp0(lfx_level_event_kind(level, i), "Goal_Set") == 0) {
+			objective = TRUE;
+		}
 		if (g_strcmp0(lfx_level_event_kind(level, i), "Load_Level") != 0) {
 			continue;
 		}
@@ -3279,7 +3286,7 @@ return_destination(
 		earlier = dest;
 		count++;
 	}
-	return count > 1 ? earlier : -1;
+	return (count > 1 || objective) ? earlier : -1;
 }
 
 static gboolean
@@ -3474,7 +3481,9 @@ shared_entry(
 		}
 		translated = fabsf(tx - x) > 0.01f || fabsf(ty - y) > 0.01f || fabsf(tz - z) > 0.01f;
 		hatch = self->flying && shared_hatch(self->level, next, x, z, tx, tz);
-		if (translated && !hatch && (sx != 0.0f || sy != 0.0f || sz != 0.0f)) {
+		/* Stacked station modules share XZ and a boundary UID. */
+		if (translated && !hatch && (sx != 0.0f || sy != 0.0f || sz != 0.0f)
+			&& (fabsf(tx - x) > 0.01f || fabsf(tz - z) > 0.01f || ty <= y)) {
 			continue;
 		}
 		match = FALSE;
@@ -3908,6 +3917,42 @@ apply_use(LfxSession *self)
 		return;
 	}
 door_chosen:
+	/* Store switch objectives across loads. A Goal_Check links the
+	 * key of the shutter it controls on the return trip. */
+	{
+		gint n;
+
+		for (n = 0; n < lfx_level_trigger_n_links(self->level, index); n++) {
+			gint link;
+			gint event;
+			guint i;
+
+			link = lfx_level_trigger_link_at(self->level, index, n);
+			event = lfx_level_event_for_uid(self->level, link);
+			if (event >= 0 && g_strcmp0(lfx_level_event_kind(self->level, event), "Goal_Set") == 0) {
+				const gchar *goal;
+
+				goal = lfx_level_event_text(self->level, event);
+				if (goal != NULL && *goal != '\0') {
+					g_hash_table_add(self->goals, g_strdup(goal));
+					lfx_level_mark_event(self->level, event);
+				}
+			}
+			for (i = 0; link >= 0 && i < lfx_level_get_n_events(self->level); i++) {
+				const gchar *goal;
+
+				if (lfx_level_event_link(self->level, i) != link
+					|| g_strcmp0(lfx_level_event_kind(self->level, i), "Goal_Check") != 0) {
+					continue;
+				}
+				goal = lfx_level_event_text(self->level, i);
+				if (goal != NULL && *goal != '\0' && !g_hash_table_contains(self->goals, goal)) {
+					note_shot(self, "locked");
+					return;
+				}
+			}
+		}
+	}
 	/*
 	 * A door opens in place.  Its later Load_Level is the map past
 	 * the door, not this doorway.  Finishing here skipped L1S1 when

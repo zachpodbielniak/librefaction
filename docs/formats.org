@@ -81,3 +81,7 @@ The keyframe event after the five movement parameters can point to a Delay that 
 Section =0x4000= links a Cutscene event to one or more camera shots. Each shot supplies a duration and a completion UID. When the final UID names a Load_Level, the timer combines the shot durations and the triggering Delay. L15S4 uses this chain from the control room. The player retains the gameplay view until the timer expires. Camera animation and dialogue playback remain open.
 
 A short vertical door can be operated from a remote switch. A short platform without the door flag instead uses its lowest member as the deck. The two platforms in L15S4 rise 5 and 4.5 metres.
+
+* Station controls
+
+A switch linked to Goal_Set records the event name for the current session. A Goal_Check targeting a mover key gates its linked switch. The station side trip shares a boundary UID and horizontal position between levels, with a vertical offset applied when returning to the upper hatch. Save files do not yet persist switch state.

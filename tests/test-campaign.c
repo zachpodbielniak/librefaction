@@ -191,6 +191,7 @@ test_stored_exits_chain(void)
 	g_autoptr(LfxLevel) first = NULL;
 	guint advanced;
 	gboolean returned = FALSE;
+	gboolean station_return = FALSE;
 	guint i;
 	const gchar *start_name;
 
@@ -205,7 +206,7 @@ test_stored_exits_chain(void)
 	g_assert_true(lfx_session_prepare(session, &error));
 	g_assert_no_error(error);
 	advanced = 0;
-	for (i = 0; i <= names->len; i++) {
+	for (i = 0; i <= names->len + 1; i++) {
 		LfxLevel *level;
 		guint index;
 		gfloat x;
@@ -230,6 +231,8 @@ test_stored_exits_chain(void)
 			g_assert_true(lfx_session_get_level(session) == level);
 		}
 		if (stored_exit(level, names, here,
+			g_str_equal(before, "L17S2.rfl") ? "L17S1.rfl" :
+			(station_return && g_str_equal(before, "L17S1.rfl")) ? "L17S3.rfl" :
 			g_str_equal(before, "L12S2.rfl") ? "L12S1.rfl" :
 			(returned && g_str_equal(before, "L12S1.rfl") ? "L13S1.rfl" : NULL), &index, &x, &y, &z)) {
 			lfx_session_set_feet(session, x + 40.0f, y - 0.9f, z);
@@ -299,6 +302,12 @@ test_stored_exits_chain(void)
 				g_test_message("%s no stored forward exit, shot %s", before, lfx_session_get_shot(session));
 				break;
 			}
+		}
+		if (g_str_equal(before, "L17S2.rfl")) {
+			g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, "L17S1.rfl");
+			g_assert_false(station_return);
+			station_return = TRUE;
+			continue;
 		}
 		if (g_str_equal(before, "L12S2.rfl")) {
 			g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, "L12S1.rfl");
@@ -1034,6 +1043,35 @@ walk_to_exit(
 			g_assert_cmpstr(lfx_session_get_weapon(session), ==, "APC Minigun");
 			continue;
 		}
+		/* Hold the ladder until the top landing clears the capsule. */
+		if (g_str_equal(from, "L17S1.rfl") && g_str_equal(to, "L17S2.rfl")
+			&& x < -32.65f && y < 22.65f
+			&& lfx_level_climb_axis(level, x, y + 0.9f, z, NULL, NULL, NULL)) {
+			lfx_session_set_look(session, 0.0f, 1.0f);
+			control_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE);
+			continue;
+		}
+		/* Descend past the intermediate landing to the lower iris. */
+		if (g_str_equal(from, "L17S1.rfl") && g_str_equal(to, "L17S3.rfl")
+			&& x < -32.65f && y > -30.4f
+			&& lfx_level_climb_axis(level, x, y + 0.9f, z, NULL, NULL, NULL)) {
+			lfx_session_set_look(session, 0.0f, -1.0f);
+			control_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE);
+			continue;
+		}
+		/* Climb to the station controls, then reverse down the
+		 * same ladder once the door objective has fired. */
+		if (g_str_equal(from, "L17S2.rfl")) {
+			if (x > -7.0f && corner > 8) {
+				g_assert_true(lfx_level_event_fired(level, 13));
+			}
+			if (((corner < 2 && y < -1.35f) || (corner > 7 && x > -1.0f && y > -43.9f))
+				&& lfx_level_climb_axis(level, x, y + 0.9f, z, NULL, NULL, NULL)) {
+				lfx_session_set_look(session, 0.0f, corner < 2 ? 1.0f : -1.0f);
+				control_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE);
+				continue;
+			}
+		}
 		/* Line up beneath the small opening before looking up. */
 		if (catwalk && z < 67.6f && x < 79.33f && y < -3.5f
 			&& lfx_level_climb_axis(level, x, y + 0.9f, z, NULL, NULL, NULL)) {
@@ -1169,6 +1207,15 @@ walk_to_exit(
 			&& ((z > 64 && z < 74 && y > -4.5f && x < -159)
 				|| (z < 34 && y > 0.0f))) {
 			use = FALSE;
+		}
+		if (g_str_equal(from, "L17S1.rfl") && frames % 30 == 0
+			&& lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door)
+			&& ((door >= 22 && door <= 25) || door == 10)) {
+			use = TRUE;
+		}
+		if (g_str_equal(from, "L17S2.rfl") && frames % 30 == 0
+			&& lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door >= 35) {
+			use = TRUE;
 		}
 		/* Call the car from its boarding apron. */
 		if (g_str_equal(from, "L12S1.rfl") && g_str_equal(to, "L13S1.rfl")) {
@@ -2511,6 +2558,25 @@ test_campaign_reached(void)
 			{ -169, 28 }, { -165, 28 }, { -158, 28 }, { -154, 34 }, { -153.5, 43 }
 		};
 
+		/* Open the iris and climb the western ladder to the upper hatch. */
+		static const gfloat station_ladder[][2] = {
+			{ 0, 69 }, { 0, 60 }, { 0, 34 }, { 0, 14 }, { 0, 4 },
+			{ 0, 1.3 }, { -5, 1.3 }, { -18, 0 }, { -32, 0 }, { -34, 0 },
+			{ -31, 0 }, { -25, 0 }
+		};
+
+		/* Use the station switch, descend and return to the upper passage. */
+		static const gfloat station_switch[][2] = {
+			{ 0, 1.2 }, { -1, 0 }, { -5, 0 }, { -14, 0 }, { -17, -2 },
+			{ -17, -12 }, { -10, -14 }, { -10, -15 }, { -17, -12 }, { -17, 0 },
+			{ -5, 0 }, { 1.5, 0.5 }, { 0, 0 }, { -5, 0 }
+		};
+
+		/* Return to the station shaft and descend through the lower iris. */
+		static const gfloat station_return_path[][2] = {
+			{ -26, 0 }, { -32, 0.5 }, { -34, 0.5 }, { -31, 0 }, { -25, 0 }
+		};
+
 		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
@@ -2565,10 +2631,13 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L15S1.rfl", "L15S2.rfl", motor_pool, G_N_ELEMENTS(motor_pool));
 		walk_to_exit(menu, names, "L15S2.rfl", "L15S4.rfl", convoy, G_N_ELEMENTS(convoy));
 		walk_to_exit(menu, names, "L15S4.rfl", "L17S1.rfl", control_room, G_N_ELEMENTS(control_room));
+		walk_to_exit(menu, names, "L17S1.rfl", "L17S2.rfl", station_ladder, G_N_ELEMENTS(station_ladder));
+		walk_to_exit(menu, names, "L17S2.rfl", "L17S1.rfl", station_switch, G_N_ELEMENTS(station_switch));
+		walk_to_exit(menu, names, "L17S1.rfl", "L17S3.rfl", station_return_path, G_N_ELEMENTS(station_return_path));
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
 	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L17S1.rfl");
+	g_assert_cmpstr(file, ==, "L17S3.rfl");
 }
 
 static void
