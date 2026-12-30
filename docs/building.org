@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: librefaction
 #+created: 2026-12-27
-#+updated: 2026-12-29
+#+updated: 2026-12-30
 #+version: 0.1.0
 
 * Packages
@@ -47,3 +47,7 @@ libregnum must be on =feat/librefaction-changes=.  Do not build against a checko
 * Warnings
 
 The build is =-Wall -Wextra -Werror= and =-std=gnu89=.  Do not add =-Wno-*=.  Engine headers are included with =-isystem= so a warning in libregnum is fixed on =feat/librefaction-changes=, not silenced here.
+
+* Offscreen model checks
+
+Run =make test-render= after building with the player's PC installation available. The target uses =mesa-libEGL-devel= and =mesa-libGL-devel= plus a Mesa OpenGL driver such as =mesa-dri-drivers=. It creates a surfaceless EGL context and reads back pixels in memory. No desktop window, compositor or session bus is needed. The test checks coverage for fifteen first-person weapons, different poses for the rifle and a guard, pursuit, delayed fire, a non-looping death animation and nearby surfaces with distant corners. It cannot check artistic fidelity or presentation through a window. Run =make test-window WINDOW_DISPLAY=headless= separately for the private compositor checks.

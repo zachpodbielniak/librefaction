@@ -582,21 +582,6 @@ lfx_session_hold_mouse(
 );
 
 /**
- * lfx_session_set_wish:
- * @self: an #LfxSession
- * @move: a #LfxMove wish for the next frame
- * @fire: %TRUE to fire once
- * @use: %TRUE to use once
- * @blast: %TRUE to blast once
- * @vehicle: %TRUE to enter a vehicle once
- * @save: %TRUE to write the save once
- * @load: %TRUE to read the save once
- *
- * The next call of #lfx_session_frame_loaded still reads the
- * keyboard.  This wish only fills a key that is not already down.
- * %LFX_MOVE_JUMP in @move is Space.  The run loop calls that frame.
- */
-/**
  * lfx_session_set_save_path:
  * @self: an #LfxSession
  * @path: file the F5 wish writes
@@ -610,6 +595,21 @@ lfx_session_set_save_path(
 	const gchar *path
 );
 
+/**
+ * lfx_session_set_wish:
+ * @self: an #LfxSession
+ * @move: a #LfxMove wish for the next frame
+ * @fire: %TRUE while holding primary fire, subject to the weapon timer
+ * @use: %TRUE to use once
+ * @blast: %TRUE to blast once
+ * @vehicle: %TRUE to enter a vehicle once
+ * @save: %TRUE to write the save once
+ * @load: %TRUE to read the save once
+ *
+ * The next call of #lfx_session_frame_loaded still reads the
+ * keyboard.  This wish only fills a key that is not already down.
+ * %LFX_MOVE_JUMP in @move is Space.  The run loop calls that frame.
+ */
 void
 lfx_session_set_wish(
 	LfxSession *self,

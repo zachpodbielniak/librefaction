@@ -535,6 +535,19 @@ lfx_level_item_at(
 );
 
 /**
+ * lfx_level_item_weapon:
+ * @self: a level
+ * @index: pickup index
+ *
+ * Returns: (transfer none) (nullable): weapon granted by this pickup
+ */
+const gchar *
+lfx_level_item_weapon(
+	LfxLevel *self,
+	guint     index
+);
+
+/**
  * lfx_level_item_kind:
  * @self: an #LfxLevel
  * @index: a pickup from #lfx_level_item_at
@@ -1647,7 +1660,7 @@ lfx_level_actor_pose(
  * @size: (out) (optional): byte length
  *
  * Returns: (transfer none) (nullable): the member bytes, valid until
- *   the next resolve on this level
+ *   the level is rebound or released
  */
 const guint8 *
 lfx_level_resolve_member(
@@ -1763,6 +1776,35 @@ lfx_level_clutter_matrix(
  */
 void
 lfx_level_upload_decoded(LfxLevel *self);
+
+/**
+ * lfx_level_draw_weapon:
+ * @self: a level with a bound install
+ * @weapon: weapon table name
+ * @action: first-person state or action
+ * @seconds: playback position in seconds
+ * @x: eye X
+ * @y: eye Y
+ * @z: eye Z
+ * @yaw: view yaw in radians
+ * @pitch: view pitch in radians
+ *
+ * Draws the installed first-person mesh inside the active camera.
+ *
+ * Returns: whether a compatible mesh and pose were available
+ */
+gboolean
+lfx_level_draw_weapon(
+	LfxLevel    *self,
+	const gchar *weapon,
+	const gchar *action,
+	gfloat       seconds,
+	gfloat       x,
+	gfloat       y,
+	gfloat       z,
+	gfloat       yaw,
+	gfloat       pitch
+);
 
 /**
  * lfx_level_draw_nearby:

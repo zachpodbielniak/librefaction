@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: librefaction
 #+created: 2026-12-27
-#+updated: 2026-12-29
+#+updated: 2026-12-30
 #+version: 0.1.0
 
 * VPP version 1
@@ -89,3 +89,11 @@ A short vertical door can be operated from a remote switch. A short platform wit
 * Station controls
 
 A switch linked to Goal_Set records the event name for the current session. A Goal_Check targeting a mover key gates its linked switch. The station side trip shares a boundary UID and horizontal position between levels, with a vertical offset applied when returning to the upper hatch. Save files do not yet persist switch state.
+
+* Character poses and first-person models
+
+The model reader uses the chunk byte counts at offsets 48, 50 and 52 for UVs, skin weights and the duplicate vertex map. Each stream starts at the next aligned boundary. The duplicate map can contain extra entries at seams. A weighted vertex has four byte weights followed by four bone indices. The runtime divides by the sum of valid weights.
+
+The installed version 7 and 8 RFA tracks use 4800 ticks per second. The reader interpolates translation and takes the short arc when blending normalized rotation keys. It resolves parent transforms with cycle checks and applies the inverse bind transforms from the V3C bone block. A clip must match the model bone count. Characters use the entity table and weapons use the first-person mesh, local offset and action entries from the weapon table. The pickup table supplies the granted weapon. Missing action clips fall back to the standing or idle pose when available.
+
+Texture lookup checks alternate extensions across packs. The renderer builds mipmaps for distant surfaces and uses linear filtering between levels. Surface names without a resolved bitmap still use the fallback material.
