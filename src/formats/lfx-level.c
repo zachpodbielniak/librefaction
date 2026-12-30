@@ -85,6 +85,8 @@ typedef struct {
 	 */
 	gfloat uv_add[2];
 	gfloat uv_scale[2];
+	/* Index plus one in the level's stable mover array, zero for static faces. */
+	guint mover;
 } LfxFacePaint;
 
 typedef struct {
@@ -1755,7 +1757,7 @@ add_triangle(
 
 static void inject_closed_movers(LfxLevel *level);
 static void rebuild_mesh_from_collision(LfxLevel *self);
-static void append_blank_paint(LfxLevel *level);
+static void append_mover_paint(GArray *paints, guint owner);
 static LfxFacePaint paint_at(LfxLevel *level, guint tri_index);
 
 static gboolean
@@ -2015,6 +2017,8 @@ parse_moving_groups(
 		gboolean have_closed;
 		gboolean have_open;
 		gint32 brush_uid;
+		gint32 members[64];
+		gint member_count;
 		gfloat deck_y;
 		gboolean is_door;
 		gint k;
@@ -2024,6 +2028,7 @@ parse_moving_groups(
 		have_open = FALSE;
 		n_key_uids = 0;
 		brush_uid = -1;
+		member_count = 0;
 		deck_y = G_MAXFLOAT;
 		is_door = FALSE;
 		closed[0] = closed[1] = closed[2] = 0.0f;
@@ -2110,6 +2115,7 @@ parse_moving_groups(
 				if (!skip(reader, 12 + 36)) {
 					return FALSE;
 				}
+				members[member_count++] = uid;
 				if (k == 0) {
 					brush_uid = uid;
 				}
@@ -2186,7 +2192,17 @@ parse_moving_groups(
 
 				mover = &g_array_index(level->movers, LfxMover, m);
 				if (mover->uid != brush_uid) {
-					continue;
+					/* A sideways gate may be assembled from several
+					 * brushes. Lifts retain the selected deck. */
+					if (fabsf(opened[1] - closed[1]) >= 2.0f || mover->n_keys > 0) {
+						continue;
+					}
+					for (k = 0; k < member_count && members[k] != mover->uid; k++) {
+						/* Find this part in the current group. */
+					}
+					if (k == member_count) {
+						continue;
+					}
 				}
 				mover->group_uid = brush_uid;
 				mover->is_door = is_door;
@@ -2365,6 +2381,7 @@ add_triangle(
 	if (level->paints == NULL) {
 		level->paints = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
 	}
+	paint.mover = 0;
 	paint.tex = tex;
 	paint.lm = lm;
 	paint.frag_x = 0;
@@ -2400,17 +2417,15 @@ paint_at(LfxLevel *level, guint tri_index)
 }
 
 static void
-append_blank_paint(LfxLevel *level)
+append_mover_paint(GArray *paints, guint owner)
 {
 	LfxFacePaint paint;
 
 	memset(&paint, 0, sizeof(paint));
 	paint.tex = -1;
 	paint.lm = -1;
-	if (level->paints == NULL) {
-		level->paints = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
-	}
-	g_array_append_val(level->paints, paint);
+	paint.mover = owner;
+	g_array_append_val(paints, paint);
 }
 
 static gboolean
@@ -6321,7 +6336,10 @@ inject_closed_movers(LfxLevel *level)
 				continue;
 			}
 			g_array_append_vals(level->collision, tri, 3);
-			append_blank_paint(level);
+			if (level->paints == NULL) {
+				level->paints = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
+			}
+			append_mover_paint(level->paints, i + 1);
 			added = TRUE;
 		}
 	}
@@ -6346,18 +6364,17 @@ inject_closed_movers(LfxLevel *level)
 }
 
 /*
- * Drop the closed copy of a mover and append the slid copy.  The
- * closed triangles were added at load, so a vertex match against the
- * placed slab removes them.  The open pose is origin plus the
- * keyframe delta.  A second call finds the slab already open.
+ * Remove exactly the faces placed by this mover. A shared vertex
+ * alone does not distinguish a slab from a neighbouring floor.
  */
 static gboolean
-slide_mover(LfxLevel *self, LfxMover *mover)
+slide_part(LfxLevel *self, LfxMover *mover)
 {
 	GArray *kept;
 	guint i;
 	gint k;
 	gboolean removed;
+	guint owner;
 
 	if (mover == NULL || mover->open || mover->local == NULL) {
 		return FALSE;
@@ -6391,6 +6408,7 @@ slide_mover(LfxLevel *self, LfxMover *mover)
 		}
 		return TRUE;
 	}
+	owner = (guint)(mover - (LfxMover *)self->movers->data) + 1;
 	kept = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
 	{
 		GArray *kept_paint;
@@ -6399,47 +6417,11 @@ slide_mover(LfxLevel *self, LfxMover *mover)
 	removed = FALSE;
 	for (i = 0; i + 2 < self->collision->len; i += 3) {
 		LfxVec3 *tri;
-		gboolean mine;
-		gint v;
 		LfxFacePaint paint;
 
 		tri = &g_array_index(self->collision, LfxVec3, i);
-		if (self->paints != NULL && i / 3 < self->paints->len) {
-			paint = g_array_index(self->paints, LfxFacePaint, i / 3);
-		} else {
-			memset(&paint, 0, sizeof(paint));
-			paint.tex = -1;
-			paint.lm = -1;
-		}
-		/*
-		 * The closed slab was appended from this brush.  A room
-		 * triangle near the origin is not one of those verts.
-		 * Match a vertex of the stored local mesh, rotated and
-		 * placed, within a centimetre.
-		 */
-		mine = FALSE;
-		for (v = 0; v < 3 && !mine; v++) {
-			gint s;
-
-			for (s = 0; s < (gint)mover->local->len; s++) {
-				LfxVec3 world;
-				LfxVec3 *src;
-				gfloat dx;
-				gfloat dy;
-				gfloat dz;
-
-				src = &g_array_index(mover->local, LfxVec3, s);
-				mover_world_vert(mover, src->x, src->y, src->z, 0.0f, 0.0f, 0.0f, &world);
-				dx = tri[v].x - world.x;
-				dy = tri[v].y - world.y;
-				dz = tri[v].z - world.z;
-				if (dx * dx + dy * dy + dz * dz < 1e-4f) {
-					mine = TRUE;
-					break;
-				}
-			}
-		}
-		if (mine) {
+		paint = paint_at(self, i / 3);
+		if (paint.mover == owner) {
 			removed = TRUE;
 			continue;
 		}
@@ -6483,7 +6465,7 @@ slide_mover(LfxLevel *self, LfxMover *mover)
 			);
 		}
 		g_array_append_vals(kept, tri, 3);
-		append_blank_paint(self);
+		append_mover_paint(self->paints, owner);
 	}
 	g_array_unref(self->collision);
 	self->collision = kept;
@@ -6666,10 +6648,12 @@ nudge_mover(
 	GArray *kept;
 	guint i;
 	gboolean removed;
+	guint owner;
 
 	if (mover == NULL || mover->local == NULL || self->collision == NULL) {
 		return FALSE;
 	}
+	owner = (guint)(mover - (LfxMover *)self->movers->data) + 1;
 	kept = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
 	{
 		GArray *kept_paint;
@@ -6678,35 +6662,11 @@ nudge_mover(
 	removed = FALSE;
 	for (i = 0; i + 2 < self->collision->len; i += 3) {
 		LfxVec3 *tri;
-		gboolean mine;
-		gint v;
 		LfxFacePaint paint;
 
 		tri = &g_array_index(self->collision, LfxVec3, i);
 		paint = paint_at(self, i / 3);
-		mine = FALSE;
-		for (v = 0; v < 3 && !mine; v++) {
-			gint s;
-
-			for (s = 0; s < (gint)mover->local->len; s++) {
-				LfxVec3 world;
-				LfxVec3 *src;
-				gfloat dx;
-				gfloat ddy;
-				gfloat dz;
-
-				src = &g_array_index(mover->local, LfxVec3, s);
-				mover_world_vert(mover, src->x, src->y, src->z, 0.0f, 0.0f, 0.0f, &world);
-				dx = tri[v].x - world.x;
-				ddy = tri[v].y - world.y;
-				dz = tri[v].z - world.z;
-				if (dx * dx + ddy * ddy + dz * dz < 1e-3f) {
-					mine = TRUE;
-					break;
-				}
-			}
-		}
-		if (mine) {
+		if (paint.mover == owner) {
 			removed = TRUE;
 			continue;
 		}
@@ -6733,7 +6693,7 @@ nudge_mover(
 				mover_world_vert(mover, src->x, src->y, src->z, 0.0f, 0.0f, 0.0f, &tri[v]);
 			}
 			g_array_append_vals(kept, tri, 3);
-			append_blank_paint(self);
+			append_mover_paint(kept_paint, owner);
 		}
 	}
 	g_array_unref(self->collision);
@@ -6861,40 +6821,11 @@ lfx_level_ride_movers(
 					kept_paint = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
 				for (ti = 0; ti + 2 < self->collision->len; ti += 3) {
 					LfxVec3 *tri;
-					gboolean mine;
-					gint v;
 					LfxFacePaint paint;
 
 					tri = &g_array_index(self->collision, LfxVec3, ti);
 					paint = paint_at(self, ti / 3);
-					mine = FALSE;
-					for (v = 0; v < 3 && !mine; v++) {
-						gint s;
-
-						for (s = 0; s < (gint)mover->local->len; s++) {
-							LfxVec3 world;
-							LfxVec3 *src;
-							gfloat ddx;
-							gfloat ddy;
-							gfloat ddz;
-
-							src = &g_array_index(mover->local, LfxVec3, s);
-							mover_world_vert(mover, src->x, src->y, src->z, 0.0f, 0.0f, 0.0f, &world);
-							ddx = tri[v].x - world.x;
-							ddy = tri[v].y - world.y;
-							ddz = tri[v].z - world.z;
-							if (ddx * ddx + ddy * ddy + ddz * ddz < 1e-3f) {
-								mine = TRUE;
-								break;
-							}
-						}
-					}
-					/*
-					 * The arrived car is the doorway.  Its
-					 * floor and its rim both stop the walk.
-					 * The hall floor is the static mesh.
-					 */
-					if (mine) {
+					if (paint.mover == i + 1) {
 						continue;
 					}
 					g_array_append_vals(kept, tri, 3);
@@ -6936,6 +6867,29 @@ lfx_level_ride_movers(
 		*out_z = z;
 	}
 	return rode;
+}
+
+/* A trigger addresses any key in the group. Move each closed part
+ * exactly once, even if several linked keys refer to the same gate. */
+static gboolean
+slide_mover(LfxLevel *self, LfxMover *mover)
+{
+	gboolean moved;
+	guint i;
+
+	moved = slide_part(self, mover);
+	if (mover->group_uid < 0 || fabsf(mover->travel_dy) >= 2.0f) {
+		return moved;
+	}
+	for (i = 0; i < self->movers->len; i++) {
+		LfxMover *part;
+
+		part = &g_array_index(self->movers, LfxMover, i);
+		if (part != mover && part->group_uid == mover->group_uid && slide_part(self, part)) {
+			moved = TRUE;
+		}
+	}
+	return moved;
 }
 
 gboolean

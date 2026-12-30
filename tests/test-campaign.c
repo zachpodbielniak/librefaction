@@ -160,9 +160,9 @@ stored_exit(
 					continue;
 				}
 				dest = campaign_index_of(names, text);
-				if (dest < 0 || (target != NULL
+				if (dest < 0 || dest >= best_dest || (target != NULL
 					? dest != campaign_index_of(names, target)
-					: dest <= here || dest >= best_dest)) {
+					: dest <= here)) {
 					continue;
 				}
 				best_dest = dest;
@@ -923,6 +923,11 @@ walk_to_exit(
 			&& lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door <= 2) {
 			use = TRUE;
 		}
+		/* The split gate has a separate wall switch. */
+		if (g_str_equal(from, "L9S4.rfl") && frames % 30 == 0
+			&& lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == 1) {
+			use = TRUE;
+		}
 		/* Walk off the descending lift without recalling it. */
 		if (hangar && x > 40.0f && y < -5.0f) {
 			use = FALSE;
@@ -1019,6 +1024,45 @@ fly_canyon(
 	}
 	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, "L7S4.rfl");
 	g_assert_false(lfx_session_in_vehicle(session));
+}
+
+/* Both pairs of blades in the passage must clear the player's path. */
+static void
+walk_split_gate(
+	LfxSession *menu,
+	GPtrArray  *names
+){
+	static const gfloat cave[][2] = {
+		{ -96, -5 }, { -91, 2 }, { -79, 2 }, { -74, -6 }, { -70, -6 },
+		{ -60, -6 }, { -60, 10 }, { -50, 18 }, { -50, 26 }, { -49, 31 },
+		{ -42, 36 }, { -30, 36 }, { -25, 33 }, { -16, 33 }, { -10, 40 },
+		{ -1, 42 }, { 19, 43 }, { 28, 39 }, { 34, 41 }, { 42, 37 },
+		{ 46, 32 }, { 47, 17 }, { 52, 8 }
+	};
+
+	walk_to_exit(menu, names, "L9S4.rfl", "L10S1.rfl", cave, G_N_ELEMENTS(cave));
+}
+
+/* Exercise the two caverns from a fresh session as a gate regression. */
+static void
+test_split_gate(void)
+{
+	static const gfloat tunnel[][2] = {
+		{ -13, 7 }, { -12, 17 }, { 2, 19 }, { 3, 21 }, { 7, 23.5f },
+		{ 11, 23.8f }, { 15, 22 }, { 18.5f, 19 }, { 19, 10 }, { 19, 4 },
+		{ 24, 1 }, { 35, 1 }
+	};
+	g_autoptr(LfxInstall) install = open_install();
+	g_autoptr(GPtrArray) names = lfx_campaign_level_names(install);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(LfxLevel) level = lfx_level_load_named(install, "L9S3.rfl", &error);
+	g_autoptr(LfxSession) session = NULL;
+
+	g_assert_no_error(error);
+	session = lfx_session_new(level);
+	lfx_session_set_install(session, install);
+	walk_to_exit(session, names, "L9S3.rfl", "L9S4.rfl", tunnel, G_N_ELEMENTS(tunnel));
+	walk_split_gate(session, names);
 }
 
 /* Run the same walk in isolation for faster diagnosis. */
@@ -1235,6 +1279,7 @@ main(
 	g_test_add_func("/campaign/walked-exit", test_walked_exit);
 	g_test_add_func("/campaign/l1s1-walked-exit", test_l1s1_walked_exit);
 	g_test_add_func("/campaign/l2s1-walked-exit", test_l2s1_walked_exit);
+	g_test_add_func("/campaign/split-gate", test_split_gate);
 	g_test_add_func("/campaign/l7s1-walked-exit", test_l7s1_walked_exit);
 	g_test_add_func("/campaign/l1s2-vehicle-drive", test_l1s2_vehicle_drive);
 	g_test_add_func("/campaign/reached", test_campaign_reached);
