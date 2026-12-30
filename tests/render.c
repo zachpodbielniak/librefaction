@@ -1,9 +1,90 @@
 /* Offscreen installed-data checks. SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <librefaction.h>
+#include "formats/lfx-level-private.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GL/gl.h>
 #include <rlgl.h>
+
+/* Check clip resolution without opening an audio device. */
+static void
+count_line(LfxLevel *level, const gchar *name, gpointer data)
+{
+	guint *count = data;
+	gsize size;
+	const guint8 *bytes = lfx_level_resolve_member(level, "audio.vpp", name, &size);
+
+	g_assert_nonnull(bytes);
+	g_assert_cmpuint(size, >, 44);
+	g_assert_cmpmem(bytes, 4, "RIFF", 4);
+	(*count)++;
+}
+
+/* Cross the opening path trigger and let the miner walk into the scene. */
+static void
+test_scene(void)
+{
+	g_autoptr(LfxInstallLocator) locator = lfx_install_locator_new(NULL);
+	g_autoptr(LfxInstall) install = lfx_install_locator_resolve(locator, NULL);
+	g_autoptr(LfxLevel) level = lfx_level_load_named(install, "L1S1.rfl", NULL);
+	gfloat feet[] = { -117.57f, 0.25f, 58.08f };
+	gfloat x, y, z;
+	guint i, miner, guard, target, lines = 0;
+
+	g_assert_nonnull(level);
+	for (miner = 0; miner < lfx_level_get_n_hostiles(level); miner++) {
+		if (lfx_level_hostile_uid(level, miner) == 8322) {
+			break;
+		}
+	}
+	for (guard = 0; guard < lfx_level_get_n_hostiles(level); guard++) {
+		if (lfx_level_hostile_uid(level, guard) == 8323) {
+			break;
+		}
+	}
+	g_assert_cmpuint(miner, <, lfx_level_get_n_hostiles(level));
+	g_assert_cmpuint(guard, <, lfx_level_get_n_hostiles(level));
+	lfx_level_hostile_position(level, guard, &x, &y, &z);
+	g_assert_true(lfx_level_nearest_hostile(level, x, y + 1, z + 2, 0, 0, -1, 2.5f, &target));
+	g_assert_cmpuint(target, ==, guard);
+	for (i = 0; i < 1500; i++) {
+		if (i == 60) {
+			/* The second crossing enables the miner's destination. */
+			feet[0] = -90.47f;
+			feet[1] = -3.01f;
+			feet[2] = 48.37f;
+		}
+		lfx_level_step_scripts(level, feet, FALSE, FALSE, 1.0f / 60, count_line, &lines);
+		lfx_level_step_hostiles(level, feet[0], feet[1], feet[2], 1.0f / 60, NULL);
+	}
+	lfx_level_hostile_position(level, miner, &x, &y, &z);
+	g_test_message("Miner at %.2f %.2f %.2f, %u clips", x, y, z, lines);
+	g_assert_cmpfloat(z, <, 29);
+	g_assert_cmpuint(lines, >=, 6);
+	g_assert_cmpfloat(lfx_level_hostile_life(level, miner), ==, 0);
+	/* Enabling the item volume must not grant it remotely. */
+	i = lfx_level_event_for_uid(level, 9870);
+	g_assert_cmpuint(i, <, lfx_level_get_n_events(level));
+	g_assert_false(lfx_level_event_fired(level, i));
+	feet[0] = -75.54f;
+	feet[1] = -8.76f;
+	feet[2] = 27.94f;
+	lfx_level_step_scripts(level, feet, FALSE, FALSE, 1.0f / 60, count_line, &lines);
+	g_assert_true(lfx_level_event_fired(level, i));
+	/* A ray from the actual camera must also make it through the
+	 * world trace and reduce the surviving guard's hit points. */
+	{
+		g_autoptr(LfxSession) session = lfx_session_new(level);
+		gfloat before = lfx_level_hostile_life(level, guard);
+
+		g_assert_true(lfx_session_prepare(session, NULL));
+		lfx_level_hostile_position(level, guard, &x, &y, &z);
+		lfx_session_set_feet(session, x, y, z + 1.5f);
+		lfx_session_set_look(session, (gfloat)G_PI, -0.25f);
+		g_assert_true(lfx_session_fire(session));
+		g_assert_cmpfloat(lfx_level_hostile_life(level, guard), <, before);
+	}
+}
 
 /* Count changed pixels against black and compare successive poses without
  * keeping snapshots of the player's installed artwork. */
@@ -71,8 +152,7 @@ test_models(void)
 		g_assert_cmpuint(coverage, <, 240000);
 	}
 
-	/* A visible target ten metres down the corridor should prompt
-	 * pursuit, followed by incoming fire after the aim delay. */
+	/* The stick guard pursues at ten metres and strikes up close. */
 	lfx_level_hostile_position(level, 0, &x, &y, &z);
 	/* This instance used to hover almost half a metre above the ramp. */
 	g_assert_true(lfx_level_raycast(level, x, y + 0.45f, z, 0, -1, 0,
@@ -86,6 +166,9 @@ test_models(void)
 	}
 	lfx_level_hostile_position(level, 0, NULL, NULL, &after);
 	g_assert_cmpfloat(after, >, z + 1);
+	g_assert_cmpfloat(damage, ==, 0);
+	lfx_level_hostile_position(level, 0, &x, &y, &z);
+	lfx_level_step_hostiles(level, x, y, z + 0.8f, 1.0f / 60, &damage);
 	g_assert_cmpfloat(damage, >, 0);
 
 	/* Isolate the actor beyond the room bounds, including large
@@ -163,6 +246,7 @@ main(
 	rlEnableDepthTest();
 	rlDisableBackfaceCulling();
 	g_test_add_func("/render/models", test_models);
+	g_test_add_func("/render/scene", test_scene);
 	result = g_test_run();
 	rlglClose();
 	eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);

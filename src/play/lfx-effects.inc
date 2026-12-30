@@ -7,6 +7,35 @@ typedef enum {
 	LFX_N_EFFECTS
 } LfxEffect;
 
+/* Keep overlapping lines alive until playback ends. The window owns all
+ * decoded sounds and closes them before releasing the audio device. */
+static void
+play_scene_sound(LfxLevel *level, const gchar *name, gpointer data)
+{
+	GPtrArray *bank = data;
+	const guint8 *bytes;
+	gsize size;
+	GrlSound *sound;
+	guint i;
+
+	if (!bank) {
+		return;
+	}
+	for (i = bank->len; i > LFX_N_EFFECTS; i--) {
+		if (!grl_sound_is_playing(bank->pdata[i - 1])) {
+			g_ptr_array_remove_index_fast(bank, i - 1);
+		}
+	}
+	bytes = lfx_level_resolve_member(level, "audio.vpp", name, &size);
+	sound = bytes && size ? grl_sound_new_from_memory(".wav", bytes, size, NULL) : NULL;
+	if (!sound) {
+		g_printerr("Cannot play scene audio: %s\n", name);
+		return;
+	}
+	g_ptr_array_add(bank, sound);
+	grl_sound_play(sound);
+}
+
 /* Partial packs can have empty slots. */
 static void
 release_effect(gpointer sound)

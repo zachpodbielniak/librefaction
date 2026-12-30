@@ -1393,6 +1393,19 @@ test_body_and_pickups(void)
 	g_assert_cmpfloat(lfx_session_get_health(session), ==, 75);
 	lfx_session_tick(session, 0, FALSE, FALSE, FALSE, FALSE, 0.016f);
 	g_assert_cmpfloat(lfx_session_get_health(session), ==, 75);
+	lfx_level_add_item(level, "Suit Repair", x, y + 0.9f, z, 25);
+	lfx_session_tick(session, 0, FALSE, FALSE, FALSE, FALSE, 0.016f);
+	g_assert_cmpfloat(lfx_session_get_health(session), ==, 75);
+	lfx_session_damage(session, 10);
+	g_assert_cmpfloat(lfx_session_get_health(session), ==, 70);
+	{
+		g_autofree gchar *save = lfx_session_save(session, "room");
+		g_autoptr(LfxSession) restored = lfx_session_new(level);
+
+		g_assert_true(lfx_session_load_save(restored, save, NULL, NULL));
+		lfx_session_damage(restored, 50);
+		g_assert_cmpfloat(lfx_session_get_health(restored), ==, 40);
+	}
 }
 
 static void

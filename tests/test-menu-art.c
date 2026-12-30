@@ -6,6 +6,7 @@
  */
 
 #include "librefaction.h"
+#include <raylib.h>
 
 #include <string.h>
 
@@ -43,6 +44,34 @@ test_front_art_and_modes(void)
 		return;
 	}
 	shell = lfx_shell_new(install);
+	/* A tiled client can be much shorter than the requested monitor.
+	 * Exercise actual pointer input at the centres of the first two rows. */
+	{
+		AutomationEvent pointer = { 0 };
+
+		pointer.type = 7; /* raylib INPUT_MOUSE_POSITION */
+		/* No InitWindow in a hermetic input test. */
+		SetMouseScale(1, 1);
+		lfx_shell_set_size(shell, 1920, 1080);
+		pointer.params[0] = 1150;
+		pointer.params[1] = 401;
+		PlayAutomationEvent(pointer);
+		lfx_shell_input(shell);
+		g_assert_cmpint(lfx_shell_get_cursor(shell), ==, 1);
+		lfx_shell_set_size(shell, 1920, 800);
+		lfx_shell_input(shell);
+		g_assert_cmpint(lfx_shell_get_cursor(shell), ==, 2);
+		lfx_shell_set_size(shell, 1280, 720);
+		pointer.params[0] = 790;
+		pointer.params[1] = 268;
+		PlayAutomationEvent(pointer);
+		lfx_shell_input(shell);
+		g_assert_cmpint(lfx_shell_get_cursor(shell), ==, 1);
+		pointer.params[1] = 176;
+		PlayAutomationEvent(pointer);
+		lfx_shell_input(shell);
+		g_assert_cmpint(lfx_shell_get_cursor(shell), ==, 0);
+	}
 	path = lfx_install_pack_path(install, "ui.vpp");
 	ui = lfx_vpp_open(path, &error);
 	g_free(path);

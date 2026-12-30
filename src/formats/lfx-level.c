@@ -214,6 +214,8 @@ struct _LfxLevel {
 	guint             n_items;
 	GArray           *items;
 	GArray           *events;
+	GHashTable       *paths;
+	GHashTable       *voices;
 	gchar            *exit_name;
 	gboolean          requires_vehicle;
 	gfloat            hardness;
@@ -384,7 +386,10 @@ typedef struct {
 	gboolean armed;
 	gint32 uid;
 	gint32 link;
-	gint32 links[8];
+	gint32 *links;
+	gboolean scripted;
+	gboolean actor_only;
+	gboolean enabled;
 	gint n_links;
 	gchar *script;
 } LfxTrigger;
@@ -414,6 +419,15 @@ typedef struct {
 	gboolean dead;
 	gchar *klass;
 	gchar *archetype;
+	gboolean armed;
+	gboolean melee_only;
+	GArray *path;
+	guint waypoint;
+	gfloat goal[3];
+	gboolean going;
+	const guint8 *clip;
+	gsize clip_size;
+	gfloat clip_left;
 } LfxActor;
 
 /*
@@ -447,6 +461,10 @@ typedef struct {
 	gint32 uid;
 	gboolean fired;
 	gfloat delay;
+	gint32 argument;
+	gchar *animation;
+	gboolean pending;
+	gfloat remaining;
 } LfxEvent;
 
 /*
@@ -479,6 +497,8 @@ lfx_level_finalize(GObject *object)
 	self = LFX_LEVEL(object);
 	g_free(self->exit_name);
 	g_free(self->file_name);
+	g_clear_pointer(&self->paths, g_hash_table_unref);
+	g_clear_pointer(&self->voices, g_hash_table_unref);
 	g_free(self->name);
 	if (self->mesh != NULL) {
 		lrg_mesh_data_free(self->mesh);
@@ -506,6 +526,7 @@ lfx_level_finalize(GObject *object)
 
 			trigger = &g_array_index(self->triggers, LfxTrigger, i);
 			g_free(trigger->script);
+			g_free(trigger->links);
 		}
 		g_array_unref(self->triggers);
 	}
@@ -532,6 +553,7 @@ lfx_level_finalize(GObject *object)
 
 			event = &g_array_index(self->events, LfxEvent, i);
 			g_free(event->kind);
+			g_free(event->animation);
 			g_clear_pointer(&event->outputs, g_array_unref);
 			g_free(event->script);
 			g_free(event->text);
@@ -1206,6 +1228,12 @@ parse_entity(
 				if (!read_vstr(reader, &text)) {
 					break;
 				}
+				if (s == 0 && *text && g_ascii_strcasecmp(text, "none")) {
+					actor.armed = TRUE;
+					actor.melee_only = !g_ascii_strcasecmp(text, "Reeper Claw") ||
+						!g_ascii_strcasecmp(text, "Baby Reeper Claw") ||
+						!g_ascii_strcasecmp(text, "Riot Stick");
+				}
 				g_free(text);
 				text = NULL;
 			}
@@ -1356,7 +1384,7 @@ parse_event(
 	gchar *class_name;
 	gchar *script;
 	gchar *text;
-	gchar *str2;
+	g_autofree gchar *str2 = NULL;
 	guint8 flag;
 	gint32 unused;
 	gint32 link_count;
@@ -1390,7 +1418,7 @@ parse_event(
 		g_free(script);
 		return FALSE;
 	}
-	if (!read_i32(reader, &unused) || !read_i32(reader, &unused)) {
+	if (!read_i32(reader, &event.argument) || !read_i32(reader, &unused)) {
 		g_free(class_name);
 		g_free(script);
 		return FALSE;
@@ -1414,7 +1442,6 @@ parse_event(
 		g_free(text);
 		return FALSE;
 	}
-	g_free(str2);
 	/*
 	 * The first link is the object this event watches.  When_Dead
 	 * uses that uid to know which character dying finishes the map.
@@ -1435,7 +1462,7 @@ parse_event(
 			g_free(text);
 			return FALSE;
 		}
-		if (link_count > 1 && !g_ascii_strcasecmp(class_name, "When_Dead")) {
+		if (link_count > 1) {
 			outputs = g_array_new(FALSE, FALSE, sizeof(gint32));
 		}
 		for (i = 1; i < link_count; i++) {
@@ -1469,6 +1496,7 @@ parse_event(
 		return FALSE;
 	}
 	event.outputs = g_steal_pointer(&outputs);
+	event.animation = g_steal_pointer(&str2);
 	event.kind = class_name;
 	event.script = script;
 	event.text = text;
@@ -1696,6 +1724,7 @@ parse_trigger(
 			return FALSE;
 		}
 		trigger.use_key = use_key == 1;
+		trigger.actor_only = flag == 2 || npc != 0 || weapon != 0;
 		trigger.automatic = automatic == 1;
 		trigger.in_vehicle = in_vehicle == 1;
 		if (trigger.in_vehicle) {
@@ -1743,6 +1772,9 @@ parse_trigger(
 	if (!read_u8(reader, &flag) || !read_f32(reader, &unused_f) || !read_f32(reader, &unused_f)) {
 		return FALSE;
 	}
+	/* Linked triggers can start disabled. A link enables the volume;
+	 * its own crossing condition still determines when it fires. */
+	g_array_index(level->triggers, LfxTrigger, level->triggers->len - 1).enabled = !flag;
 	if (!read_i32(reader, &unused)) {
 		return FALSE;
 	}
@@ -1762,13 +1794,15 @@ parse_trigger(
 		stored = &g_array_index(level->triggers, LfxTrigger, level->triggers->len - 1);
 		stored->n_links = 0;
 		stored->link = -1;
+		if ((gsize)link_count > (reader->length - reader->pos) / sizeof(gint32)) {
+			return FALSE;
+		}
+		stored->links = g_new(gint32, link_count);
 		for (i = 0; i < link_count; i++) {
 			if (!read_i32(reader, &link)) {
 				return FALSE;
 			}
-			if (stored->n_links < 8) {
-				stored->links[stored->n_links++] = link;
-			}
+			stored->links[stored->n_links++] = link;
 			if (i == 0) {
 				stored->link = link;
 			}
@@ -3464,6 +3498,8 @@ parse_player(
 	return TRUE;
 }
 
+#include "lfx-scenes.inc"
+
 LfxLevel *
 lfx_level_load(
 	const guint8 *bytes,
@@ -3480,6 +3516,7 @@ lfx_level_load(
 	gboolean saw_static;
 	gboolean saw_player;
 	Reader camera = { 0 };
+	Reader paths = { 0 }, points = { 0 };
 
 	g_return_val_if_fail(bytes != NULL, NULL);
 
@@ -3563,7 +3600,13 @@ lfx_level_load(
 		if (type == LFX_SECTION_END) {
 			break;
 		}
-		if (type == LFX_SECTION_STATIC) {
+		if (type == 0x10000 || type == 0x20000) {
+			Reader *part = type == 0x10000 ? &paths : &points;
+
+			*part = reader;
+			part->length = section_end;
+			part->error = NULL;
+		} else if (type == LFX_SECTION_STATIC) {
 			if (!parse_static(level, &reader, section_end)) {
 				return NULL;
 			}
@@ -3656,6 +3699,9 @@ lfx_level_load(
 	 * Events and triggers are the actors those maps do ship, so a
 	 * caller that requires a placed cast still sees a positive count.
 	 */
+	if (paths.bytes && points.bytes) {
+		read_paths(level, paths, points);
+	}
 	if (level->n_entities == 0 && (level->n_events > 0 || level->n_triggers > 0)) {
 		level->n_entities = level->n_events + level->n_triggers;
 	}
@@ -3716,6 +3762,7 @@ lfx_level_load_named(
 				g_free(loaded->file_name);
 				loaded->file_name = g_strdup(name);
 				loaded->from_install = TRUE;
+				read_voices(loaded, pack, name);
 				lfx_level_bind_install(loaded, install);
 			}
 			return loaded;
@@ -4008,6 +4055,9 @@ lfx_level_damage_hostile(
 			}
 		}
 		actor->alert = TRUE;
+		if (actor->armed && actor->friendliness == 1) {
+			actor->friendliness = 0;
+		}
 		actor->engaged = TRUE;
 		actor->flinch = 0.24f;
 	}
@@ -5627,6 +5677,7 @@ lfx_level_step_hostiles(
 		actor = &g_array_index(self->actors, LfxActor, i);
 		actor->phase += dt;
 		actor->moving = FALSE;
+		actor->clip_left = MAX(0.0f, actor->clip_left - dt);
 		actor->flinch = MAX(0.0f, actor->flinch - dt);
 		actor->attack = MAX(0.0f, actor->attack - dt);
 		if (actor->dead || actor->hidden || actor->life <= 0.0f
@@ -5638,6 +5689,24 @@ lfx_level_step_hostiles(
 		dy = py - actor->y;
 		dz = pz - actor->z;
 		dist = hypotf(dx, dz);
+		if (actor->clip_left > 0) {
+			continue;
+		}
+		if (actor->going) {
+			dx = actor->goal[0] - actor->x;
+			dz = actor->goal[2] - actor->z;
+			dy = actor->goal[1] - actor->y;
+			dist = hypotf(dx, dz);
+			if (dist > 0.25f) {
+				goto walk;
+			}
+			if (actor->path && ++actor->waypoint < actor->path->len) {
+				memcpy(actor->goal, &g_array_index(actor->path, LfxVec3, actor->waypoint), sizeof(actor->goal));
+			} else {
+				actor->going = FALSE;
+			}
+			continue;
+		}
 		if (actor->flee_time > 0) {
 			actor->flee_time = MAX(0.0f, actor->flee_time - dt);
 			dx = -dx;
@@ -5704,7 +5773,7 @@ lfx_level_step_hostiles(
 		/* The unarmed fish stays passive. The larger creature's
 		 * sonar uses the shorter AI range from the weapon table. */
 		reach = g_strcmp0(actor->klass, "Sea_Creature") == 0 ? LFX_SONAR_RANGE : LFX_HOSTILE_RANGE;
-		if (clear && dist * dist + dy * dy <= reach * reach
+		if (clear && !actor->melee_only && dist * dist + dy * dy <= reach * reach
 			&& (!actor->human || (actor->aim_time > 0.45f && actor->flinch <= 0.0f))) {
 			actor->attack = 0.15f;
 			dealt += LFX_HOSTILE_SHOT_DPS * dt;
@@ -5788,6 +5857,15 @@ walk:
 	return hit;
 }
 
+/* An armed neutral can intercept a shot without being an AI threat. */
+gboolean
+lfx_level_actor_is_threat(LfxLevel *self, guint index)
+{
+	LfxActor *actor = &g_array_index(self->actors, LfxActor, index);
+
+	return actor->friendliness <= 0 && !actor->hidden && !actor->dead;
+}
+
 gboolean
 lfx_level_nearest_hostile(
 	LfxLevel *self,
@@ -5830,7 +5908,8 @@ lfx_level_nearest_hostile(
 		gfloat miss;
 
 		actor = &g_array_index(self->actors, LfxActor, i);
-		if (actor->dead || actor->hidden || actor->friendliness > 0) {
+		if (actor->dead || actor->hidden || (actor->friendliness > 0 &&
+			!(actor->friendliness == 1 && actor->armed && actor->human))) {
 			continue;
 		}
 		vx = actor->x - x;
@@ -6324,6 +6403,9 @@ lfx_level_mark_event(
 			return;
 		}
 		event->fired = TRUE;
+		if (g_ascii_strcasecmp(event->kind, "When_Dead")) {
+			return;
+		}
 		for (i = 0; event->outputs && i < event->outputs->len; i++) {
 			gint target;
 			guint j;
@@ -9196,6 +9278,9 @@ lfx_level_bind_install(
 		LfxMotionSet *set;
 
 		actor = &g_array_index(self->actors, LfxActor, i);
+		/* A rebind released the previous pack mappings. */
+		actor->clip = NULL;
+		actor->clip_left = 0;
 		set = motion_set_find(self->characters, actor->klass);
 		/* A named instance can have a unique second identifier. Use
 		 * its type for both mesh and motion lookup in that case. */
@@ -11194,8 +11279,12 @@ draw_placed(
 				} else {
 					action = actor->aim_time > 0 ? "attack_stand" : "stand";
 				}
-				animated = model_pose(self, set, bytes, size, action,
+				animated = !actor->dead && actor->clip_left > 0 &&
+					pose_build(&pose, bytes, size, actor->clip, actor->clip_size, clock);
+				if (!animated) {
+					animated = model_pose(self, set, bytes, size, action,
 					actor->dead ? action : "stand", clock, &pose);
+				}
 				if (!animated && !actor->dead && actor->human) {
 					animated = model_pose(self, set, bytes, size, "attack_stand", "idle", clock, &pose);
 				}

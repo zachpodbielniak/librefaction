@@ -10,11 +10,11 @@
 
 * Effects
 
-The window loads short PCM effects directly from =audio.vpp= through graylib. Menu movement, gunfire, hits, damage, reloads, footsteps, pickups and blasts have cues. Unmapped weapons share the rifle cue. Footsteps use a single surface. Set =LIBREFACTION_MUTE=1= to skip opening the device. =GRL_AUDIO_BACKEND= selects graylib's backend (auto, alsa or pulseaudio). A missing pack or device leaves the session playable and prints a diagnostic. No music, voice sequencing or ambient soundscape is implemented.
+The window plays effects and scripted speech directly from =audio.vpp= through graylib. Each map's text table maps numbered Message events to local WAV files. Overlapping lines can finish independently. Missing clips are skipped. Menu movement, gunfire, hits, damage, reloads, footsteps, pickups and blasts have cues. Unmapped weapons share the rifle cue. Footsteps use a single surface. Set =LIBREFACTION_MUTE=1= to skip opening the device. =GRL_AUDIO_BACKEND= selects graylib's backend (auto, alsa or pulseaudio). Ambient loops, spatial voice mixing and music remain unimplemented.
 
 * Resolution
 
-Wayland ignores a resize after the window exists, so the size is chosen before the play window opens.  With no =--width= and =--height=, a 1x1 probe reads the current monitor and closes, then the play window opens at that size, capped at 3840x2160.  A monitor report below 640x480 falls back to 1280x720.
+With no =--width= and =--height=, a 1x1 probe reads the current monitor and closes, then the play window requests that size, capped at 3840x2160. A monitor report below 640x480 falls back to 1280x720. Menu drawing and pointer selection use the live logical window size, including after compositor tiling.
 
 * Controls
 
@@ -50,11 +50,11 @@ The fighter HUD shows remaining hull as a percentage and rounds in the mounted g
 
 * What you should see
 
-The HUD displays health, magazine and reserve, or vehicle hull percentage and mounted ammunition. Reloads, empty magazines, saves and pickups have on-screen notices. The riot stick can be swung with an empty magazine.
+The HUD uses the base PC layout and gauge colors from =hud.tbl=, with the health and suit cluster anchored at top left, ammunition at top right and the reticle centered on the camera ray. Whole-number scaling keeps the artwork sharp. Suit repair restores armor, which absorbs half of incoming damage until depleted. This split and the gauge thresholds are approximations. Reloads, empty magazines, saves and pickups have on-screen notices. The riot stick can be swung with an empty magazine.
 
-The segmented white reticle flashes red diagonals when an attack damages an enemy. A wall still stops the ray. Human targets use a standing cylinder, so a shot at the boots can connect and a shot clear of the shoulder misses. Friendly bystanders can run from nearby impacts. Their escape move uses local terrain and collision checks; it does not plan a route to safety.
+The installed reticle flashes red diagonals when an attack damages an enemy. A wall still stops the ray. Human targets use a standing cylinder, so a shot at the boots can connect and a shot clear of the shoulder misses. Friendly bystanders can run from nearby impacts. Their escape move uses local terrain and collision checks; it does not plan a route to safety.
 
-Automatic collection checks for a clear line within 1.65 m of the torso. At full health, healing items remain in the world and other items beside them can still be collected. Suit repair currently shares the health pool.
+Automatic collection checks for a clear line within 1.65 m of the torso. At full health, healing items remain in the world and other items beside them can still be collected. Suit repair stays available until armor is below 100.
 
 The first campaign room, textured from the install =maps*.vpp= members named by that level, from the file's player start.  The stored facing is yaw only.  The first look pitches down so the wall in front of the eye is in the frame.  =LIBREFACTION_PROOF_FEET= as =x y z= or =x y z yaw pitch= stands a proof frame past that start.  A normal launch leaves it unset.  Those members are dark rock.  The lightmap tints a corner and does not crush the member.  A face named =USERBMAP= stays the flat shade.  Walking into a wall stops the capsule.  G on a shallow panel nicks the wall and leaves the floor.  G on any other soft solid cuts a sphere.  A step that lands more than 20 m below every stored floor is refused, so a blast hole with no floor does not drop the player out of the map.  A click on a wall reports a distance.  Completing the level exit loads the next campaign file in install order.
 
@@ -89,6 +89,8 @@ build/release/tests/test-campaign -p /campaign/reached
 #+end_src
 
 * Character and weapon behaviour
+
+Scene triggers retain all linked IDs. The runtime supports one-shot delays, named waypoint paths, movement to a point or the player's current location, facing an actor, animation clips, visibility, hostility changes, scripted deaths, speech and item grants. The opening miner follows the path into the conversation. Armed neutral humans can take a hit and retaliate; friendly miners remain protected. The guard's stick and creature claws only deal damage at close range. Saving midway through a sequence does not preserve its pending timers or animation phase.
 
 A moves toward the left of the camera image and D toward the right, including while swimming. On foot the camera draws the held model over the environment. Idle, movement, fire and reload use the weapon table bindings with idle as the fallback. The field of view for the hands is tuned separately from the room. Death and vehicle entry suppress the hands.
 

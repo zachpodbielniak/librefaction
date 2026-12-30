@@ -10,6 +10,7 @@
  */
 
 #include "librefaction.h"
+#include "formats/lfx-level-private.h"
 
 #include <math.h>
 #include <string.h>
@@ -698,10 +699,12 @@ hostile_in_front(
 	return found;
 }
 
+static gboolean aim_at_enemy(LfxSession *session);
+
 /*
  * L1S1's stored exit is not in the start room.  The walk follows the
  * floor route, opens a closed door with use, and shoots a hostile
- * the eye can see.  Hostiles stay where the loader put them.  Use
+ * the eye can see.  Use
  * inside the stored exit loads the next file.  No teleport and no
  * planted trigger.
  */
@@ -753,7 +756,6 @@ walk_from_new_game(void)
 		gfloat dx;
 		gfloat dz;
 		gfloat yaw;
-		gfloat threat;
 		guint door;
 		gboolean fire;
 		gboolean use;
@@ -778,32 +780,19 @@ walk_from_new_game(void)
 		}
 		yaw = atan2f(dx, dz);
 		lfx_session_set_look(session, yaw, 0.0f);
-		/*
-		 * Fire only when the route look already faces a hostile.
-		 * Turning toward one spends the step off the corridor and
-		 * the magazine never finishes a 75-life guard.
-		 */
-		if (lfx_session_get_ammo(session) > 0 && hostile_in_front(session, &threat)) {
-			gfloat gap;
-
-			gap = threat - yaw;
-			while (gap > 3.14159265f) {
-				gap -= 6.2831853f;
-			}
-			while (gap < -3.14159265f) {
-				gap += 6.2831853f;
-			}
-			if (gap < 0.4f && gap > -0.4f) {
-				fire = TRUE;
-			}
-		}
+		/* Scripted guards approach from the side. Stop to aim so
+		 * the turn does not steer the walk off the route. */
+		fire = aim_at_enemy(session);
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door)
 			&& lfx_level_trigger_is_door(level, door)
 			&& !lfx_level_door_is_open(level, door)) {
 			use = TRUE;
 		}
 		/* Queue the same movement and action edges consumed by the window. */
-		move = use ? LFX_MOVE_NONE : (LFX_MOVE_FORWARD | LFX_MOVE_SPRINT);
+		move = use || fire ? LFX_MOVE_NONE : (LFX_MOVE_FORWARD | LFX_MOVE_SPRINT);
+		if (!lfx_session_get_ammo(session)) {
+			move |= LFX_MOVE_RELOAD;
+		}
 		if (!use && lfx_level_route_above(level, x, y, z)) {
 			move |= LFX_MOVE_JUMP;
 		}
@@ -860,6 +849,10 @@ aim_at_enemy(LfxSession *session)
 		guint hit;
 
 		if (lfx_level_hostile_life(level, i) <= 0.0f) {
+			continue;
+		}
+		/* Do not provoke neutral actors while following the route. */
+		if (!lfx_level_actor_is_threat(level, i)) {
 			continue;
 		}
 		/* Parked transports are needed for the upcoming crossing. */
@@ -1067,12 +1060,13 @@ walk_to_exit(
 	jump_phase = 0;
 	if (route == shaft || pool) {
 		jump_phase = 15;
-	} else if (g_str_equal(from, "L3S4.rfl")) {
+	} else if (g_str_equal(from, "L3S4.rfl") || g_str_equal(from, "L15S4.rfl")) {
 		jump_phase = 30;
 	} else if (g_str_equal(from, "L4S3.rfl")) {
 		jump_phase = 45;
 	} else if (g_str_equal(from, "L9S3.rfl")) {
-		jump_phase = 19;
+		/* The newly activated claw attackers delay the ledge approach. */
+		jump_phase = 40;
 	}
 	g_test_message("crossing %s", from);
 	hangar = g_str_equal(from, "L7S2.rfl");
@@ -1385,6 +1379,11 @@ walk_to_exit(
 		if (g_str_equal(from, "L20S2.rfl") && x < 380.0f) {
 			/* Stay low beneath the ductwork. */
 			move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
+		} else if (g_str_equal(from, "L3S4.rfl") && x > 8 && z < -22 && x < 27) {
+			/* Combat changes the arrival time at the broken floor. */
+			if (x > 14) {
+				move |= LFX_MOVE_JUMP;
+			}
 		} else if (catwalk && frames >= 840 && frames < 1100) {
 			if (z < 136.4f && z > 135.7f && y < -27.9f) {
 				move |= LFX_MOVE_JUMP;

@@ -115,6 +115,7 @@ typedef struct {
 	gboolean flying, apc;
 	gfloat hull, max_hull;
 	gint cannon_ammo, rockets;
+	gfloat armor;
 	guint weapons;
 	GHashTable *goals;
 } LfxEntry;
@@ -149,6 +150,10 @@ struct _LfxSession {
 	gfloat                  shot_time;
 	gfloat                  hit_time;
 	gfloat                  notice_time;
+	gint                    hud_xy[19][2];
+	guint8                  hud_fill[3][4];
+	gboolean                hud_ready;
+	gfloat                  armor;
 	gchar                   notice[128];
 	GPtrArray              *effects; /* borrowed only during a window tick */
 	gfloat                  pain_wait;
@@ -852,11 +857,99 @@ composite_menu_art(
 	}
 }
 
-/*
- * Health, ammo, and the held-weapon icon, painted from the install
- * members into the readback.  The camera stamps are a coarse grid of
- * the same bytes and do not survive as the bitmap.
- */
+/* The PC tables position the left and right clusters relative to the
+ * respective screen edges. Read the base layout once per session. */
+static void
+read_hud_layout(LfxSession *self)
+{
+	const guint8 *bytes;
+	gsize size;
+	g_autofree gchar *text = NULL;
+	g_auto(GStrv) lines = NULL;
+	gboolean active = FALSE;
+	guint i;
+
+	bytes = lfx_level_resolve_member(self->level, "tables.vpp", "hud.tbl", &size);
+	if (!bytes) {
+		return;
+	}
+	text = g_strndup((const gchar *)bytes, size);
+	lines = g_strsplit(text, "\n", -1);
+	for (i = 0; lines[i]; i++) {
+		gchar *line = g_strstrip(lines[i]);
+		gint id, x, y;
+		gchar key[12];
+		gint r, g, b, a;
+
+		if (sscanf(line, "$HUD %11s color: { %d, %d, %d, %d", key, &r, &g, &b, &a) == 5) {
+			id = !strcmp(key, "full") ? 0 : !strcmp(key, "mid") ? 1 : !strcmp(key, "low") ? 2 : -1;
+			if (id >= 0) {
+				self->hud_fill[id][0] = CLAMP(r, 0, 255);
+				self->hud_fill[id][1] = CLAMP(g, 0, 255);
+				self->hud_fill[id][2] = CLAMP(b, 0, 255);
+				self->hud_fill[id][3] = CLAMP(a, 0, 255);
+			}
+		} else if (*line == '#') {
+			active = g_str_has_prefix(line, "#640x480");
+		} else if (active && sscanf(line, "%d%d%d", &id, &x, &y) == 3
+			&& id >= 0 && id < 19 && x >= 0 && x <= 640 && y >= 0 && y <= 480) {
+			self->hud_xy[id][0] = x;
+			self->hud_xy[id][1] = y;
+		}
+	}
+	self->hud_ready = TRUE;
+}
+
+/* A negative slot centres a reticle on the camera ray. */
+static void
+hud_bitmap(
+	LfxSession *self,
+	guint8 *rgba,
+	gint width,
+	gint height,
+	const gchar *name,
+	gint slot
+){
+	const guint8 *bytes;
+	gsize size;
+	g_autofree guint8 *pixels = NULL;
+	gint w, h, x, y, scale;
+
+	bytes = lfx_level_resolve_member(self->level, "ui.vpp", name, &size);
+	if (!bytes) {
+		return;
+	}
+	pixels = lfx_image_decode_rgba(bytes, size, &w, &h, NULL);
+	if (!pixels) {
+		return;
+	}
+	/* Yellow identifies the filled part of the gauge, including the
+	 * backdrop behind the digits. Use the table's translucent tint. */
+	if (slot == 0 || slot == 3 || slot == 6 || slot == 14) {
+		gint value = slot == 0 ? (gint)lfx_session_get_health(self) :
+			slot == 3 ? (gint)self->armor : slot == 14 ? self->rockets * 10 :
+			MIN(100, lfx_session_get_ammo(self)) * 100 / 42;
+		const guint8 *color = self->hud_fill[value > 50 ? 0 : value > 20 ? 1 : 2];
+		gsize i;
+
+		for (i = 0; color[3] && i < (gsize)w * h; i++) {
+			guint8 *p = pixels + i * 4;
+
+			if (p[0] > 200 && p[1] > 200 && p[2] < 32) {
+				memcpy(p, color, 3);
+				p[3] = p[3] * color[3] / 255;
+			}
+		}
+	}
+	scale = MAX(1, MIN(width / 640, height / 480));
+	x = slot < 0 ? (width - w * scale) / 2 :
+		(slot >= 6 ? width - 640 * scale : 0) + self->hud_xy[slot][0] * scale;
+	y = slot < 0 ? (height - h * scale) / 2 : self->hud_xy[slot][1] * scale;
+	paint_rgba_into(rgba, width, height, pixels, w, h, x, y, w * scale, h * scale);
+}
+
+/* Draw the suit, body, weapon-specific ammunition indicator and values
+ * with the local font. The selection icon is not an ammunition glyph. */
 static void
 composite_hud_art(
 	LfxSession *self,
@@ -864,66 +957,64 @@ composite_hud_art(
 	gint        width,
 	gint        height
 ){
-	const guint8 *frame;
-	gsize frame_size;
-	guint8 *decoded;
-	gint fw;
-	gint fh;
-	gint box;
+	const guint8 *font;
+	const gchar *icon, *weapon;
+	gsize size;
+	gchar name[64];
+	gint values[4], scale, i;
+	gint slots[] = { 1, 4, 9, 11 };
+	gboolean rocket, melee;
 
-	/*
-	 * A campaign started from the menu lives on the shell's session.
-	 * That session has the level and the hit points.  The menu
-	 * session has the shell that can open ui.vpp.  Either object is
-	 * enough when the other is missing.
-	 */
 	if (self == NULL || self->level == NULL || self->shell == NULL) {
 		return;
 	}
-	box = height / 9;
-	if (box < 48) {
-		box = 48;
+	if (!self->hud_ready) {
+		read_hud_layout(self);
 	}
-	frame = lfx_shell_hud_art(self->shell, (gint)lfx_session_get_health(self), lfx_session_get_ammo(self), &frame_size);
-	decoded = frame != NULL ? lfx_image_decode_rgba(frame, frame_size, &fw, &fh, NULL) : NULL;
-	if (decoded != NULL) {
-		paint_rgba_into(rgba, width, height, decoded, fw, fh, 16, height - box - 16, box, box);
-		g_free(decoded);
+	scale = MAX(1, MIN(width / 640, height / 480));
+	weapon = lfx_session_get_weapon(self);
+	rocket = !self->in_vehicle && (!g_ascii_strcasecmp(weapon, "Rocket Launcher") ||
+		!g_ascii_strcasecmp(weapon, "Remote Charges"));
+	melee = !self->in_vehicle && !g_ascii_strcasecmp(weapon, "Riot Stick");
+	values[0] = (gint)ceilf(lfx_session_get_health(self));
+	values[1] = (gint)ceilf(self->armor);
+	values[2] = rocket ? self->rockets : lfx_session_get_ammo(self);
+	values[3] = self->reserve;
+	g_snprintf(name, sizeof(name), "health%d_0.tga", values[0] / 10 * 10);
+	hud_bitmap(self, rgba, width, height, name, 0);
+	g_snprintf(name, sizeof(name), "enviro%d_0.tga", values[1] / 10 * 10);
+	hud_bitmap(self, rgba, width, height, name, 3);
+	if (!melee) {
+		icon = rocket ? "rocket_0.tga" : !g_ascii_strcasecmp(weapon, "Shotgun") ? "shotgun_0.tga" :
+			!g_ascii_strcasecmp(weapon, "Sniper Rifle") ? "fifty_cal_0.tga" :
+			!g_ascii_strcasecmp(weapon, "Flamethrower") ? "gas_canister_0.tga" :
+			!g_ascii_strcasecmp(weapon, "rail_gun") ? "aluminum_slug_0.tga" : "bullet_icon_0.tga";
+		hud_bitmap(self, rgba, width, height, rocket ? "noclip_ammo_bar_0.tga" : "ammo_bar_0.tga", rocket ? 14 : 6);
+		hud_bitmap(self, rgba, width, height, values[2] ? "ammo_signal_green_0.tga" : "ammo_signal_red_0.tga", rocket ? 15 : 7);
+		hud_bitmap(self, rgba, width, height, icon, rocket ? 16 : 8);
 	}
-	frame = lfx_shell_hud_ammo_art(self->shell, lfx_session_get_ammo(self), &frame_size);
-	decoded = frame != NULL ? lfx_image_decode_rgba(frame, frame_size, &fw, &fh, NULL) : NULL;
-	if (decoded != NULL && fw > 0) {
-		gint bar_w;
-		gint bar_h;
+	if (!self->dead) {
+		hud_bitmap(self, rgba, width, height, self->apc ? "reticle_apc_0.tga" :
+			rocket ? "reticle_rocket_0.tga" : "reticle_0.tga", -1);
+	}
+	if (rocket) {
+		slots[2] = 17;
+	}
+	font = lfx_shell_menu_art(self->shell, "rfpc-medium.vf", &size);
+	for (i = 0; font && i < (melee ? 2 : rocket || self->in_vehicle ? 3 : 4); i++) {
+		gint id = slots[i];
+		gint h = self->hud_xy[id + 1][1] * scale;
+		gint x, y;
 
-		bar_h = box / 2;
-		bar_w = bar_h * fw / fh;
-		paint_rgba_into(
-			rgba, width, height, decoded, fw, fh,
-			16 + box + 12, height - bar_h - 16, bar_w, bar_h
-		);
-		g_free(decoded);
-	}
-	frame = lfx_shell_hud_weapon_art(self->shell, self->weapon_name, &frame_size);
-	decoded = frame != NULL ? lfx_image_decode_rgba(frame, frame_size, &fw, &fh, NULL) : NULL;
-	if (decoded != NULL && fw > 0) {
-		gint icon_h;
-		gint icon_w;
-
-		/*
-		 * The icon member is 24 pixels wide.  Scale it to the
-		 * health badge so the held weapon is visible.
-		 */
-		icon_h = box;
-		icon_w = icon_h * fw / fh;
-		if (icon_w < box / 2) {
-			icon_w = box / 2;
+		g_snprintf(name, sizeof(name), "%d", values[i]);
+		while (h > 1 && lfx_image_font_width(font, size, name, h) > (self->hud_xy[id + 1][0] - 6) * scale) {
+			h--;
 		}
-		paint_rgba_into(
-			rgba, width, height, decoded, fw, fh,
-			width - icon_w - 24, height - icon_h - 16, icon_w, icon_h
-		);
-		g_free(decoded);
+		x = (i < 2 ? 0 : width - 640 * scale) + self->hud_xy[id][0] * scale;
+		x += (self->hud_xy[id + 1][0] * scale - lfx_image_font_width(font, size, name, h)) / 2;
+		y = self->hud_xy[id][1] * scale + (self->hud_xy[id + 1][1] * scale - h) / 2;
+		lfx_image_blit_font(rgba, width, height, font, size, name, x + 1, y + 1, h, 0, 0, 0);
+		lfx_image_blit_font(rgba, width, height, font, size, name, x, y, h, 255, 255, 200);
 	}
 }
 
@@ -1149,9 +1240,7 @@ draw_view(
 
 					r = MAX(ABS(x), ABS(y));
 					pixel = overlay + 4 * ((self->ran_height / 2 + y) * self->ran_width + self->ran_width / 2 + x);
-					if ((x == 0 || y == 0) && r >= 3 && r <= 8) {
-						memset(pixel, 255, 4);
-					} else if (self->hit_time > 0 && ABS(ABS(x) - ABS(y)) <= 1 && r >= 6) {
+					if (self->hit_time > 0 && ABS(ABS(x) - ABS(y)) <= 1 && r >= 6) {
 						memcpy(pixel, "\xff\x55\x33\xff", 4);
 					}
 				}
@@ -1210,7 +1299,7 @@ draw_view(
 	}
 	grl_rlgl_disable_depth_test();
 	if (banner && *banner) {
-		grl_draw_text(banner, 16, 16, 20, hud);
+		grl_draw_text(banner, 16, self->ran_height - 48, 20, hud);
 	}
 	if (self->dead) {
 		gint x, y;
@@ -1219,20 +1308,6 @@ draw_view(
 		y = MAX(16, self->ran_height / 2 - 30);
 		grl_draw_text("You died", x, y, 30, hud);
 		grl_draw_text("Enter to retry    F9 to load", x, y + 40, 20, hud);
-	} else {
-		gchar status[96];
-		gint y, size;
-
-		size = CLAMP(self->ran_height / 36, 16, 32);
-		y = self->ran_height - MAX(48, self->ran_height / 9) - size - 22;
-		if (self->driving || self->flying) {
-			g_snprintf(status, sizeof(status), "Hull %.0f%%     %d rounds",
-				lfx_session_get_health(self), self->cannon_ammo);
-		} else {
-			g_snprintf(status, sizeof(status), "HP %.0f     %d / %d     %s",
-				self->health, self->ammo, self->reserve, self->weapon_name);
-		}
-		grl_draw_text(status, 16, y, size, hud);
 	}
 	rlDrawRenderBatchActive();
 	grl_rlgl_enable_depth_test();
@@ -1380,6 +1455,7 @@ remember_entry(LfxSession *self)
 	entry->max_hull = self->max_hull;
 	entry->cannon_ammo = self->cannon_ammo;
 	entry->rockets = self->rockets;
+	entry->armor = self->armor;
 	entry->weapons = self->inventory->len;
 	g_clear_pointer(&entry->goals, g_hash_table_unref);
 	entry->goals = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -2316,6 +2392,13 @@ lfx_session_damage(
 		self->dead = self->hull <= 0.0f;
 		return;
 	}
+	/* Split damage while the suit has charge. */
+	if (self->armor > 0) {
+		gfloat absorbed = MIN(self->armor, scaled * 0.5f);
+
+		self->armor -= absorbed;
+		scaled -= absorbed;
+	}
 	lfx_session_set_health(self, self->health - scaled);
 }
 
@@ -2753,14 +2836,14 @@ lfx_session_save(
 			g_variant_new("(auauauau)", NULL, NULL, NULL, NULL)));
 	text = g_variant_print(state, FALSE);
 	return g_strdup_printf(
-		"lfx-save 1\nlevel %s\nfeet %.4f %.4f %.4f\nhealth %.1f\nammo %d\nreserve %d\nstate %s\n",
+		"lfx-save 1\nlevel %s\nfeet %.4f %.4f %.4f\nhealth %.1f\nammo %d\nreserve %d\narmor %.2f\nstate %s\n",
 		level_name != NULL ? level_name : "",
 		self->feet[0],
 		self->feet[1],
 		self->feet[2],
 		self->health,
 		self->ammo,
-		self->reserve, text
+		self->reserve, self->armor, text
 	);
 }
 
@@ -2781,6 +2864,7 @@ parse_save(
 	gint ammo;
 	gint reserve;
 	const gchar *extension;
+	gfloat armor = 0;
 
 	reserve = 200;
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
@@ -2798,6 +2882,11 @@ parse_save(
 	) < 6 || !isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(health)
 		|| ammo < 0 || ammo > 1000000) {
 		g_set_error(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "save blob is not a librefaction save");
+		return FALSE;
+	}
+	extension = strstr(blob, "\narmor ");
+	if (extension && (sscanf(extension, "\narmor %f", &armor) != 1 || !isfinite(armor))) {
+		g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Invalid suit value");
 		return FALSE;
 	}
 	extension = strstr(blob, "\nstate ");
@@ -2843,6 +2932,7 @@ parse_save(
 	lfx_session_set_health(self, health);
 	self->ammo = ammo;
 	self->reserve = CLAMP(reserve, 0, 200);
+	self->armor = CLAMP(armor, 0, 100);
 	self->reload_wait = 0.0f;
 	if (level_name != NULL) {
 		*level_name = g_strdup(level);
@@ -3077,6 +3167,7 @@ retry_entry(LfxSession *self)
 	lfx_session_set_look(self, entry.yaw, entry.pitch);
 	self->grounded = entry.grounded;
 	self->rockets = entry.rockets;
+	self->armor = entry.armor;
 	/* Pickups only append; roll back acquisitions made after entry. */
 	if (entry.weapons && entry.weapons < self->inventory->len) {
 		g_ptr_array_set_size(self->inventory, entry.weapons);
@@ -3391,13 +3482,24 @@ shot_is_action(LfxSession *self)
  * the rocket count the blast spends.
  */
 static gboolean
-kind_is_kit(const gchar *kind)
+kind_is_health(const gchar *kind)
 {
 	return kind != NULL && (
 		g_ascii_strcasecmp(kind, "Medical Kit") == 0
 		|| g_ascii_strcasecmp(kind, "First Aid Kit") == 0
-		|| g_ascii_strcasecmp(kind, "Suit Repair") == 0
 	);
+}
+
+static gboolean
+kind_is_suit(const gchar *kind)
+{
+	return kind && !g_ascii_strcasecmp(kind, "Suit Repair");
+}
+
+static gboolean
+kind_is_kit(const gchar *kind)
+{
+	return kind_is_health(kind) || kind_is_suit(kind);
 }
 
 static gboolean
@@ -3428,7 +3530,8 @@ apply_pickup(LfxSession *self)
 		self->feet[2],
 		1.65f,
 		&index,
-		self->health >= 100 ? kind_is_kit : NULL
+		self->health >= 100 ? (self->armor >= 100 ? kind_is_kit : kind_is_health) :
+			self->armor >= 100 ? kind_is_suit : NULL
 	)) {
 		return;
 	}
@@ -3441,7 +3544,11 @@ apply_pickup(LfxSession *self)
 	self->notice_time = 1.6f;
 	if (kind_is_kit(kind)) {
 		lfx_effect_play(self->effects, LFX_HEAL);
-		lfx_session_set_health(self, self->health + (gfloat)count);
+		if (kind_is_suit(kind)) {
+			self->armor = MIN(100.0f, self->armor + count);
+		} else {
+			lfx_session_set_health(self, self->health + (gfloat)count);
+		}
 		if (!shot_is_action(self)) {
 			note_shot(self, "healed");
 		}
@@ -3471,7 +3578,7 @@ apply_pickup(LfxSession *self)
  * When_Dead on a character that is now dead loads the next map.
  * Defuse_Nuke is the last map's finish and ends the campaign.
  * Heal restores the amount in the event string when the player is
- * near that event.  Give_Item_To_Player grants the named item.
+ * near that event. Scripted grants run only on trigger activation.
  */
 static void
 apply_events(
@@ -3588,10 +3695,6 @@ apply_events(
 			if (!shot_is_action(self)) {
 				note_shot(self, "healed");
 			}
-		}
-		if (g_ascii_strcasecmp(kind, "Give_Item_To_Player") == 0 && text != NULL && text[0] != '\0') {
-			lfx_level_add_item(self->level, text, self->feet[0], self->feet[1] + 0.9f, self->feet[2], 15);
-			lfx_level_mark_event(self->level, i);
 		}
 	}
 }
@@ -4802,6 +4905,10 @@ lfx_session_tick(
 	 * after a shot on this tick, so a corpse already in the file
 	 * does not skip the map.  Heal and a granted item still run.
 	 */
+	if (self->level) {
+		lfx_level_step_scripts(self->level, self->feet, use, self->in_vehicle, dt,
+			play_scene_sound, self->effects);
+	}
 	apply_pickup(self);
 	apply_events(self, fire || blast);
 	/*
@@ -4925,6 +5032,7 @@ lfx_session_read_save(
 	}
 	memcpy(self->feet, saved->feet, sizeof(self->feet));
 	lfx_session_set_health(self, saved->health);
+	self->armor = saved->armor;
 	self->ammo = saved->ammo;
 	self->reserve = saved->reserve;
 	self->reload_wait = 0.0f;
@@ -5141,6 +5249,16 @@ lfx_session_run(
 
 		if (self->frames > 0 && frame >= self->frames) {
 			break;
+		}
+		/* Wayland may tile or resize the requested monitor-sized
+		 * window. Mouse positions are logical client coordinates.
+		 * Use the live logical size for both layout and hit testing. */
+		if (grl_window_get_width(grl) > 0 && grl_window_get_height(grl) > 0) {
+			self->ran_width = grl_window_get_width(grl);
+			self->ran_height = grl_window_get_height(grl);
+			if (self->shell) {
+				lfx_shell_set_size(self->shell, self->ran_width, self->ran_height);
+			}
 		}
 		dt = lrg_window_get_frame_time(LRG_WINDOW(window));
 		if (dt <= 0.0f || dt > 0.1f) {

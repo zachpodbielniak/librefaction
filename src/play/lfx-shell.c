@@ -178,6 +178,10 @@ lfx_shell_set_size(
 	gint      height
 ){
 	g_return_if_fail(LFX_IS_SHELL(self));
+	/* A resize can move a new row under a stationary pointer. */
+	if (self->width != width || self->height != height) {
+		self->pointer_x = self->pointer_y = -1;
+	}
 	self->width = width;
 	self->height = height;
 }
