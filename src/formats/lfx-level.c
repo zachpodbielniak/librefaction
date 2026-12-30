@@ -406,6 +406,7 @@ typedef struct {
 	gint32 link;
 	gint32 uid;
 	gboolean fired;
+	gfloat delay;
 } LfxEvent;
 
 /*
@@ -1244,6 +1245,7 @@ parse_event(
 	gboolean load_level;
 	LfxEvent event;
 
+	memset(&event, 0, sizeof(event));
 	if (!read_i32(reader, &uid) || !read_vstr(reader, &class_name)) {
 		return FALSE;
 	}
@@ -1256,7 +1258,7 @@ parse_event(
 		g_free(class_name);
 		return FALSE;
 	}
-	if (!read_u8(reader, &flag) || !read_f32(reader, &unused_f)) {
+	if (!read_u8(reader, &flag) || !read_f32(reader, &event.delay)) {
 		g_free(class_name);
 		g_free(script);
 		return FALSE;
@@ -1338,7 +1340,6 @@ parse_event(
 		g_free(text);
 		return FALSE;
 	}
-	memset(&event, 0, sizeof(event));
 	event.kind = class_name;
 	event.script = script;
 	event.text = text;
@@ -6087,6 +6088,39 @@ lfx_level_trigger_is_automatic(
 	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
 	trigger = trigger_at_index(self, index);
 	return trigger != NULL && trigger->automatic;
+}
+
+gint
+lfx_level_exit_event(
+	LfxLevel *self,
+	gint      uid,
+	gfloat   *delay
+){
+	gint index;
+	gint target;
+	LfxEvent *event;
+
+	if (delay != NULL) {
+		*delay = 0.0f;
+	}
+	index = lfx_level_event_for_uid(self, uid);
+	if (index < 0) {
+		return -1;
+	}
+	event = &g_array_index(self->events, LfxEvent, index);
+	/* Only resolve the direct delay-to-load case. A switch can link
+	 * other object types and event graphs can contain cycles. */
+	if (g_strcmp0(event->kind, "Delay") != 0 || event->link < 0) {
+		return index;
+	}
+	target = lfx_level_event_for_uid(self, event->link);
+	if (target < 0 || g_strcmp0(lfx_level_event_kind(self, target), "Load_Level") != 0) {
+		return index;
+	}
+	if (delay != NULL && isfinite(event->delay) && event->delay > 0.0f) {
+		*delay = event->delay;
+	}
+	return target;
 }
 
 gint

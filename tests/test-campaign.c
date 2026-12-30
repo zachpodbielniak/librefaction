@@ -147,9 +147,9 @@ stored_exit(
 
 			n_links = lfx_level_trigger_n_links(level, i);
 			for (nth = 0; nth < n_links; nth++) {
-				event_index = lfx_level_event_for_uid(
+				event_index = lfx_level_exit_event(
 					level,
-					lfx_level_trigger_link_at(level, i, nth)
+					lfx_level_trigger_link_at(level, i, nth), NULL
 				);
 				if (event_index < 0) {
 					continue;
@@ -220,6 +220,11 @@ test_stored_exits_chain(void)
 			g_assert_true(lfx_session_credits_done(session));
 			break;
 		}
+		if (g_str_equal(before, "L7S3.rfl")) {
+			/* A delayed exit still requires reaching its own volume. */
+			lfx_session_tick(session, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
+			g_assert_true(lfx_session_get_level(session) == level);
+		}
 		if (stored_exit(level, names, here, NULL, &index, &x, &y, &z)) {
 			lfx_session_set_feet(session, x + 40.0f, y - 0.9f, z);
 			lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
@@ -229,6 +234,21 @@ test_stored_exits_chain(void)
 				lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, TRUE, 1.0f / 60.0f);
 			}
 			lfx_session_tick(session, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
+			if (g_str_equal(before, "L7S3.rfl")) {
+				g_assert_cmpstr(lfx_session_get_shot(session), ==, "exit pending");
+			}
+			if (g_strcmp0(lfx_session_get_shot(session), "exit pending") == 0) {
+				guint wait;
+
+				for (wait = 0; wait < 600 && lfx_session_get_level(session) == level; wait++) {
+					lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
+				}
+				if (g_str_equal(before, "L7S3.rfl")) {
+					/* The stored 1.3 second delay must elapse in game time. */
+					g_assert_cmpuint(wait, >=, 77);
+					g_assert_cmpuint(wait, <=, 79);
+				}
+			}
 			if (g_strcmp0(lfx_session_get_shot(session), "next level") != 0) {
 				g_test_message("%s use at stored exit shot %s", before, lfx_session_get_shot(session));
 				break;

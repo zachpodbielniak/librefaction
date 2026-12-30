@@ -868,6 +868,24 @@ lfx_level_trigger_is_automatic(
 );
 
 /**
+ * lfx_level_exit_event:
+ * @self: a level
+ * @uid: event identifier linked by a trigger
+ * @delay: (out) (optional): seconds before the load takes effect
+ *
+ * Follow a Delay whose first link is a Load_Level. Other events retain
+ * their own identity so ordinary switches and objectives still fire.
+ *
+ * Returns: resolved event index or -1 for an unknown identifier
+ */
+gint
+lfx_level_exit_event(
+	LfxLevel *self,
+	gint      uid,
+	gfloat   *delay
+);
+
+/**
  * lfx_level_event_for_uid:
  * @self: an #LfxLevel
  * @uid: an event uid stored by the loader

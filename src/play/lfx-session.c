@@ -130,6 +130,8 @@ struct _LfxSession {
 	gboolean                credits;
 	gboolean                dead;
 	gboolean                in_vehicle;
+	gfloat                  exit_delay;
+	guint                   exit_trigger;
 	gfloat                  vehicle[3];
 	GArray                 *holes;
 	gchar                  *save_path;
@@ -2424,6 +2426,7 @@ swap_level(
 	}
 	g_clear_object(&self->body);
 	g_set_object(&self->level, loaded);
+	self->exit_delay = 0.0f;
 	self->vy = 0.0f;
 	self->climbing = FALSE;
 	self->grounded = TRUE;
@@ -3144,9 +3147,9 @@ link_is_later(
 		gchar linked[64];
 		gint dest;
 
-		event_index = lfx_level_event_for_uid(
+		event_index = lfx_level_exit_event(
 			self->level,
-			lfx_level_trigger_link_at(self->level, index, nth)
+			lfx_level_trigger_link_at(self->level, index, nth), NULL
 		);
 		if (event_index < 0) {
 			continue;
@@ -3198,9 +3201,9 @@ level_has_later_load(LfxSession *self)
 			gchar linked[64];
 			gint dest;
 
-			event_index = lfx_level_event_for_uid(
+			event_index = lfx_level_exit_event(
 				self->level,
-				lfx_level_trigger_link_at(self->level, i, nth)
+				lfx_level_trigger_link_at(self->level, i, nth), NULL
 			);
 			if (event_index < 0) {
 				continue;
@@ -3316,7 +3319,8 @@ shared_entry(
 static gboolean
 fire_exit(
 	LfxSession *self,
-	guint       index
+	guint       index,
+	gboolean    elapsed
 ){
 	LfxInstall *install;
 	gint event_index;
@@ -3358,12 +3362,13 @@ fire_exit(
 	{
 		gint n_links;
 		gint nth;
+		gfloat delay;
 
 		n_links = lfx_level_trigger_n_links(self->level, index);
 		for (nth = 0; nth < n_links; nth++) {
-			event_index = lfx_level_event_for_uid(
+			event_index = lfx_level_exit_event(
 				self->level,
-				lfx_level_trigger_link_at(self->level, index, nth)
+				lfx_level_trigger_link_at(self->level, index, nth), &delay
 			);
 			if (event_index < 0) {
 				continue;
@@ -3389,6 +3394,15 @@ fire_exit(
 				gfloat yaw;
 				gfloat pitch;
 
+				/* Repeated use must not restart a running countdown. */
+				if (!elapsed && delay > 0.0f) {
+					if (self->exit_delay <= 0.0f) {
+						self->exit_trigger = index;
+						self->exit_delay = delay;
+					}
+					note_shot(self, "exit pending");
+					return TRUE;
+				}
 				named = lfx_level_load_named_file(install, text, NULL);
 				if (named == NULL) {
 					continue;
@@ -3887,9 +3901,9 @@ door_chosen:
 				gint event_index;
 				const gchar *kind;
 
-				event_index = lfx_level_event_for_uid(
+				event_index = lfx_level_exit_event(
 					self->level,
-					lfx_level_trigger_link_at(self->level, index, nth)
+					lfx_level_trigger_link_at(self->level, index, nth), NULL
 				);
 				if (event_index < 0) {
 					continue;
@@ -3918,7 +3932,7 @@ door_chosen:
 			}
 		}
 	}
-	if (fire_exit(self, index)) {
+	if (fire_exit(self, index, FALSE)) {
 		return;
 	}
 	/*
@@ -3999,6 +4013,13 @@ lfx_session_tick(
 	 */
 	if (!self->in_vehicle && !vehicle && dt > 0.1f) {
 		dt = 1.0f / 60.0f;
+	}
+	/* The player can leave the volume after starting a timed exit. */
+	if (self->exit_delay > 0.0f) {
+		self->exit_delay -= dt;
+		if (self->exit_delay <= 0.0f && fire_exit(self, self->exit_trigger, TRUE)) {
+			return;
+		}
 	}
 	if (vehicle && !self->in_vehicle) {
 		lfx_session_enter_vehicle(self);
@@ -4145,7 +4166,7 @@ lfx_session_tick(
 			gint nth;
 			gint n_links;
 
-			if (lfx_level_trigger_is_exit(self->level, index) && fire_exit(self, index)) {
+			if (lfx_level_trigger_is_exit(self->level, index) && fire_exit(self, index, FALSE)) {
 				/* The old trigger index is invalid after a map change. */
 				return;
 			}
