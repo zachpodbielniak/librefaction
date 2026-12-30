@@ -15,8 +15,9 @@
  */
 
 #include "librefaction.h"
-#include "lfx-menu-layout.h"
+#include "lfx-menu-layout-private.h"
 #include "formats/lfx-level-private.h"
+#include "lfx-effects.inc"
 
 #include <math.h>
 #include <stdio.h>
@@ -146,6 +147,10 @@ struct _LfxSession {
 	gfloat                  view_time;
 	gfloat                  shot_time;
 	gfloat                  hit_time;
+	GPtrArray              *effects; /* borrowed only during a window tick */
+	gfloat                  pain_wait;
+	gfloat                  stride;
+	gboolean                left_step;
 	gboolean                walking;
 	gboolean                menu_play;
 	gint                    rockets;
@@ -2317,7 +2322,9 @@ lfx_session_fire(LfxSession *self)
 	{
 		gfloat damage;
 		gfloat range;
+		LfxEffect sound;
 
+		sound = LFX_RIFLE;
 		damage = 25.0f;
 		range = FIRE_RANGE;
 		if (self->flying || self->driving) {
@@ -2325,13 +2332,19 @@ lfx_session_fire(LfxSession *self)
 		} else if (self->weapon_name != NULL && g_ascii_strcasecmp(self->weapon_name, "Riot Stick") == 0) {
 			damage = 15.0f;
 			range = 2.5f;
+			sound = LFX_STICK;
 		} else if (self->weapon_name != NULL && (!g_ascii_strcasecmp(self->weapon_name, "rail gun")
 			|| !g_ascii_strcasecmp(self->weapon_name, "rail_gun"))) {
 			damage = 80.0f;
+			sound = LFX_RAIL;
 		} else if (self->weapon_name != NULL && g_ascii_strcasecmp(self->weapon_name, "Shotgun") == 0) {
 			damage = 40.0f;
 			range = 30.0f;
+			sound = LFX_SHOTGUN;
+		} else if (!g_ascii_strcasecmp(lfx_session_get_weapon(self), "12mm handgun")) {
+			sound = LFX_PISTOL;
 		}
+		lfx_effect_play(self->effects, sound);
 		/* A shot stops at the nearest solid, even with an actor
 		 * directly behind a pane. */
 		lfx_level_raycast(self->level, self->feet[0], self->feet[1] + EYE_HEIGHT,
@@ -2374,6 +2387,7 @@ lfx_session_fire(LfxSession *self)
 		}
 		lfx_level_damage_hostile(self->level, index, damage);
 		self->hit_time = 0.16f;
+		lfx_effect_play(self->effects, LFX_IMPACT);
 	}
 	return TRUE;
 }
@@ -3299,12 +3313,14 @@ apply_pickup(LfxSession *self)
 		return;
 	}
 	if (kind_is_kit(kind)) {
+		lfx_effect_play(self->effects, LFX_HEAL);
 		lfx_session_set_health(self, self->health + (gfloat)count);
 		if (!shot_is_action(self)) {
 			note_shot(self, "healed");
 		}
 		return;
 	}
+	lfx_effect_play(self->effects, LFX_PICKUP);
 	if (kind_is_rocket(kind)) {
 		self->rockets += count;
 		equip_pickup(self, kind);
@@ -4383,6 +4399,7 @@ lfx_session_tick(
 	self->walking = (move & (LFX_MOVE_FORWARD | LFX_MOVE_BACK | LFX_MOVE_LEFT | LFX_MOVE_RIGHT)) != 0;
 	self->shot_time = MAX(0.0f, self->shot_time - dt);
 	self->hit_time = MAX(0.0f, self->hit_time - dt);
+	self->pain_wait = MAX(0.0f, self->pain_wait - dt);
 	/* The player can leave the volume after starting a timed exit. */
 	if (self->exit_delay > 0.0f) {
 		self->exit_delay -= dt;
@@ -4456,12 +4473,26 @@ lfx_session_tick(
 			lfx_session_drive(self, -dir[0] * step, -dir[1] * step, -dir[2] * step);
 		}
 	} else {
+		gfloat x, z;
+
+		/* Actual travel keeps a blocked walk silent. */
+		x = self->feet[0];
+		z = self->feet[2];
 		lfx_session_move(self, move, dt);
+		if (self->walking && self->grounded) {
+			self->stride += hypotf(self->feet[0] - x, self->feet[2] - z);
+			if (self->stride >= 1.65f) {
+				self->stride = 0;
+				self->left_step = !self->left_step;
+				lfx_effect_play(self->effects, self->left_step ? LFX_STEP : LFX_STEP_ALT);
+			}
+		}
 	}
 	/* R readies the rifle and feeds it from the finite reserve. */
 	if (!self->in_vehicle && (move & LFX_MOVE_RELOAD) && self->reload_wait <= 0.0f
 		&& self->ammo < 42 && self->reserve > 0) {
 		self->reload_wait = 1.35f;
+		lfx_effect_play(self->effects, LFX_RELOAD);
 	}
 	if (self->reload_wait > 0.0f) {
 		self->reload_wait = MAX(0.0f, self->reload_wait - dt);
@@ -4485,6 +4516,7 @@ lfx_session_tick(
 	}
 	if (blast) {
 		if (lfx_session_blast(self)) {
+			lfx_effect_play(self->effects, LFX_BLAST);
 			note_shot(self, "blast");
 		}
 	}
@@ -4674,6 +4706,10 @@ lfx_session_tick(
 			&dealt
 		)) {
 			lfx_session_damage(self, dealt);
+			if (dealt > 0 && self->pain_wait <= 0) {
+				lfx_effect_play(self->effects, LFX_HURT);
+				self->pain_wait = 0.75f;
+			}
 			/*
 			 * A player shot on this same tick already noted the
 			 * hit.  Do not replace that with the hostile's reply
@@ -4806,6 +4842,7 @@ lfx_session_run(
 	GError    **error
 ){
 	g_autoptr(LrgGrlWindow) window = NULL;
+	g_autoptr(GPtrArray) effects = NULL;
 	g_autoptr(GrlCamera3D) camera = NULL;
 	g_autoptr(GrlColor) sky = NULL;
 	g_autoptr(GrlColor) hud = NULL;
@@ -4844,6 +4881,7 @@ lfx_session_run(
 		return FALSE;
 	}
 	grl = lrg_grl_window_get_grl_window(window);
+	effects = lfx_effects_open(self->install);
 	lrg_window_set_target_fps(LRG_WINDOW(window), 60);
 	/*
 	 * A direct --level launch has a GL context now.  Upload the
@@ -4960,10 +4998,21 @@ lfx_session_run(
 		if (self->level == NULL && self->shell != NULL) {
 			/* Only menu sessions own the front-end input loop. */
 			gboolean playing;
+			LfxShellMode mode;
+			gint row, sub;
 
 			playing = loaded_session(self) != NULL;
+			mode = lfx_shell_get_mode(self->shell);
+			row = lfx_shell_get_cursor(self->shell);
+			sub = lfx_shell_get_sub_cursor(self->shell);
 			lfx_shell_apply_script(self->shell, frame);
 			lfx_shell_input(self->shell);
+			if (mode != lfx_shell_get_mode(self->shell)) {
+				lfx_effect_play(effects, LFX_SELECT);
+			} else if (row != lfx_shell_get_cursor(self->shell)
+				|| sub != lfx_shell_get_sub_cursor(self->shell)) {
+				lfx_effect_play(effects, LFX_SCROLL);
+			}
 			if (playing && !loaded_session(self)) {
 				grl_window_enable_cursor(grl);
 			} else if (!playing && loaded_session(self)) {
@@ -4996,7 +5045,9 @@ lfx_session_run(
 			 * Call it on the menu session so a loaded campaign is the
 			 * one that moves.
 			 */
+			play->effects = effects;
 			(void)lfx_session_frame_loaded(self, dt);
+			play->effects = NULL;
 		}
 		look_vector(play, &look[0], &look[1], &look[2]);
 		/*

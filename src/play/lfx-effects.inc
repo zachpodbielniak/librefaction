@@ -1,0 +1,73 @@
+/* Window-owned effect voices. SPDX-License-Identifier: AGPL-3.0-or-later */
+
+typedef enum {
+	LFX_SCROLL, LFX_SELECT, LFX_RIFLE, LFX_PISTOL, LFX_SHOTGUN,
+	LFX_RAIL, LFX_STICK, LFX_RELOAD, LFX_IMPACT, LFX_HURT,
+	LFX_PICKUP, LFX_HEAL, LFX_BLAST, LFX_STEP, LFX_STEP_ALT,
+	LFX_N_EFFECTS
+} LfxEffect;
+
+/* Partial packs can have empty slots. */
+static void
+release_effect(gpointer sound)
+{
+	if (sound) {
+		g_object_unref(sound);
+	}
+}
+
+/* Decode short effects once. Simulation-only sessions never acquire an
+ * audio device. Keep absent entries silent for partial installations. */
+static GPtrArray *
+lfx_effects_open(LfxInstall *install)
+{
+	static const gchar *const names[LFX_N_EFFECTS] = {
+		"menu_highlight.wav", "menu_select.wav", "Assault_Attack.wav",
+		"HandGun_Fire01.wav", "FP_shotgun_fire_slow.wav", "Rail_Fire_01.wav",
+		"FP_riot_attack.wav", "Fp_asslt_reload.wav", "Impact_Flesh_01.wav",
+		"Player_Smpain_01.wav", "weapon_pickup.wav", "Medic_Heal.wav",
+		"explosion.wav", "Walk_Gravel_01.wav", "Walk_Gravel_02.wav"
+	};
+	g_autofree gchar *path = NULL;
+	g_autoptr(LfxVpp) pack = NULL;
+	GPtrArray *bank;
+	guint i;
+
+	if (!install || g_getenv("LIBREFACTION_MUTE")) {
+		return NULL;
+	}
+	path = g_build_filename(lfx_install_get_path(install), "audio.vpp", NULL);
+	pack = lfx_vpp_open(path, NULL);
+	if (!pack || !grl_audio_device_is_ready(grl_audio_device_get_default())) {
+		g_printerr("Sound effects unavailable: check audio.vpp and the audio device\n");
+		return NULL;
+	}
+	bank = g_ptr_array_new_with_free_func(release_effect);
+	for (i = 0; i < G_N_ELEMENTS(names); i++) {
+		const guint8 *data;
+		gsize size;
+		gint index;
+		GrlSound *sound;
+
+		index = lfx_vpp_find(pack, names[i]);
+		data = index < 0 ? NULL : lfx_vpp_get_member(pack, index, &size);
+		sound = data && size ? grl_sound_new_from_memory(".wav", data, size, NULL) : NULL;
+		if (sound) {
+			grl_sound_set_volume(sound, i >= LFX_STEP ? 0.18f : 0.55f);
+		} else {
+			g_printerr("Missing or invalid effect: %s\n", names[i]);
+		}
+		g_ptr_array_add(bank, sound);
+	}
+	return bank;
+}
+
+static void
+lfx_effect_play(
+	GPtrArray *bank,
+	LfxEffect  effect
+){
+	if (bank && bank->pdata[effect]) {
+		grl_sound_play(bank->pdata[effect]);
+	}
+}

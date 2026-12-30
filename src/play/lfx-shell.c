@@ -11,7 +11,7 @@
  */
 
 #include "librefaction.h"
-#include "lfx-menu-layout.h"
+#include "lfx-menu-layout-private.h"
 
 #include <string.h>
 
