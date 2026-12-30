@@ -11,6 +11,7 @@
  */
 
 #include "librefaction.h"
+#include "lfx-menu-layout.h"
 
 #include <string.h>
 
@@ -23,6 +24,7 @@ struct _LfxShell {
 	gchar      *screenshot;
 	LfxShellMode mode;
 	gint        cursor;
+	gint        pointer_x, pointer_y;
 	GPtrArray  *maps;
 	guint       map_index;
 	LfxSession *session;
@@ -481,9 +483,10 @@ lfx_shell_choose_front(
 	/*
 	 * 0 New opens the difficulty page.  1 Load stays.  2 Multi
 	 * opens Deathmatch and Capture the Flag.  3 Training loads
-	 * train01 after this frame.  4 Quit returns to the front page.
+	 * train01 after this frame.  4 Quit requests window shutdown.
 	 */
 	if (index == 4) {
+		set_status(self, "quit");
 		self->mode = LFX_SHELL_MENU;
 		self->sub_menu = FALSE;
 		g_clear_object(&self->session);
@@ -1274,6 +1277,37 @@ static void
 shell_input(LfxShell *self)
 {
 	if (self->mode == LFX_SHELL_MENU || self->sub_menu) {
+		LfxMenuLayout box;
+		gint rows, x, y, i;
+		gboolean click;
+
+		/* A stationary pointer must not undo keyboard navigation. */
+		rows = !self->sub_menu ? 5 : self->mode == LFX_SHELL_MULTI ? 2 : 3;
+		box = lfx_menu_layout(self->width, self->height, rows);
+		x = grl_input_get_mouse_x();
+		y = grl_input_get_mouse_y();
+		click = FALSE;
+		if (x >= box.x && x < box.x + box.width && !self->pending_start) {
+			for (i = 0; i < rows; i++, box.y += box.height + box.gap) {
+				if (y >= box.y && y < box.y + box.height) {
+					click = grl_input_is_mouse_button_pressed(GRL_MOUSE_BUTTON_LEFT);
+					if (click || x != self->pointer_x || y != self->pointer_y) {
+						if (self->sub_menu) {
+							self->sub_cursor = i;
+						} else {
+							self->cursor = i;
+						}
+					}
+					break;
+				}
+			}
+		}
+		self->pointer_x = x;
+		self->pointer_y = y;
+		if (grl_input_is_key_pressed(GRL_KEY_ESCAPE) && !self->sub_menu) {
+			set_status(self, "quit");
+			return;
+		}
 		if (grl_input_is_key_pressed(GRL_KEY_UP) || grl_input_is_key_pressed(GRL_KEY_W)) {
 			if (self->sub_menu) {
 				gint n_sub;
@@ -1314,7 +1348,7 @@ shell_input(LfxShell *self)
 			self->pending_start = FALSE;
 			return;
 		}
-		if (grl_input_is_key_pressed(GRL_KEY_ENTER)) {
+		if (click || grl_input_is_key_pressed(GRL_KEY_ENTER)) {
 			g_autoptr(GError) error = NULL;
 
 			/*
@@ -1333,6 +1367,21 @@ shell_input(LfxShell *self)
 			)) {
 				self->pending_mode = self->mode;
 				self->pending_start = TRUE;
+				return;
+			}
+			if (self->cursor == 1) {
+				g_autoptr(LfxSession) saved = NULL;
+
+				/* Stage the saved campaign so a failed load leaves the menu usable. */
+				saved = lfx_session_new_menu(self->install);
+				lfx_session_set_install(saved, self->install);
+				if (lfx_session_read_save(saved, "librefaction-save.txt", &error)) {
+					g_set_object(&self->session, saved);
+					self->mode = LFX_SHELL_CAMPAIGN;
+				} else {
+					g_printerr("Load failed: %s\n", error->message);
+					self->mode = LFX_SHELL_LOAD;
+				}
 				return;
 			}
 			if (!lfx_shell_choose_front(self, (guint)self->cursor, &error)) {

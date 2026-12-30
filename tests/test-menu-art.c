@@ -102,6 +102,7 @@ test_front_art_and_modes(void)
 	g_assert_true(lfx_shell_choose_front(shell, 1, &error));
 	g_assert_cmpint(lfx_shell_get_mode(shell), ==, LFX_SHELL_LOAD);
 	g_assert_true(lfx_shell_choose_front(shell, 4, &error));
+	g_assert_true(lfx_shell_wants_quit(shell));
 	g_assert_cmpint(lfx_shell_get_mode(shell), ==, LFX_SHELL_MENU);
 }
 

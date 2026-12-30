@@ -14,6 +14,8 @@ Wayland ignores a resize after the window exists, so the size is chosen before t
 
 * Controls
 
+The front menu accepts mouse hover and left click, or W/S and Enter. Escape backs out of a submenu, releases the pointer during play and quits at the front page. Load Game reads the F5 slot (=librefaction-save.txt= in the launch directory). If the slot is missing or invalid, Escape returns to the choices. Direct level launches still exit on Escape.
+
 | Key | Action |
 |-----+--------|
 | W A S D | Walk relative to the look direction |

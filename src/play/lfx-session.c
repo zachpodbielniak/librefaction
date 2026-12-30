@@ -15,6 +15,7 @@
  */
 
 #include "librefaction.h"
+#include "lfx-menu-layout.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -634,7 +635,7 @@ composite_menu_art(
 		gint row_x;
 		gint row_w;
 		gint row_h;
-		gint stack_h;
+		LfxMenuLayout box;
 		gint row_step;
 
 		memset(owned, 0, sizeof(owned));
@@ -677,29 +678,15 @@ composite_menu_art(
 		font = lfx_shell_menu_art(self->shell, "rfpc-medium.vf", &font_size);
 		/*
 		 * button.tga is 204x61.  Keep that ratio.  The column
-		 * starts under the plate's right edge.  About a third of
-		 * each bar stays under the metal.  The well and the lamp
+		 * starts under the plate's right edge. The well and the lamp
 		 * stay on Mars, past that edge.
 		 */
-		row_h = height * 8 / 100;
-		if (row_h < 28) {
-			row_h = 28;
-		}
-		row_w = row_h * 204 / 61;
-		if (row_w > width * 46 / 100) {
-			row_w = width * 46 / 100;
-			row_h = row_w * 61 / 204;
-		}
-		/*
-		 * The plate's right edge lands near 54% of the frame
-		 * (about 690 on 1280).  A bar that starts at 46% has
-		 * its left quarter under that edge.  The black well
-		 * begins near 22% of the bar, past the metal.
-		 */
-		row_x = width * 46 / 100;
-		row_step = height / 36;
-		stack_h = row_h * n_rows + row_step * (n_rows - 1);
-		row_y0 = (height - stack_h) / 2;
+		box = lfx_menu_layout(width, height, n_rows);
+		row_h = box.height;
+		row_w = box.width;
+		row_x = box.x;
+		row_step = box.gap;
+		row_y0 = box.y;
 		row_y = row_y0;
 		for (i = 0; i < (guint)n_rows; i++) {
 			const guint8 *button;
@@ -1173,6 +1160,14 @@ draw_view(
 			grl_rlgl_matrix_mode(GRL_RLGL_MODELVIEW);
 			grl_rlgl_unload_texture(tex_id);
 		}
+	}
+	if (!self->level) {
+		if (lfx_shell_has_pending_start(self->shell)) {
+			grl_draw_text("Loading...", 16, self->ran_height - 40, 20, hud);
+		} else if (lfx_shell_get_mode(self->shell) == LFX_SHELL_LOAD) {
+			grl_draw_text("Could not load save. Press Esc to return.", 16, self->ran_height - 40, 20, hud);
+		}
+		return;
 	}
 	grl_draw_text(banner, 16, 16, 20, hud);
 	if (self->dead) {
@@ -4840,8 +4835,12 @@ lfx_session_run(
 	if (self->level != NULL) {
 		lfx_level_upload_decoded(self->level);
 	}
-	grl_window_disable_cursor(grl);
-	grl_input_set_exit_key(GRL_KEY_ESCAPE);
+	/* Let the shell consume Escape before the window backend does. */
+	if (self->level) {
+		grl_window_disable_cursor(grl);
+	} else {
+		grl_input_set_exit_key(GRL_KEY_NULL);
+	}
 
 	if (self->shell != NULL) {
 		const gchar *start_mode;
@@ -4907,6 +4906,7 @@ lfx_session_run(
 
 				play = loaded_session(self);
 				if (play != NULL && play->level != NULL) {
+					grl_window_disable_cursor(grl);
 					lfx_level_upload_decoded(play->level);
 				}
 			}
@@ -4941,8 +4941,16 @@ lfx_session_run(
 		}
 		if (self->level == NULL && self->shell != NULL) {
 			/* Only menu sessions own the front-end input loop. */
+			gboolean playing;
+
+			playing = loaded_session(self) != NULL;
 			lfx_shell_apply_script(self->shell, frame);
 			lfx_shell_input(self->shell);
+			if (playing && !loaded_session(self)) {
+				grl_window_enable_cursor(grl);
+			} else if (!playing && loaded_session(self)) {
+				grl_window_disable_cursor(grl);
+			}
 			if (lfx_shell_wants_quit(self->shell)) {
 				break;
 			}
@@ -4957,9 +4965,7 @@ lfx_session_run(
 		if (play == NULL) {
 			play = self;
 		}
-		if (play->level == NULL) {
-			step_look(self);
-		} else {
+		if (play->level != NULL) {
 			/* The window belongs to the menu. Its active level needs
 			 * the same viewport for the HUD and completion screen. */
 			play->menu_play = play != self;
@@ -5232,6 +5238,7 @@ lfx_session_run(
 
 				started_play = loaded_session(self);
 				if (started_play != NULL && started_play->level != NULL) {
+					grl_window_disable_cursor(grl);
 					lfx_session_set_difficulty(
 						started_play,
 						lfx_shell_get_difficulty(self->shell)
