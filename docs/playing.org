@@ -22,14 +22,17 @@ Wayland ignores a resize after the window exists, so the size is chosen before t
 | Space | Jump.  Gravity lands the capsule.  A grounded walk climbs a shallow ramp. |
 | Mouse | Look.  Pitch is clamped. |
 | Shift | Sprint |
+| 1 | Equip the assault rifle without reloading. |
+| Q | Cycle through the weapons collected in this level, starting with the most recent pickup when switching from the rifle. |
 | R | Reload the rifle. The magazine holds 42 rounds and the reserve starts at 200 per map. Reloading takes 1.35 seconds and equips the rifle. |
 | Left click | Hold to repeat rifle fire. Hitscan with the held weapon.  A riot stick only connects inside 2.5 m.  A character loaded with the level loses life. |
 | E or F | Use.  Opens a door the capsule is inside.  Finishes an armed exit by loading the file that volume's Load_Level names.  A volume the player has not left does not finish the map, so use in the start room stays on that file.  An armed automatic exit fires when the capsule walks into it.  The window reads this key every frame. |
 | G | Blast.  Subtracts a volume from destructible geometry.  A rocket launcher spends a rocket. |
-| V | Enter the vehicle. W and S drive it. A vehicle exit refuses on foot. |
+| V | Board a vehicle within 3 m. A failed boarding attempt leaves the player on foot. W and S drive it. A vehicle exit refuses on foot. |
 | Jeep | Press V within 3 m to board. W and S drive along the ground. Hold primary fire for the mounted gun. Press V again to dismount. |
 | Fighter | Board within 3 m of the aircraft. Hold Space to rise, use W or S with mouse pitch to climb or dive, and hold the primary fire button for the mounted gun. Use the hatch switch on ascent. |
-| F5 | Write the save. |
+| Enter after death | Reload the current map at the entrance used to reach it. |
+| F5 | Write the save while alive. |
 | F9 | Read the save and reload that level. |
 | Escape | Close the window from the menu.  During play, return to the menu. |
 
@@ -58,7 +61,7 @@ tests/window/run-display.sh headless build/release/librefaction --frames 2 --wid
 
 The installed-data test =/campaign/reached= selects New Game on Medium and runs one session from L1S1 through all 66 campaign maps to the completion screen in L20S3. It takes the L4S3 → L4S5 → L4S4 branch and checks the entrance positions in L4S5 and L5S4. It steers with map data and waypoints, sets the view direction and submits movement and action inputs at 60 Hz. It approaches the driller on foot, drives it through the yard and tunnel to the linked exit, operates lifts in both directions and crosses between ladders at the shaft walkway. The descent in L4S1a checks the player height every frame to catch false progress from a lift launching the player above the shaft. It boards the hangar fighter, checks that the aircraft crosses the launch shaft into L7S3, steers through the canyon and waits for the delayed L7S4 transition. It swims the L5S3 and L5S4 passages and crosses the lake in L9S2 before opening the split gate in L9S4. It reserves ammunition for the guards near the L11S2 exit and waits for its delayed transition. The route uses the default L11S1 spawn even after taking the lower L10S4 exit. It shoots through the observation window in L11S3 and asserts the boss has zero life before the exit. It boards the jeep on the canyon road, fires the mounted gun and dismounts before the bank. It returns from L12S2 through the upper exit, checks the arrival position in L12S1 and uses the cable car from the boarding platform. On L14S2 it calls the train, walks to the platform and rides to the terminal. The next train starts with the player inside. It boards the APC at the garage and verifies the mounted weapon, ammunition use and road height on the drive through L15S2. The control room trip uses both short lifts and waits for the timed load. It climbs to the station control switch, asserts the linked objective fired, returns to the upper hatch and descends to the lower iris. The lower module leads to the escape pod, where the route leaves and re-enters the spawn volume. It crosses the upper bridge, reloads during the final battles and enters the hangar exit at ground level. In L20S3 the test checks that a remote Use fails, walks to the console, presses Use and checks the completion flag and the fired event. It sends Enter to the shell and checks that the menu returns and releases the active session. It never places the player at an exit or arms a trigger by hand.
 
-This test exercises the gameplay session with scripted inputs and map-aware aiming. A fire request can be sent on consecutive frames. A person holding the rifle button fires at ten rounds per second. Health and rifle ammunition reset between maps. The run verifies a path through the campaign. It does not establish that a human can reproduce every manoeuvre, that all objectives and alternate routes work, or that rendering and physical input work on a particular desktop.
+The route feeds keyboard and mouse-button state into the same frame handler as the window. It selects the rifle with 1 and holds primary fire. The rifle fires ten rounds per second at the test's 60 Hz cadence. The route still chooses targets from map data, sets camera angles directly and times jumps for specific crossings. Health and rifle ammunition reset between maps. The run verifies a path through the campaign. It does not establish that a human can reproduce every manoeuvre, that all objectives and alternate routes work, or that rendering and physical input work on a particular desktop.
 
 The separate =/campaign/stored-exits-chain= test places the player near stored exits, checks 65 forward transitions and exercises the two required returns. Use it to isolate broken file links.
 
@@ -77,10 +80,12 @@ build/release/tests/test-campaign -p /campaign/reached
 
 A moves toward the left of the camera image and D toward the right, including while swimming. On foot the camera draws the held model over the environment. Idle, movement, fire and reload use the weapon table bindings with idle as the fallback. The field of view for the hands is tuned separately from the room. Death and vehicle entry suppress the hands.
 
-Nearby friendly humans can turn toward the player. Alert guards use sight lines, approach over supported ground and pause to aim. After losing sight they can search toward the last visible position for up to five seconds. Damage can alert a dormant actor and briefly interrupt ranged fire. Hidden actors stay out of drawing and hitscan until activated. Direct death-event links can reveal the next opponent. Missing meshes have no visible marker unless =LIBREFACTION_DEBUG_MARKERS= is set.
+Nearby friendly humans can turn toward the player. Alert guards use sight lines, approach over supported ground and aim before firing. A lethal hit removes the target from combat immediately and plays the available death animation once. After losing sight they can search toward the last visible position for up to five seconds. Damage can alert a dormant actor and briefly interrupt ranged fire. Hidden actors stay out of drawing and hitscan until activated. Direct death-event links can reveal the next opponent. Missing meshes have no visible marker unless =LIBREFACTION_DEBUG_MARKERS= is set.
 
 These are basic encounter behaviours. Full patrol scripts, squad tactics, weapon attachments, ragdolls and complete cutscene event sequencing remain outside this implementation. The campaign route test uses map coordinates and programmatic aim. Passing it does not establish that a human can finish every objective with keyboard and mouse, or that every surface and animation renders correctly.
 
-** Timing checks still open
+* Retrying a level
 
-On the installed campaign, spacing the route helper's fire requests by six 60 Hz frames with the existing waypoint schedule left the player below the L3S1 exit. Inserting idle frames between requests instead cleared that map but dropped the player below the L4S1a shaft test's lower bound. These observations concern the automated route. They do not isolate whether the cause is steering, lift timing or collision. Check those crossings with physical controls before claiming full playability.
+Enter after death rebuilds the current level with fresh enemies and pickups. The retry preserves the entrance, facing, objectives from earlier levels and any fighter or APC carried through the boundary. Falling beyond the bottom of the level now counts as death. F9 remains available after death. F5 cannot overwrite a save while dead.
+
+The weapon list is local to the current map. The save format records the existing ammunition and health fields. It does not serialize the list of collected weapons. Firearms still share an ammunition pool.

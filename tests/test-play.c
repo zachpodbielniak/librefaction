@@ -549,9 +549,9 @@ test_save_and_vehicle(void)
 
 		lfx_session_set_look(session, 0.0f, 0.0f);
 		lfx_session_get_feet(session, &vx, &vy, &vz);
-		lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, TRUE, 1.0f / 60.0f);
+		lfx_session_enter_vehicle(session);
 		g_assert_true(lfx_session_in_vehicle(session));
-		g_assert_cmpstr(lfx_session_get_shot(session), ==, "in vehicle");
+		/* Explicit placement exercises driving without a nearby vehicle. */
 		lfx_session_tick(session, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE, 1.0f);
 		lfx_session_get_feet(session, &x, &y, &z);
 		dx = x - vx;
@@ -610,7 +610,7 @@ test_use_finishes_exit(void)
 	lfx_session_tick(session, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
 	g_assert_cmpstr(lfx_session_get_shot(session), ==, "need a vehicle");
 
-	lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, TRUE, 1.0f / 60.0f);
+	lfx_session_enter_vehicle(session);
 	g_assert_true(lfx_session_in_vehicle(session));
 	lfx_session_tick(session, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
 	g_assert_cmpstr(lfx_session_get_shot(session), ==, "next level");
@@ -1160,9 +1160,10 @@ test_frame_wires_keys(void)
 	lfx_session_get_feet(loaded, &x, &y, &z);
 	lfx_session_set_wish(menu, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, TRUE, FALSE, FALSE);
 	stepped = lfx_session_frame_loaded(menu, 1.0f);
-	g_assert_true(lfx_session_in_vehicle(loaded));
+	g_assert_false(lfx_session_in_vehicle(loaded));
+	g_assert_cmpstr(lfx_session_get_shot(loaded), ==, "no vehicle nearby");
 	lfx_session_get_feet(loaded, &x1, &y1, &z1);
-	g_assert_cmpfloat((x1 - x) * (x1 - x) + (z1 - z) * (z1 - z), >, 16.0f);
+	g_assert_cmpfloat((x1 - x) * (x1 - x) + (z1 - z) * (z1 - z), <, 1.0f);
 
 	path = g_build_filename(g_get_tmp_dir(), "librefaction-frame-save.txt", NULL);
 	remove(path);
@@ -1231,9 +1232,10 @@ test_keys_drive_frame(void)
 	g_assert_true(lfx_session_frame_loaded(menu, 1.0f) == loaded);
 	lfx_session_hold_key(GRL_KEY_V, FALSE);
 	lfx_session_hold_key(GRL_KEY_W, FALSE);
-	g_assert_true(lfx_session_in_vehicle(loaded));
+	g_assert_false(lfx_session_in_vehicle(loaded));
+	g_assert_cmpstr(lfx_session_get_shot(loaded), ==, "no vehicle nearby");
 	lfx_session_get_feet(loaded, &x1, &y, &z1);
-	g_assert_cmpfloat((x1 - x) * (x1 - x) + (z1 - z) * (z1 - z), >, 16.0f);
+	g_assert_cmpfloat((x1 - x) * (x1 - x) + (z1 - z) * (z1 - z), <, 1.0f);
 	g_assert_true(lfx_session_frame_loaded(menu, 1.0f / 60.0f) == loaded);
 
 	path = g_build_filename(g_get_tmp_dir(), "librefaction-key-save.txt", NULL);
@@ -1537,6 +1539,25 @@ test_pickup_and_credits(void)
 	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Shotgun");
 	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, ammo + 12);
 
+	/* Switch back without spending a reload. Holding Q cycles once.
+	 * A held shotgun trigger also consumes only one round. */
+	lfx_session_hold_key(GRL_KEY_ONE, TRUE);
+	lfx_session_frame_loaded(menu, 1.0f / 60);
+	lfx_session_hold_key(GRL_KEY_ONE, FALSE);
+	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Assault Rifle");
+	lfx_session_hold_key(GRL_KEY_Q, TRUE);
+	lfx_session_frame_loaded(menu, 1.0f / 60);
+	lfx_session_frame_loaded(menu, 1.0f / 60);
+	lfx_session_hold_key(GRL_KEY_Q, FALSE);
+	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Shotgun");
+	ammo = lfx_session_get_ammo(loaded);
+	lfx_session_hold_mouse(GRL_MOUSE_BUTTON_LEFT, TRUE);
+	lfx_session_frame_loaded(menu, 1.0f / 60);
+	lfx_session_frame_loaded(menu, 1.0f / 60);
+	lfx_session_hold_mouse(GRL_MOUSE_BUTTON_LEFT, FALSE);
+	lfx_session_frame_loaded(menu, 1.0f / 60);
+	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, ammo - 1);
+
 	lfx_level_add_item(level, "Remote Charges", x, y + 0.9f, z, 3);
 	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
 	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Remote Charges");
@@ -1632,6 +1653,14 @@ test_rifle_reload(void)
 		lfx_session_frame_loaded(session, 1.0f / 60.0f);
 	}
 	g_assert_cmpint(lfx_session_get_ammo(session), ==, 42);
+	/* Repeated wishes must observe the same ten-round-per-second
+	 * cadence as a held mouse button, even without a desktop. */
+	for (i = 0; i < 60; i++) {
+		lfx_session_set_wish(session, LFX_MOVE_NONE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE);
+		lfx_session_frame_loaded(session, 1.0f / 60);
+	}
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 32);
+	lfx_session_frame_loaded(session, 1.0f / 60);
 	blob = lfx_session_save(session, "room");
 	g_assert_nonnull(strstr(blob, "reserve 188\n"));
 	g_assert_true(lfx_session_load_save(session, "lfx-save 1\nlevel room\nfeet 0 0 0\nhealth 100\nammo 0\nreserve 3\n", NULL, &error));

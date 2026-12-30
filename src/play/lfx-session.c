@@ -103,8 +103,21 @@ extern LfxGlEnum glCheckFramebufferStatus(LfxGlEnum target);
 #define MAX_WIDTH (3840)
 #define MAX_HEIGHT (2160)
 
+/* A retry rebuilds the level from disk. Keep only what crossed the
+ * boundary, including the alternate entrance and mounted equipment. */
+typedef struct {
+	gfloat feet[3];
+	gfloat yaw, pitch;
+	gboolean grounded;
+	gboolean flying, apc;
+	gfloat hull, max_hull;
+	gint cannon_ammo, rockets;
+	GHashTable *goals;
+} LfxEntry;
+
 struct _LfxSession {
 	GObject                 parent_instance;
+	LfxEntry                entry;
 	LfxInstall             *install;
 	LfxInstall             *campaign;
 	LfxShell               *shell;
@@ -133,8 +146,10 @@ struct _LfxSession {
 	gboolean                walking;
 	gboolean                menu_play;
 	gint                    rockets;
-	gint                    weapon;
-	gchar                  *weapon_name;
+	GPtrArray              *inventory;
+	guint                   weapon;
+	const gchar            *weapon_name;
+	gboolean                cycle_latch;
 	gboolean                credits;
 	gboolean                dead;
 	gboolean                in_vehicle;
@@ -170,6 +185,7 @@ struct _LfxSession {
 	gboolean                wish_load;
 	gboolean                wish_jump;
 	gboolean                jump_latch;
+	gboolean                fire_latch;
 	gfloat                  vy;
 	gboolean                grounded;
 	gboolean                climbing;
@@ -219,6 +235,7 @@ lfx_session_dispose(GObject *object)
 	g_clear_object(&self->shell);
 	g_clear_object(&self->install);
 	g_clear_object(&self->campaign);
+	g_clear_pointer(&self->entry.goals, g_hash_table_unref);
 	g_clear_pointer(&self->goals, g_hash_table_unref);
 	g_clear_object(&self->level);
 	G_OBJECT_CLASS(lfx_session_parent_class)->dispose(object);
@@ -231,7 +248,7 @@ lfx_session_finalize(GObject *object)
 
 	self = LFX_SESSION(object);
 	g_free(self->shot);
-	g_free(self->weapon_name);
+	g_clear_pointer(&self->inventory, g_ptr_array_unref);
 	g_free(self->save_path);
 	g_free(self->screenshot);
 	if (self->holes != NULL) {
@@ -248,6 +265,40 @@ lfx_session_class_init(LfxSessionClass *klass)
 {
 	G_OBJECT_CLASS(klass)->dispose = lfx_session_dispose;
 	G_OBJECT_CLASS(klass)->finalize = lfx_session_finalize;
+}
+
+/* Keep one owned name per pickup class. The HUD, renderer and
+ * hitscan all borrow the selected inventory entry. */
+static void
+select_weapon(
+	LfxSession *self,
+	guint       index
+){
+	if (self->weapon_name && self->weapon == index) {
+		return;
+	}
+	self->weapon = index;
+	self->weapon_name = g_ptr_array_index(self->inventory, index);
+	self->shot_time = 0.0f;
+	self->repeat_wait = 0.0f;
+}
+
+static void
+equip_pickup(
+	LfxSession  *self,
+	const gchar *name
+){
+	guint i;
+
+	for (i = 0; i < self->inventory->len; i++) {
+		if (g_ascii_strcasecmp(g_ptr_array_index(self->inventory, i), name) == 0) {
+			break;
+		}
+	}
+	if (i == self->inventory->len) {
+		g_ptr_array_add(self->inventory, g_strdup(name));
+	}
+	select_weapon(self, i);
 }
 
 static void
@@ -277,8 +328,8 @@ lfx_session_init(LfxSession *self)
 	self->reserve = 200;
 	self->reload_wait = 0.0f;
 	self->rockets = 4;
-	self->weapon = 0;
-	self->weapon_name = g_strdup("Assault Rifle");
+	self->inventory = g_ptr_array_new_with_free_func(g_free);
+	equip_pickup(self, "Assault Rifle");
 	self->credits = FALSE;
 	self->dead = FALSE;
 	self->in_vehicle = FALSE;
@@ -1124,7 +1175,16 @@ draw_view(
 		}
 	}
 	grl_draw_text(banner, 16, 16, 20, hud);
-	grl_draw_text("+", self->ran_width / 2 - 4, self->ran_height / 2 - 10, 20, hud);
+	if (self->dead) {
+		gint x, y;
+
+		x = MAX(16, self->ran_width / 2 - 150);
+		y = MAX(16, self->ran_height / 2 - 30);
+		grl_draw_text("You died", x, y, 30, hud);
+		grl_draw_text("Enter to retry    F9 to load", x, y + 40, 20, hud);
+	} else {
+		grl_draw_text("+", self->ran_width / 2 - 4, self->ran_height / 2 - 10, 20, hud);
+	}
 }
 
 static void
@@ -1249,6 +1309,34 @@ hold_mouse(
 	PlayAutomationEvent(event);
 }
 
+/* Snapshot goal names separately so switches hit after entry can
+ * be rolled back without discarding earlier campaign decisions. */
+static void
+remember_entry(LfxSession *self)
+{
+	LfxEntry *entry;
+	GHashTableIter iter;
+	gpointer key;
+
+	entry = &self->entry;
+	memcpy(entry->feet, self->feet, sizeof(entry->feet));
+	entry->yaw = self->yaw;
+	entry->pitch = self->pitch;
+	entry->grounded = self->grounded;
+	entry->flying = self->flying;
+	entry->apc = self->driving && self->apc;
+	entry->hull = self->hull;
+	entry->max_hull = self->max_hull;
+	entry->cannon_ammo = self->cannon_ammo;
+	entry->rockets = self->rockets;
+	g_clear_pointer(&entry->goals, g_hash_table_unref);
+	entry->goals = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	g_hash_table_iter_init(&iter, self->goals);
+	while (g_hash_table_iter_next(&iter, &key, NULL)) {
+		g_hash_table_add(entry->goals, g_strdup(key));
+	}
+}
+
 gboolean
 lfx_session_prepare(
 	LfxSession *self,
@@ -1328,6 +1416,7 @@ lfx_session_prepare(
 		}
 		(void)fy;
 	}
+	remember_entry(self);
 	return TRUE;
 }
 
@@ -2042,8 +2131,8 @@ step_done:
 		 */
 		if (self->level != NULL
 			&& moved.position[1] < lfx_level_floor_min(self->level) - 20.0f) {
-			self->vy = 0.0f;
-			self->grounded = TRUE;
+			/* Freezing on an imaginary floor leaves no route back. */
+			lfx_session_set_health(self, 0.0f);
 			return;
 		}
 
@@ -2399,8 +2488,13 @@ lfx_session_use_door(
 	return TRUE;
 }
 
-void
-lfx_session_enter_vehicle(LfxSession *self)
+/* The public placement API can mount an externally supplied vehicle.
+ * A key press must instead find a living vehicle in boarding range. */
+static void
+mount_vehicle(
+	LfxSession *self,
+	gboolean    require_actor
+)
 {
 	guint i;
 
@@ -2440,6 +2534,9 @@ lfx_session_enter_vehicle(LfxSession *self)
 			break;
 		}
 	}
+	if (require_actor && !self->driving && !self->flying) {
+		return;
+	}
 	self->in_vehicle = TRUE;
 	/*
 	 * Mount where the capsule is now.  A caller that stood the
@@ -2449,6 +2546,12 @@ lfx_session_enter_vehicle(LfxSession *self)
 	self->vehicle[0] = self->feet[0];
 	self->vehicle[1] = self->feet[1];
 	self->vehicle[2] = self->feet[2];
+}
+
+void
+lfx_session_enter_vehicle(LfxSession *self)
+{
+	mount_vehicle(self, FALSE);
 }
 
 void
@@ -2630,6 +2733,9 @@ swap_level(
 	g_set_object(&self->level, loaded);
 	self->exit_delay = 0.0f;
 	self->train_event = -1;
+	self->shot_time = 0.0f;
+	self->repeat_wait = 0.0f;
+	self->cannon_wait = 0.0f;
 	self->vy = 0.0f;
 	self->climbing = FALSE;
 	self->grounded = TRUE;
@@ -2646,9 +2752,8 @@ swap_level(
 	self->ammo = 30;
 	self->reserve = 200;
 	self->reload_wait = 0.0f;
-	self->weapon = 0;
-	g_free(self->weapon_name);
-	self->weapon_name = g_strdup("Assault Rifle");
+	select_weapon(self, 0);
+	g_ptr_array_set_size(self->inventory, 1);
 	self->in_vehicle = FALSE;
 	self->flying = FALSE;
 	self->driving = FALSE;
@@ -2800,6 +2905,49 @@ apply_keys(
 	}
 }
 
+/* Reload before changing any live state. swap_level prepares a new
+ * default entry, so retain the previous entry until restoration ends. */
+static void
+retry_entry(LfxSession *self)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GHashTable) goals = NULL;
+	LfxInstall *install;
+	const gchar *name;
+	LfxEntry entry;
+
+	install = self->campaign ? self->campaign : self->install;
+	if (!install || !self->level || !self->entry.goals) {
+		return;
+	}
+	name = lfx_level_get_file_name(self->level);
+	entry = self->entry;
+	goals = g_hash_table_ref(entry.goals);
+	if (!name || !lfx_session_load_level(self, install, name, &error)) {
+		g_printerr("Cannot retry level (%s)\n", error ? error->message : "missing file name");
+		return;
+	}
+	g_hash_table_unref(self->goals);
+	self->goals = g_steal_pointer(&goals);
+	memcpy(self->feet, entry.feet, sizeof(self->feet));
+	lfx_session_set_look(self, entry.yaw, entry.pitch);
+	self->grounded = entry.grounded;
+	self->rockets = entry.rockets;
+	if (entry.flying || entry.apc) {
+		self->in_vehicle = TRUE;
+		self->flying = entry.flying;
+		self->driving = entry.apc;
+		self->apc = entry.apc;
+		self->ground_index = G_MAXUINT;
+		self->hull = entry.hull;
+		self->max_hull = entry.max_hull;
+		self->cannon_ammo = entry.cannon_ammo;
+		memcpy(self->vehicle, self->feet, sizeof(self->vehicle));
+		rebind_body(self);
+	}
+	remember_entry(self);
+}
+
 static void
 step_play(
 	LfxSession *self,
@@ -2820,6 +2968,13 @@ step_play(
 	 * F9 were unbound.  The wish only fills a key the array does
 	 * not already hold.
 	 */
+	if (!self->dead && !self->in_vehicle && self->reload_wait <= 0.0f) {
+		if (grl_input_is_key_down(GRL_KEY_ONE)) {
+			select_weapon(self, 0);
+		} else if (edge_down(grl_input_is_key_down(GRL_KEY_Q), &self->cycle_latch)) {
+			select_weapon(self, self->weapon ? self->weapon - 1 : self->inventory->len - 1);
+		}
+	}
 	move = keys_to_move();
 	jump = edge_down(keys_to_jump() || self->wish_jump, &self->jump_latch);
 	/* Flight thrust and the mounted gun accept held controls. */
@@ -2829,13 +2984,14 @@ step_play(
 	}
 	/* Each new press fires immediately. Holding the rifle repeats
 	 * at a fixed interval independent of the display refresh rate. */
-	fire = grl_input_is_mouse_button_pressed(GRL_MOUSE_BUTTON_LEFT) || self->wish_fire;
+	fire = edge_down(grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_LEFT) || self->wish_fire,
+		&self->fire_latch);
 	self->repeat_wait = MAX(0.0f, self->repeat_wait - dt);
-	if (grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_LEFT)) {
+	if (self->fire_latch) {
 		if (self->flying || self->driving) {
 			fire = TRUE;
 		} else if (g_strcmp0(self->weapon_name, "Assault Rifle") == 0) {
-			fire = self->wish_fire || self->repeat_wait <= 0.0001f;
+			fire = fire || self->repeat_wait <= 0.0001f;
 			if (fire) {
 				self->repeat_wait = 0.1f;
 			}
@@ -2878,6 +3034,14 @@ step_play(
 	self->wish_jump = FALSE;
 	if (jump) {
 		move |= LFX_MOVE_JUMP;
+	}
+	if (self->dead) {
+		/* Never overwrite a usable save with a dead player. */
+		if (!load && grl_input_is_key_pressed(GRL_KEY_ENTER)) {
+			retry_entry(self);
+			return;
+		}
+		save = FALSE;
 	}
 	apply_keys(self, move, fire, use, blast, vehicle, save, load, dt);
 }
@@ -3131,9 +3295,7 @@ apply_pickup(LfxSession *self)
 	}
 	if (kind_is_rocket(kind)) {
 		self->rockets += count;
-		g_free(self->weapon_name);
-		self->weapon_name = g_strdup(kind);
-		self->weapon = 2;
+		equip_pickup(self, kind);
 		if (!shot_is_action(self)) {
 			note_shot(self, "pickup");
 		}
@@ -3142,9 +3304,7 @@ apply_pickup(LfxSession *self)
 	/* Ammo, keys and equipment do not replace the held model. */
 	kind = lfx_level_item_weapon(self->level, index);
 	if (kind) {
-		g_free(self->weapon_name);
-		self->weapon_name = g_strdup(kind);
-		self->weapon = 1;
+		equip_pickup(self, kind);
 	}
 	self->ammo += count;
 	if (!shot_is_action(self)) {
@@ -3682,6 +3842,7 @@ fire_exit(
 						lfx_session_set_look(self, yaw, pitch);
 						self->grounded = FALSE;
 					}
+					remember_entry(self);
 					note_shot(self, "next level");
 					return TRUE;
 				}
@@ -4230,8 +4391,8 @@ lfx_session_tick(
 		rebind_body(self);
 		note_shot(self, "on foot");
 	} else if (vehicle && !self->in_vehicle) {
-		lfx_session_enter_vehicle(self);
-		note_shot(self, "in vehicle");
+		mount_vehicle(self, TRUE);
+		note_shot(self, self->in_vehicle ? "in vehicle" : "no vehicle nearby");
 	}
 	/*
 	 * Use on the same step as enter still finishes an exit.  The
@@ -4297,9 +4458,7 @@ lfx_session_tick(
 			rounds = CLAMP(42 - self->ammo, 0, self->reserve);
 			self->ammo += rounds;
 			self->reserve -= rounds;
-			g_free(self->weapon_name);
-			self->weapon_name = g_strdup("Assault Rifle");
-			self->weapon = 1;
+			select_weapon(self, 0);
 		}
 	}
 	if (fire && self->reload_wait <= 0.0f) {

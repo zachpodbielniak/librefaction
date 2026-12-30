@@ -401,6 +401,7 @@ typedef struct {
 	gfloat yaw;
 	gfloat phase;
 	gfloat flinch;
+	gfloat death_duration;
 	gfloat attack;
 	gboolean moving;
 	gboolean human;
@@ -3957,6 +3958,8 @@ lfx_level_hostile_life(
 	return actor->life;
 }
 
+static gfloat death_duration(LfxLevel *self, const gchar *klass);
+
 gfloat
 lfx_level_damage_hostile(
 	LfxLevel *self,
@@ -3981,18 +3984,22 @@ lfx_level_damage_hostile(
 		actor->dead = FALSE;
 		return actor->life;
 	}
-	if (actor->hidden) {
+	if (actor->hidden || actor->dead) {
 		return actor->life;
 	}
-	if (amount > 0.0f && !actor->dead) {
+	if (amount > 0.0f) {
 		actor->alert = TRUE;
 		actor->engaged = TRUE;
 		actor->flinch = 0.24f;
 	}
 	actor->life -= amount;
 	if (actor->life <= 0.0f) {
+		/* Stop targeting immediately. The mesh gets one last clip,
+		 * timed independently of its previous stance. */
 		actor->life = 0.0f;
 		actor->dead = TRUE;
+		actor->phase = 0.0f;
+		actor->death_duration = death_duration(self, actor->klass);
 	}
 	return actor->life;
 }
@@ -9728,10 +9735,24 @@ lfx_level_draw_nearby(
 		a = positions + i * 3;
 		b = positions + (i + 1) * 3;
 		c = positions + (i + 2) * 3;
-		close = FALSE;
-		close = close || ((a[0] - x) * (a[0] - x) + (a[1] - y) * (a[1] - y) + (a[2] - z) * (a[2] - z)) <= radius2;
-		close = close || ((b[0] - x) * (b[0] - x) + (b[1] - y) * (b[1] - y) + (b[2] - z) * (b[2] - z)) <= radius2;
-		close = close || ((c[0] - x) * (c[0] - x) + (c[1] - y) * (c[1] - y) + (c[2] - z) * (c[2] - z)) <= radius2;
+		/* A wall or floor can span the eye with every corner outside
+		 * the draw radius. Reject only boxes disjoint from the sphere. */
+		{
+			gfloat distance2;
+			guint axis;
+			const gfloat eye[3] = { x, y, z };
+
+			distance2 = 0.0f;
+			for (axis = 0; axis < 3; axis++) {
+				gfloat lo, hi, delta;
+
+				lo = MIN(a[axis], MIN(b[axis], c[axis]));
+				hi = MAX(a[axis], MAX(b[axis], c[axis]));
+				delta = eye[axis] - CLAMP(eye[axis], lo, hi);
+				distance2 += delta * delta;
+			}
+			close = distance2 <= radius2;
+		}
 		if (!close) {
 			continue;
 		}
@@ -10845,6 +10866,36 @@ model_pose(
 	return FALSE;
 }
 
+/* Read the duration only on the transition to dead. Actors already
+ * dead at load have no transition and cannot replay a death clip. */
+static gfloat
+death_duration(
+	LfxLevel    *self,
+	const gchar *klass
+){
+	LfxMotionSet *set;
+	const gchar *name;
+	const guint8 *data;
+	gsize length;
+	guint start, end;
+
+	set = motion_set_find(self->characters, klass);
+	if (!set) {
+		return 0.0f;
+	}
+	name = g_hash_table_lookup(set->clips, "death_generic");
+	if (!name) {
+		return 0.0f;
+	}
+	data = lfx_level_resolve_member(self, "motions.vpp", name, &length);
+	if (!data || length < 24 || memcmp(data, "VMVF", 4)) {
+		return 0.0f;
+	}
+	start = mesh_u32(data + 16);
+	end = mesh_u32(data + 20);
+	return end > start ? (end - start) / 4800.0f : 0.0f;
+}
+
 gboolean
 lfx_level_draw_weapon(
 	LfxLevel    *self,
@@ -10924,7 +10975,7 @@ draw_placed(
 			LfxMotionSet *set;
 
 			actor = &g_array_index(self->actors, LfxActor, i);
-			if (actor->dead || actor->hidden) {
+			if (actor->hidden || (actor->dead && actor->phase >= actor->death_duration)) {
 				continue;
 			}
 			set = motion_set_find(self->characters, actor->klass);
@@ -10958,10 +11009,24 @@ draw_placed(
 				gfloat clock;
 				gfloat rotation[9] = { 0, 1, 0, 0, 0, 1, 1, 0, 0 };
 
-				action = actor->flinch > 0 ? "flinch_stand" : actor->moving ? "run"
-					: actor->attack > 0 ? "fire_stand" : "stand";
-				clock = actor->flinch > 0 ? 0.24f - actor->flinch : actor->phase;
-				animated = model_pose(self, set, bytes, size, action, "stand", clock, &pose);
+				clock = actor->phase;
+				if (actor->dead) {
+					action = "death_generic";
+				} else if (actor->flinch > 0) {
+					action = "flinch_stand";
+					clock = 0.24f - actor->flinch;
+				} else if (actor->moving) {
+					action = actor->attack > 0 ? "attack_run" : "run";
+				} else if (actor->attack > 0) {
+					action = "fire_stand";
+				} else {
+					action = actor->aim_time > 0 ? "attack_stand" : "stand";
+				}
+				animated = model_pose(self, set, bytes, size, action,
+					actor->dead ? action : "stand", clock, &pose);
+				if (actor->dead && !animated) {
+					continue;
+				}
 				rotation[3] = sinf(actor->yaw);
 				rotation[5] = cosf(actor->yaw);
 				rotation[6] = rotation[5];

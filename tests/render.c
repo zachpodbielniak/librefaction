@@ -84,22 +84,40 @@ test_models(void)
 	g_assert_cmpfloat(after, >, z + 1);
 	g_assert_cmpfloat(damage, >, 0);
 
-	lfx_level_place_hostile(level, 0, 0, -0.9f, 2);
-	lfx_level_step_hostiles(level, 0, -0.9f, 6, 0.2f, NULL);
-	lfx_level_draw_nearby(level, 0, 0, 0, 3);
+	/* Isolate the actor beyond the room bounds, including large
+	 * triangles that cross the origin with all vertices far away. */
+	rlPushMatrix();
+	rlTranslatef(-1000, 0, 0);
+	lfx_level_place_hostile(level, 0, 1000, -0.9f, 2);
+	lfx_level_step_hostiles(level, 1000, -0.9f, 6, 0.2f, NULL);
+	lfx_level_draw_nearby(level, 1000, 0, 0, 3);
 	idle = capture(&coverage);
 	g_assert_cmpuint(coverage, >, 5000);
 	g_assert_cmpuint(coverage, <, 200000);
 	lfx_level_damage_hostile(level, 0, 1);
-	lfx_level_step_hostiles(level, 0, -0.9f, 8, 0.1f, NULL);
-	lfx_level_draw_nearby(level, 0, 0, 0, 3);
+	lfx_level_step_hostiles(level, 1000, -0.9f, 8, 0.1f, NULL);
+	lfx_level_draw_nearby(level, 1000, 0, 0, 3);
 	moving = capture(&coverage);
 	g_assert_cmpuint(coverage, >, 5000);
 	g_assert_cmpuint(moving, !=, idle);
+	/* A lethal hit stops AI immediately, but its animation must
+	 * still draw once and must finish instead of looping. */
 	lfx_level_damage_hostile(level, 0, 10000);
-	lfx_level_draw_nearby(level, 0, 0, 0, 3);
+	g_assert_cmpfloat(lfx_level_hostile_life(level, 0), ==, 0);
+	lfx_level_step_hostiles(level, 1000, -0.9f, 6, 0.3f, NULL);
+	lfx_level_draw_nearby(level, 1000, 0, 0, 3);
+	g_assert_cmpuint(capture(&coverage), !=, moving);
+	g_assert_cmpuint(coverage, >, 1000);
+	lfx_level_step_hostiles(level, 1000, -0.9f, 6, 3.0f, NULL);
+	lfx_level_draw_nearby(level, 1000, 0, 0, 3);
 	capture(&coverage);
 	g_assert_cmpuint(coverage, ==, 0);
+	rlPopMatrix();
+
+	/* A nearby wall crosses this volume without a nearby corner. */
+	lfx_level_draw_nearby(level, 0, 0, 0, 3);
+	capture(&coverage);
+	g_assert_cmpuint(coverage, >, 1000);
 }
 
 /* A surfaceless EGL display never opens a desktop window. */
