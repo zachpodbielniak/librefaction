@@ -74,6 +74,10 @@ test_models(void)
 	/* A visible target ten metres down the corridor should prompt
 	 * pursuit, followed by incoming fire after the aim delay. */
 	lfx_level_hostile_position(level, 0, &x, &y, &z);
+	/* This instance used to hover almost half a metre above the ramp. */
+	g_assert_true(lfx_level_raycast(level, x, y + 0.45f, z, 0, -1, 0,
+		1.45f, NULL, &after, NULL, NULL));
+	g_assert_cmpfloat_with_epsilon(after, y, 0.001f);
 	for (i = 0; i < 40; i++) {
 		lfx_level_step_hostiles(level, x, y, z + 10, 1.0f / 60, &damage);
 		if (i == 0) {

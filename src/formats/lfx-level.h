@@ -520,7 +520,7 @@ lfx_level_add_item(
  * @radius: metres
  * @index: (out) (optional): the pickup that contains the point
  *
- * A taken pickup is not a hit.
+ * Taken pickups and pickups behind solid geometry are excluded.
  *
  * Returns: %TRUE when an untaken pickup is inside the radius
  */

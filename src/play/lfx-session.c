@@ -16,6 +16,7 @@
 
 #include "librefaction.h"
 #include "lfx-menu-layout.h"
+#include "formats/lfx-level-private.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -144,6 +145,7 @@ struct _LfxSession {
 	gfloat                  repeat_wait;
 	gfloat                  view_time;
 	gfloat                  shot_time;
+	gfloat                  hit_time;
 	gboolean                walking;
 	gboolean                menu_play;
 	gint                    rockets;
@@ -1118,6 +1120,26 @@ draw_view(
 		overlay = g_new0(guint8, pixels * 4);
 		composite_menu_art(self, overlay, self->ran_width, self->ran_height);
 		composite_hud_art(self, overlay, self->ran_width, self->ran_height);
+		/* Draw in the same overlay as the HUD so the weapon depth
+		 * buffer cannot hide the reticle. Red diagonals confirm damage. */
+		if (self->level && !self->dead && self->ran_width >= 32 && self->ran_height >= 32) {
+			gint x, y;
+
+			for (y = -12; y <= 12; y++) {
+				for (x = -12; x <= 12; x++) {
+					guint8 *pixel;
+					gint r;
+
+					r = MAX(ABS(x), ABS(y));
+					pixel = overlay + 4 * ((self->ran_height / 2 + y) * self->ran_width + self->ran_width / 2 + x);
+					if ((x == 0 || y == 0) && r >= 3 && r <= 8) {
+						memset(pixel, 255, 4);
+					} else if (self->hit_time > 0 && ABS(ABS(x) - ABS(y)) <= 1 && r >= 6) {
+						memcpy(pixel, "\xff\x55\x33\xff", 4);
+					}
+				}
+			}
+		}
 		tex_id = grl_rlgl_load_texture(
 			overlay,
 			self->ran_width,
@@ -1177,8 +1199,6 @@ draw_view(
 		y = MAX(16, self->ran_height / 2 - 30);
 		grl_draw_text("You died", x, y, 30, hud);
 		grl_draw_text("Enter to retry    F9 to load", x, y + 40, 20, hud);
-	} else {
-		grl_draw_text("+", self->ran_width / 2 - 4, self->ran_height / 2 - 10, 20, hud);
 	}
 }
 
@@ -2353,6 +2373,7 @@ lfx_session_fire(LfxSession *self)
 			}
 		}
 		lfx_level_damage_hostile(self->level, index, damage);
+		self->hit_time = 0.16f;
 	}
 	return TRUE;
 }
@@ -3260,19 +3281,15 @@ apply_pickup(LfxSession *self)
 	if (self->level == NULL || self->dead) {
 		return;
 	}
-	/*
-	 * A kit on a ledge beside the corridor is still the pickup the
-	 * player walks onto.  1.5 m missed L1S1's medkits, which sit a
-	 * few metres off the route corner.  4 m is a step aside, not a
-	 * room away.
-	 */
-	if (!lfx_level_item_at(
+	/* Reach from the torso; a kit stays available until needed. */
+	if (!lfx_level_find_pickup(
 		self->level,
 		self->feet[0],
 		self->feet[1] + 0.9f,
 		self->feet[2],
-		4.0f,
-		&index
+		1.65f,
+		&index,
+		self->health >= 100 ? kind_is_kit : NULL
 	)) {
 		return;
 	}
@@ -4365,6 +4382,7 @@ lfx_session_tick(
 	self->view_time += dt;
 	self->walking = (move & (LFX_MOVE_FORWARD | LFX_MOVE_BACK | LFX_MOVE_LEFT | LFX_MOVE_RIGHT)) != 0;
 	self->shot_time = MAX(0.0f, self->shot_time - dt);
+	self->hit_time = MAX(0.0f, self->hit_time - dt);
 	/* The player can leave the volume after starting a timed exit. */
 	if (self->exit_delay > 0.0f) {
 		self->exit_delay -= dt;
@@ -4988,10 +5006,12 @@ lfx_session_run(
 		 * session at the player start before the shot, or the frame
 		 * is the origin room.  The look stays the stored facing.
 		 */
-		if (play->level != NULL && play->body == NULL && frame == 0) {
+		if (play->level != NULL && frame == 0) {
 			const gchar *past;
 
-			lfx_session_prepare(play, NULL);
+			if (play->body == NULL) {
+				lfx_session_prepare(play, NULL);
+			}
 			/*
 			 * The face bitmaps were decoded when the install
 			 * was bound.  Upload them before the first present

@@ -1352,6 +1352,39 @@ test_training_actions(void)
 	);
 }
 
+/* Check the edges of the body independently of session aim assist. */
+static void
+test_body_and_pickups(void)
+{
+	g_autoptr(GByteArray) file = build_room();
+	g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, NULL);
+	g_autoptr(LfxSession) session = lfx_session_new(level);
+	gfloat x, y, z;
+	guint index;
+	gint ammo;
+
+	g_assert_true(lfx_session_prepare(session, NULL));
+	lfx_session_get_feet(session, &x, &y, &z);
+	lfx_level_add_hostile(level, x, y, z + 5, 50);
+	g_assert_true(lfx_level_nearest_hostile(level, x, y + 0.05f, z, 0, 0, 1, 4.8f, &index));
+	g_assert_false(lfx_level_nearest_hostile(level, x, y + 1, z, 0, 0, 1, 4, NULL));
+	g_assert_false(lfx_level_nearest_hostile(level, x + 0.6f, y + 1, z, 0, 0, 1, 6, NULL));
+	g_assert_true(lfx_level_nearest_hostile(level, x, y + 3, z + 5, 0, -1, 0, 2, NULL));
+	lfx_level_damage_hostile(level, index, 100);
+
+	/* A kit at full health must neither vanish nor mask a nearby box. */
+	ammo = lfx_session_get_ammo(session);
+	lfx_level_add_item(level, "Medical Kit", x, y + 0.9f, z, 25);
+	lfx_level_add_item(level, "ammo", x, y + 0.9f, z + 0.1f, 5);
+	lfx_session_tick(session, 0, FALSE, FALSE, FALSE, FALSE, 0.016f);
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, ammo + 5);
+	lfx_session_set_health(session, 50);
+	lfx_session_tick(session, 0, FALSE, FALSE, FALSE, FALSE, 0.016f);
+	g_assert_cmpfloat(lfx_session_get_health(session), ==, 75);
+	lfx_session_tick(session, 0, FALSE, FALSE, FALSE, FALSE, 0.016f);
+	g_assert_cmpfloat(lfx_session_get_health(session), ==, 75);
+}
+
 static void
 test_fight_to_death(void)
 {
@@ -1733,5 +1766,6 @@ main(
 	g_test_add_func("/play/frame-wires-keys", test_frame_wires_keys);
 	g_test_add_func("/play/keys-drive-frame", test_keys_drive_frame);
 	g_test_add_func("/play/pickup-and-credits", test_pickup_and_credits);
+	g_test_add_func("/play/body-and-pickups", test_body_and_pickups);
 	return g_test_run();
 }

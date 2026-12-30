@@ -23,6 +23,7 @@
  */
 
 #include "librefaction.h"
+#include "lfx-level-private.h"
 
 /*
  * rlSetTexture is the batch-shader bind.  It lives in rlgl.h, which
@@ -409,8 +410,10 @@ typedef struct {
 	gfloat aim_time;
 	gfloat last_seen[3];
 	gfloat search_time;
+	gfloat flee_time;
 	gboolean dead;
 	gchar *klass;
+	gchar *archetype;
 } LfxActor;
 
 /*
@@ -490,6 +493,7 @@ lfx_level_finalize(GObject *object)
 			LfxActor *actor;
 
 			actor = &g_array_index(self->actors, LfxActor, i);
+			g_free(actor->archetype);
 			g_free(actor->klass);
 		}
 		g_array_unref(self->actors);
@@ -1098,7 +1102,7 @@ parse_entity(
 	gsize     section_end
 ){
 	gint32 uid;
-	gchar *script_name;
+	g_autofree gchar *script_name = NULL;
 	gchar *class_name;
 	gfloat pos[3];
 	gfloat rotation[9];
@@ -1124,14 +1128,12 @@ parse_entity(
 	 */
 	for (i = 0; i < 3; i++) {
 		if (!read_f32(reader, &pos[i])) {
-			g_free(script_name);
 			return FALSE;
 		}
 	}
 	/* The hangar aircraft has an individual name after its transform.
 	 * The first identifier still records the vehicle type. */
 	fighter = g_ascii_strcasecmp(script_name, "Fighter01") == 0;
-	g_free(script_name);
 	for (i = 0; i < 9; i++) {
 		if (!read_f32(reader, &rotation[i])) {
 			return FALSE;
@@ -1237,6 +1239,7 @@ parse_entity(
 		actor.phase = (gfloat)(uid & 255) / 100.0f;
 		actor.dead = life <= 0.0f;
 		actor.klass = g_strdup(fighter ? "Fighter01" : class_name);
+		actor.archetype = g_steal_pointer(&script_name);
 		g_array_append_val(level->actors, actor);
 		}
 	}
@@ -3988,6 +3991,22 @@ lfx_level_damage_hostile(
 		return actor->life;
 	}
 	if (amount > 0.0f) {
+		/* Other visible bystanders break away from a nearby impact.
+		 * Keep the response local and leave scripted sleepers alone. */
+		guint i;
+
+		for (i = 0; i < self->actors->len; i++) {
+			LfxActor *other;
+
+			other = &g_array_index(self->actors, LfxActor, i);
+			if (other->human && other->friendliness > 0 && other->alert &&
+				!other->dead && !other->hidden &&
+				hypotf(other->x - actor->x, other->z - actor->z) < 10 &&
+				lfx_level_sight_clear(self, actor->x, actor->y + 1, actor->z,
+					other->x, other->y + 1, other->z)) {
+				other->flee_time = 2.0f;
+			}
+		}
 		actor->alert = TRUE;
 		actor->engaged = TRUE;
 		actor->flinch = 0.24f;
@@ -5619,6 +5638,12 @@ lfx_level_step_hostiles(
 		dy = py - actor->y;
 		dz = pz - actor->z;
 		dist = hypotf(dx, dz);
+		if (actor->flee_time > 0) {
+			actor->flee_time = MAX(0.0f, actor->flee_time - dt);
+			dx = -dx;
+			dz = -dz;
+			goto walk;
+		}
 		/* Nearby bystanders watch the player, but never attack. */
 		if (actor->friendliness > 0 || !actor->alert) {
 			if (actor->human && dist < 6.0f && lfx_level_sight_clear(self, actor->x,
@@ -5716,6 +5741,7 @@ lfx_level_step_hostiles(
 			dist = sqrtf(dx * dx + dz * dz);
 			dy = 0.0f;
 		}
+walk:
 		step = LFX_HOSTILE_SPEED * dt;
 		if (step > dist) {
 			step = dist;
@@ -5810,6 +5836,47 @@ lfx_level_nearest_hostile(
 		vx = actor->x - x;
 		vy = (actor->y + 1.0f) - y;
 		vz = actor->z - z;
+		/* Intersect the full height of the standing body. Clip the
+		 * horizontal chord against the vertical slab and the wall
+		 * distance, including vertical fire and point-blank shots. */
+		if (actor->human || !actor->klass) {
+			gfloat a, b, c, det, enter, leave;
+
+			a = dx * dx + dz * dz;
+			b = vx * dx + vz * dz;
+			c = vx * vx + vz * vz - 0.42f * 0.42f;
+			det = b * b - a * c;
+			if (det < 0 || (a < 1e-8f && c > 0)) {
+				continue;
+			}
+			enter = 0;
+			leave = best;
+			if (a >= 1e-8f) {
+				gfloat root;
+
+				root = sqrtf(det);
+				enter = MAX(enter, (b - root) / a);
+				leave = MIN(leave, (b + root) / a);
+			}
+			if (fabsf(dy) > 1e-6f) {
+				gfloat bottom, top;
+
+				bottom = (actor->y - y) / dy;
+				top = (actor->y + 1.9f - y) / dy;
+				enter = MAX(enter, MIN(bottom, top));
+				leave = MIN(leave, MAX(bottom, top));
+			} else if (y < actor->y || y > actor->y + 1.9f) {
+				continue;
+			}
+			if (enter <= leave && enter < best) {
+				found = TRUE;
+				best = enter;
+				if (index) {
+					*index = i;
+				}
+			}
+			continue;
+		}
 		along = vx * dx + vy * dy + vz * dz;
 		if (along < 0.2f || along > max_distance) {
 			continue;
@@ -5915,6 +5982,21 @@ lfx_level_item_at(
 	gfloat    radius,
 	guint    *index
 ){
+	return lfx_level_find_pickup(self, x, y, z, radius, index, NULL);
+}
+
+/* Filter before comparing distances so an unusable kit cannot mask
+ * ammunition at the same spot or on the other side of a wall. */
+gboolean
+lfx_level_find_pickup(
+	LfxLevel *self,
+	gfloat    x,
+	gfloat    y,
+	gfloat    z,
+	gfloat    radius,
+	guint    *index,
+	gboolean (*skip_kind)(const gchar *)
+){
 	guint i;
 	gfloat best;
 	gboolean found;
@@ -5933,14 +6015,15 @@ lfx_level_item_at(
 		gfloat dist;
 
 		item = &g_array_index(self->items, LfxItem, i);
-		if (item->taken) {
+		if (item->taken || (skip_kind && skip_kind(item->kind))) {
 			continue;
 		}
 		dx = item->x - x;
 		dy = item->y - y;
 		dz = item->z - z;
 		dist = dx * dx + dy * dy + dz * dz;
-		if (dist <= best) {
+		if (dist <= best && lfx_level_sight_clear(self,
+			x, y, z, item->x, item->y, item->z)) {
 			best = dist;
 			found = TRUE;
 			if (index != NULL) {
@@ -9045,9 +9128,29 @@ lfx_level_bind_install(
 
 		actor = &g_array_index(self->actors, LfxActor, i);
 		set = motion_set_find(self->characters, actor->klass);
+		/* A named instance can have a unique second identifier. Use
+		 * its type for both mesh and motion lookup in that case. */
+		if ((!set || !set->mesh) && actor->archetype) {
+			LfxMotionSet *type;
+
+			type = motion_set_find(self->characters, actor->archetype);
+			if (type && type->mesh) {
+				g_set_str(&actor->klass, actor->archetype);
+				set = type;
+			}
+		}
 		if (set && set->human && !actor->human) {
+			gfloat floor_y;
+
 			actor->human = TRUE;
 			actor->y -= 0.9f;
+			/* Placed pelvis heights vary, especially on ramps. Use the
+			 * same support ray as walking, even for stationary actors.
+			 * Bound the drop so we never snap to the next deck. */
+			if (lfx_level_raycast(self, actor->x, actor->y + 0.45f,
+				actor->z, 0, -1, 0, 1.45f, NULL, &floor_y, NULL, NULL)) {
+				actor->y = floor_y;
+			}
 		}
 	}
 	if (self->clutter != NULL && self->clutter->len > 0) {
@@ -11024,6 +11127,9 @@ draw_placed(
 				}
 				animated = model_pose(self, set, bytes, size, action,
 					actor->dead ? action : "stand", clock, &pose);
+				if (!animated && !actor->dead && actor->human) {
+					animated = model_pose(self, set, bytes, size, "attack_stand", "idle", clock, &pose);
+				}
 				if (actor->dead && !animated) {
 					continue;
 				}
