@@ -739,6 +739,9 @@ aim_at_enemy(LfxSession *session)
 				continue;
 			}
 		}
+		if (g_str_equal(lfx_level_get_file_name(level), "L15S1.rfl") && i == 0) {
+			continue;
+		}
 		if (g_str_equal(lfx_level_get_file_name(level), "L11S3.rfl") && i != 0) {
 			continue;
 		}
@@ -951,6 +954,21 @@ walk_to_exit(
 		&ey,
 		&ez
 	));
+	/* The parallel vehicle boundary starts before the foot door. */
+	if (g_str_equal(from, "L15S1.rfl") || g_str_equal(from, "L15S2.rfl")) {
+		guint i;
+
+		for (i = 0; i < lfx_level_get_n_triggers(level); i++) {
+			gfloat tx;
+			gfloat tz;
+
+			lfx_level_trigger_position(level, i, &tx, NULL, &tz, NULL);
+			if (lfx_level_trigger_needs_vehicle(level, i) && hypotf(tx - ex, tz - ez) < 3.0f) {
+				index = i;
+				break;
+			}
+		}
+	}
 	lfx_level_trigger_position(level, index, &ex, &ey, &ez, &radius);
 	reached = FALSE;
 	for (frames = 0; frames < 8000 && !reached; frames++) {
@@ -992,6 +1010,21 @@ walk_to_exit(
 				}
 				continue;
 			}
+		}
+		if (g_str_equal(from, "L15S2.rfl")) {
+			g_assert_true(lfx_session_in_vehicle(session));
+			g_assert_cmpstr(lfx_session_get_weapon(session), ==, "APC Minigun");
+			g_assert_cmpfloat(y, >, -56.0f);
+			if (z > 100.0f) {
+				g_assert_cmpint(lfx_session_get_ammo(session), <, 999);
+			}
+		}
+		if (g_str_equal(from, "L15S1.rfl") && !lfx_session_in_vehicle(session)
+			&& hypotf(x - 173.53f, z - 36.55f) < 2.0f) {
+			lfx_session_set_wish(menu, LFX_MOVE_NONE, FALSE, FALSE, FALSE, TRUE, FALSE, FALSE);
+			g_assert_true(lfx_session_frame_loaded(menu, 1.0f / 60.0f) == session);
+			g_assert_cmpstr(lfx_session_get_weapon(session), ==, "APC Minigun");
+			continue;
 		}
 		/* Line up beneath the small opening before looking up. */
 		if (catwalk && z < 67.6f && x < 79.33f && y < -3.5f
@@ -2439,6 +2472,24 @@ test_campaign_reached(void)
 			{ -29, -764 }, { -14, -764 }, { -5, -764 }, { -5, -737 }
 		};
 
+		/* Enter the garage, board the APC and drive out through the vehicle boundary. */
+		static const gfloat motor_pool[][2] = {
+			{ 224, 42 }, { 224, 17 }, { 193, 17 }, { 175, 17 }, { 173.5, 36.5 },
+			{ 173.5, 17 }, { 163, 17 }
+		};
+
+		/* Follow the canyon road and approach the final gate on the left. */
+		static const gfloat convoy[][2] = {
+			{ 149, 17 }, { 139, 16 }, { 114, 17 }, { 97, 22 }, { 87, 32 },
+			{ 85, 44 }, { 77, 57 }, { 69, 62 }, { 56, 64 }, { -52, 64 },
+			{ -66, 75 }, { -72, 91 }, { -66, 123 }, { -63, 138 }, { -74, 148 },
+			{ -98, 150 }, { -140, 150 }, { -210, 150 }, { -227, 136 }, { -236, 116 },
+			{ -231, 100 }, { -242, 78 }, { -260, 66 }, { -278, 67 }, { -302, 91 },
+			{ -305, 122 }, { -307, 159 }, { -315, 176 }, { -329, 191 }, { -346, 197 },
+			{ -365, 192 }, { -376, 178 }, { -380, 159 }, { -382, 132 }, { -382, 128 },
+			{ -380, 121 }
+		};
+
 		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
@@ -2490,10 +2541,12 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L14S1.rfl", "L14S2.rfl", rail_approach, G_N_ELEMENTS(rail_approach));
 		walk_to_exit(menu, names, "L14S2.rfl", "L14S3.rfl", station_entry, G_N_ELEMENTS(station_entry));
 		walk_to_exit(menu, names, "L14S3.rfl", "L15S1.rfl", NULL, 0);
+		walk_to_exit(menu, names, "L15S1.rfl", "L15S2.rfl", motor_pool, G_N_ELEMENTS(motor_pool));
+		walk_to_exit(menu, names, "L15S2.rfl", "L15S4.rfl", convoy, G_N_ELEMENTS(convoy));
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
 	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L15S1.rfl");
+	g_assert_cmpstr(file, ==, "L15S4.rfl");
 }
 
 static void

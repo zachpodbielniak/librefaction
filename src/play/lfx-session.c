@@ -131,9 +131,10 @@ struct _LfxSession {
 	gboolean                dead;
 	gboolean                in_vehicle;
 	gboolean                flying;
-	gboolean                jeep;
+	gboolean                driving;
+	gboolean                apc;
 	gboolean                parked;
-	guint                   jeep_index;
+	guint                   ground_index;
 	gfloat                  hull;
 	gfloat                  max_hull;
 	gint                    cannon_ammo;
@@ -191,7 +192,7 @@ rebind_body(LfxSession *self)
 	if (world == NULL) {
 		return;
 	}
-	self->body = lrg_character_controller_new(self->jeep ? 0.9f : CAPSULE_RADIUS, CAPSULE_HEIGHT);
+	self->body = lrg_character_controller_new(self->driving ? 0.9f : CAPSULE_RADIUS, CAPSULE_HEIGHT);
 	lrg_character_controller_set_step_height(self->body, STEP_HEIGHT);
 	lrg_character_controller_set_max_slope(self->body, MAX_SLOPE);
 	lrg_character_controller_set_world(self->body, world);
@@ -2036,22 +2037,22 @@ gfloat
 lfx_session_get_health(LfxSession *self)
 {
 	g_return_val_if_fail(LFX_IS_SESSION(self), 0.0f);
-	return (self->flying || self->jeep) ? 100.0f * self->hull / self->max_hull : self->health;
+	return (self->flying || self->driving) ? 100.0f * self->hull / self->max_hull : self->health;
 }
 
 gint
 lfx_session_get_ammo(LfxSession *self)
 {
 	g_return_val_if_fail(LFX_IS_SESSION(self), 0);
-	return (self->flying || self->jeep) ? self->cannon_ammo : self->ammo;
+	return (self->flying || self->driving) ? self->cannon_ammo : self->ammo;
 }
 
 const gchar *
 lfx_session_get_weapon(LfxSession *self)
 {
 	g_return_val_if_fail(LFX_IS_SESSION(self), NULL);
-	if (self->flying || self->jeep) {
-		return self->jeep ? "Jeep Gun" : "Fighter Minigun";
+	if (self->flying || self->driving) {
+		return self->apc ? "APC Minigun" : self->driving ? "Jeep Gun" : "Fighter Minigun";
 	}
 	return self->weapon_name != NULL ? self->weapon_name : "";
 }
@@ -2117,7 +2118,7 @@ lfx_session_damage(
 		scaled *= 1.5f;
 	}
 	/* The hull absorbs hits until the fighter is destroyed. */
-	if (self->flying || self->jeep) {
+	if (self->flying || self->driving) {
 		self->hull = MAX(0.0f, self->hull - scaled);
 		self->dead = self->hull <= 0.0f;
 		return;
@@ -2142,12 +2143,12 @@ lfx_session_fire(LfxSession *self)
 	if (self->dead || lfx_session_get_ammo(self) <= 0 || self->level == NULL) {
 		return FALSE;
 	}
-	if (self->flying || self->jeep) {
+	if (self->flying || self->driving) {
 		if (self->cannon_wait > 0.0f) {
 			return FALSE;
 		}
 		self->cannon_ammo--;
-		self->cannon_wait = self->jeep ? 0.12f : 0.05f;
+		self->cannon_wait = self->apc ? 0.08f : self->driving ? 0.12f : 0.05f;
 	} else {
 		self->ammo--;
 	}
@@ -2162,8 +2163,8 @@ lfx_session_fire(LfxSession *self)
 
 		damage = 25.0f;
 		range = FIRE_RANGE;
-		if (self->flying || self->jeep) {
-			damage = 100.0f;
+		if (self->flying || self->driving) {
+			damage = self->apc ? 150.0f : 100.0f;
 		} else if (self->weapon_name != NULL && g_ascii_strcasecmp(self->weapon_name, "Riot Stick") == 0) {
 			damage = 15.0f;
 			range = 2.5f;
@@ -2346,22 +2347,24 @@ lfx_session_enter_vehicle(LfxSession *self)
 		gfloat z;
 
 		if (lfx_level_actor_pose(self->level, i, &klass, &x, &y, &z)
-			&& (g_strcmp0(klass, "Fighter01") == 0 || g_strcmp0(klass, "Jeep01") == 0)
+			&& (g_strcmp0(klass, "Fighter01") == 0 || g_strcmp0(klass, "Jeep01") == 0
+				|| g_strcmp0(klass, "APC") == 0)
 			&& lfx_level_hostile_life(self->level, i) > 0.0f
 			&& hypotf(x - self->feet[0], z - self->feet[2]) < 3.0f
 			&& fabsf(y - self->feet[1]) < 3.0f) {
-			self->jeep = g_str_equal(klass, "Jeep01");
-			self->flying = !self->jeep;
-			if (self->jeep) {
+			self->apc = g_str_equal(klass, "APC");
+			self->driving = self->apc || g_str_equal(klass, "Jeep01");
+			self->flying = !self->driving;
+			if (self->driving) {
 				rebind_body(self);
-				if (self->parked && self->jeep_index == i) {
+				if (self->parked && self->ground_index == i) {
 					break;
 				}
-				self->jeep_index = i;
+				self->ground_index = i;
 			}
 			self->max_hull = lfx_level_hostile_life(self->level, i);
 			self->hull = self->max_hull;
-			self->cannon_ammo = self->jeep ? 999 : 900;
+			self->cannon_ammo = self->driving ? 999 : 900;
 			self->cannon_wait = 0.1f;
 			break;
 		}
@@ -2569,7 +2572,8 @@ swap_level(
 	self->weapon_name = g_strdup("Assault Rifle");
 	self->in_vehicle = FALSE;
 	self->flying = FALSE;
-	self->jeep = FALSE;
+	self->driving = FALSE;
+	self->apc = FALSE;
 	self->parked = FALSE;
 	self->credits = FALSE;
 	self->mantle_set = FALSE;
@@ -2743,7 +2747,7 @@ step_play(
 		self->feet[0], self->feet[1] + 0.8f, self->feet[2], NULL))) {
 		jump = TRUE;
 	}
-	fire = ((self->flying || self->jeep) ? grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_LEFT)
+	fire = ((self->flying || self->driving) ? grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_LEFT)
 		: grl_input_is_mouse_button_pressed(GRL_MOUSE_BUTTON_LEFT)) || self->wish_fire;
 	use = edge_down(
 		grl_input_is_key_down(GRL_KEY_E)
@@ -3591,6 +3595,7 @@ fire_exit(
 				g_autoptr(LfxLevel) named = NULL;
 				gboolean shared;
 				gboolean flying;
+				gboolean carry_apc;
 				gfloat feet[3];
 				gfloat yaw;
 				gfloat pitch;
@@ -3613,11 +3618,23 @@ fire_exit(
 					continue;
 				}
 				flying = self->flying;
+				carry_apc = self->driving && self->apc
+					&& lfx_level_trigger_needs_vehicle(self->level, index);
 				shared = self->train_event < 0 && shared_entry(self, index,
 					lfx_level_trigger_link_at(self->level, index, nth), named, feet);
 				yaw = self->yaw;
 				pitch = self->pitch;
 				if (swap_level(self, named, NULL)) {
+					/* Keep the hull and magazine across vehicle exits.
+					 * Actor indices are local to the previous file. */
+					if (carry_apc) {
+						self->in_vehicle = TRUE;
+						self->driving = TRUE;
+						self->apc = TRUE;
+						self->ground_index = G_MAXUINT;
+						memcpy(self->vehicle, self->feet, sizeof(self->feet));
+						rebind_body(self);
+					}
 					if (shared) {
 						memcpy(self->feet, feet, sizeof(feet));
 						if (flying) {
@@ -4251,9 +4268,16 @@ lfx_session_tick(
 			return;
 		}
 	}
-	if (vehicle && self->jeep) {
+	if (vehicle && self->parked && self->apc && !self->in_vehicle
+		&& hypotf(self->feet[0] - self->vehicle[0], self->feet[2] - self->vehicle[2]) < 3.0f
+		&& fabsf(self->feet[1] - self->vehicle[1]) < 3.0f) {
+		self->in_vehicle = TRUE;
+		self->driving = TRUE;
+		self->parked = FALSE;
+		rebind_body(self);
+	} else if (vehicle && self->driving) {
 		self->in_vehicle = FALSE;
-		self->jeep = FALSE;
+		self->driving = FALSE;
 		self->parked = TRUE;
 		rebind_body(self);
 		note_shot(self, "on foot");
@@ -4265,7 +4289,7 @@ lfx_session_tick(
 	 * Use on the same step as enter still finishes an exit.  The
 	 * vehicle note is replaced when the exit loads.
 	 */
-	if (self->jeep) {
+	if (self->driving) {
 		gfloat motion[3];
 		gfloat distance;
 		LrgCharacterMove moved;
@@ -4283,7 +4307,7 @@ lfx_session_tick(
 			if (moved.grounded) {
 				self->vy = 0.0f;
 			}
-			lfx_level_place_hostile(self->level, self->jeep_index,
+			lfx_level_place_hostile(self->level, self->ground_index,
 				self->feet[0], self->feet[1], self->feet[2]);
 		}
 		self->cannon_wait = MAX(0.0f, self->cannon_wait - dt);

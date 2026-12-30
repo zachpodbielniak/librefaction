@@ -5492,6 +5492,7 @@ lfx_level_step_hostiles(
 		 * enemy.
 		 */
 		if (actor->dead || actor->friendliness > 0 || actor->life <= 0.0f || !actor->alert
+			|| g_strcmp0(actor->klass, "APC") == 0
 			|| g_strcmp0(actor->klass, "fish") == 0) {
 			continue;
 		}
