@@ -6295,6 +6295,15 @@ lfx_level_exit_event(
 		return -1;
 	}
 	event = &g_array_index(self->events, LfxEvent, index);
+	/* A particle switch can start the exit timer. Follow just the
+	 * stored timer link, never an arbitrary chain of effects. */
+	if (g_strcmp0(event->kind, "Particle_State") == 0 && event->link >= 0) {
+		target = lfx_level_event_for_uid(self, event->link);
+		if (target < 0 || g_strcmp0(lfx_level_event_kind(self, target), "Delay") != 0) {
+			return index;
+		}
+		event = &g_array_index(self->events, LfxEvent, target);
+	}
 	/* Resolve a timer and at most one camera sequence. Never follow
 	 * arbitrary links, which can cycle or refer to world objects. */
 	if (event->link < 0 || (g_strcmp0(event->kind, "Delay") != 0

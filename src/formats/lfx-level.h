@@ -892,7 +892,7 @@ lfx_level_trigger_is_automatic(
  * @uid: event identifier linked by a trigger
  * @delay: (out) (optional): seconds before the load takes effect
  *
- * Resolve direct loads and timed camera or Delay links. Other events retain
+ * Resolve direct loads, particle timers and timed camera or Delay links. Other events retain
  * their own identity so ordinary switches and objectives still fire.
  *
  * Returns: resolved event index or -1 for an unknown identifier

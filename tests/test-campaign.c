@@ -1072,6 +1072,12 @@ walk_to_exit(
 				continue;
 			}
 		}
+		if (g_str_equal(from, "L17S3.rfl") && y > -6.4f
+			&& lfx_level_climb_axis(level, x, y + 0.9f, z, NULL, NULL, NULL)) {
+			lfx_session_set_look(session, 0.0f, -1.0f);
+			control_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE);
+			continue;
+		}
 		/* Line up beneath the small opening before looking up. */
 		if (catwalk && z < 67.6f && x < 79.33f && y < -3.5f
 			&& lfx_level_climb_axis(level, x, y + 0.9f, z, NULL, NULL, NULL)) {
@@ -1103,6 +1109,7 @@ walk_to_exit(
 		}
 		/* Walk beyond the first of the paired door leaves at the lab. */
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == index
+			&& (!g_str_equal(from, "L17S4.rfl") || lfx_level_trigger_armed(level, index))
 			&& lfx_level_train_stop(level) < 0
 			&& (!(catwalk || g_str_equal(from, "L8S4.rfl") || g_str_equal(from, "L11S1.rfl"))
 				|| hypotf(x - ex, z - ez) < 1.5f)) {
@@ -1215,6 +1222,11 @@ walk_to_exit(
 		}
 		if (g_str_equal(from, "L17S2.rfl") && frames % 30 == 0
 			&& lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door >= 35) {
+			use = TRUE;
+		}
+		if (g_str_equal(from, "L17S3.rfl") && frames % 30 == 0
+			&& lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door)
+			&& (door == 31 || door == 22 || door == 32)) {
 			use = TRUE;
 		}
 		/* Call the car from its boarding apron. */
@@ -2577,6 +2589,16 @@ test_campaign_reached(void)
 			{ -26, 0 }, { -32, 0.5 }, { -34, 0.5 }, { -31, 0 }, { -25, 0 }
 		};
 
+		/* Descend the centre shaft and cross the two lower doors to the pod. */
+		static const gfloat escape_pod[][2] = {
+			{ 1.5, 0 }, { 0, -4 }, { 0, -12 }, { 0, -16 }, { -7, -17 }
+		};
+
+		/* Leave and re-enter the pod boundary before using it. */
+		static const gfloat pod_hatch[][2] = {
+			{ 0, -17 }
+		};
+
 		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
@@ -2634,10 +2656,12 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L17S1.rfl", "L17S2.rfl", station_ladder, G_N_ELEMENTS(station_ladder));
 		walk_to_exit(menu, names, "L17S2.rfl", "L17S1.rfl", station_switch, G_N_ELEMENTS(station_switch));
 		walk_to_exit(menu, names, "L17S1.rfl", "L17S3.rfl", station_return_path, G_N_ELEMENTS(station_return_path));
+		walk_to_exit(menu, names, "L17S3.rfl", "L17S4.rfl", escape_pod, G_N_ELEMENTS(escape_pod));
+		walk_to_exit(menu, names, "L17S4.rfl", "L18S1.rfl", pod_hatch, G_N_ELEMENTS(pod_hatch));
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
 	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L17S3.rfl");
+	g_assert_cmpstr(file, ==, "L18S1.rfl");
 }
 
 static void
