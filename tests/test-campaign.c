@@ -745,22 +745,7 @@ aim_at_enemy(LfxSession *session)
 		if (lfx_level_hostile_life(level, i) <= 0.0f) {
 			continue;
 		}
-		if (g_str_equal(lfx_level_get_file_name(level), "L11S2.rfl")) {
-			const gchar *klass;
-
-			if ((z > -85.0f && lfx_session_get_ammo(session) <= 18)
-				|| !lfx_level_actor_pose(level, i, &klass, NULL, NULL, NULL)
-				|| (!g_str_has_prefix(klass, "guard") && !g_str_equal(klass, "elite"))) {
-				continue;
-			}
-		}
-		if (g_str_equal(lfx_level_get_file_name(level), "L18S1.rfl") && z < 154.0f) {
-			continue;
-		}
 		if (g_str_equal(lfx_level_get_file_name(level), "L15S1.rfl") && i == 0) {
-			continue;
-		}
-		if (g_str_equal(lfx_level_get_file_name(level), "L11S3.rfl") && i != 0) {
 			continue;
 		}
 		if (g_str_equal(lfx_level_get_file_name(level), "L12S1.rfl")
@@ -778,7 +763,10 @@ aim_at_enemy(LfxSession *session)
 			}
 		}
 		lfx_level_hostile_position(level, i, &hx, &hy, &hz);
-		hy += g_str_has_prefix(lfx_level_get_file_name(level), "L20") ? 1.6f : 1.0f;
+		hy += (g_str_has_prefix(lfx_level_get_file_name(level), "L20")
+			|| g_str_has_prefix(lfx_level_get_file_name(level), "L11")
+			|| g_str_equal(lfx_level_get_file_name(level), "L6S3.rfl")
+			|| g_str_equal(lfx_level_get_file_name(level), "L18S1.rfl")) ? 1.6f : 1.0f;
 		range = hypotf(hx - x, hz - z);
 		if (range > 40.0f || !lfx_level_sight_clear(level, x, y, z, hx, hy, hz)) {
 			continue;
@@ -875,6 +863,7 @@ walk_to_exit(
 	gboolean reached;
 	gfloat radius;
 	gboolean hangar;
+	gint jump_phase;
 	gboolean station;
 	gboolean lake;
 	gboolean pool;
@@ -958,6 +947,8 @@ walk_to_exit(
 		steps = G_N_ELEMENTS(surface);
 	}
 
+	/* Stagger jumps to clear the lip of each approach. */
+	jump_phase = route == shaft ? 15 : (g_str_equal(from, "L4S3.rfl") || g_str_equal(from, "L10S2.rfl")) ? 57 : 0;
 	g_test_message("crossing %s", from);
 	hangar = g_str_equal(from, "L7S2.rfl");
 	session = lfx_session_frame_loaded(menu, 1.0f / 60.0f);
@@ -1114,7 +1105,8 @@ walk_to_exit(
 			lfx_level_trigger_position(level, index, &ex, &ey, &ez, &radius);
 			continue;
 		}
-		if ((g_str_has_prefix(from, "L20") || g_str_equal(from, "L18S1.rfl"))
+		if ((g_str_has_prefix(from, "L20") || g_str_equal(from, "L18S1.rfl")
+			|| g_str_has_prefix(from, "L11") || g_str_equal(from, "L6S3.rfl"))
 			&& (frames == 0 || lfx_session_get_ammo(session) <= 0)) {
 			guint wait;
 
@@ -1210,8 +1202,8 @@ walk_to_exit(
 		lfx_session_set_look(session, yaw, station && corner == 5 && hypotf(dx, dz) < 0.2f ? -1.55f : 0.0f);
 		if (g_str_equal(from, "L11S3.rfl")) {
 			/* Fire through the observation pane, then track the boss
-			 * while crossing the ramp. Save ammunition on approach. */
-			fire = z < -140.5f && aim_at_enemy(session);
+			 * while crossing the ramp. */
+			fire = aim_at_enemy(session);
 			if (z < -137.0f && z > -141.0f && frames % 10 == 0
 				&& lfx_session_get_ammo(session) > 20) {
 				lfx_session_set_look(session, (gfloat)G_PI, -0.3f);
@@ -1283,7 +1275,7 @@ walk_to_exit(
 			if (frames % 60 == 4) {
 				move |= LFX_MOVE_JUMP;
 			}
-		} else if (!(station && corner == 5) && (route != shaft || corner < 6) && frames % 60 == 0) {
+		} else if (!(station && corner == 5) && (route != shaft || corner < 6) && frames % 60 == jump_phase) {
 			move |= LFX_MOVE_JUMP;
 		}
 		/* These call switches are separate from the moving door slabs. */
@@ -1937,7 +1929,7 @@ test_campaign_reached(void)
 			wz = corner < G_N_ELEMENTS(route) ? route[corner][1] : vz;
 			lfx_session_set_look(session, atan2f(wx - x, wz - z), 0.0f);
 			move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
-			if (frames % 60 == 0) {
+			if (frames % 60 == 25) {
 				move |= LFX_MOVE_JUMP;
 			}
 			use = lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door)
@@ -2336,7 +2328,7 @@ test_campaign_reached(void)
 		/* Take the shared entrance across the shaft to the far passage. */
 		static const gfloat junction[][2] = {
 			{ 117, -24 }, { 118, -15 }, { 118, -8 }, { 125, -3 }, { 124, 1 },
-			{ 128, 3 }, { 140, 1 }, { 140, -20 }
+			{ 128, 4 }, { 140, 1 }, { 140, -20 }
 		};
 
 		/* Follow the walkway around the pit to the linked door. */

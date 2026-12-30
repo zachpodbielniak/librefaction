@@ -50,6 +50,7 @@ typedef int LfxGlInt;
 #define LFX_GL_DRAW_FRAMEBUFFER_BINDING ((LfxGlEnum)0x8CA6)
 #define LFX_GL_FRAMEBUFFER_BINDING LFX_GL_DRAW_FRAMEBUFFER_BINDING
 
+extern void glDepthRange(double near_value, double far_value);
 extern void glReadPixels(int x, int y, int width, int height, LfxGlEnum format, LfxGlEnum type, void *pixels);
 extern void rlSetTexture(unsigned int id);
 extern void rlDrawRenderBatchActive(void);
@@ -127,6 +128,9 @@ struct _LfxSession {
 	gint                    reserve;
 	gfloat                  reload_wait;
 	gfloat                  repeat_wait;
+	gfloat                  view_time;
+	gfloat                  shot_time;
+	gboolean                walking;
 	gboolean                menu_play;
 	gint                    rockets;
 	gint                    weapon;
@@ -1034,6 +1038,28 @@ draw_view(
 			self->feet[2],
 			80.0f
 		);
+		if (!self->in_vehicle && !self->dead) {
+			const gchar *action;
+			gfloat seconds;
+
+			action = self->walking ? "run" : "idle";
+			seconds = self->view_time;
+			if (self->reload_wait > 0) {
+				action = "reload";
+				seconds = 1.35f - self->reload_wait;
+			} else if (self->shot_time > 0) {
+				action = "fire";
+				seconds = 0.2f - self->shot_time;
+			}
+			/* Preserve depth within the weapon while keeping walls
+			 * outside the near depth range used for the hands. */
+			rlDrawRenderBatchActive();
+			glDepthRange(0.0, 0.05);
+			lfx_level_draw_weapon(self->level, self->weapon_name, action, seconds,
+				self->feet[0], self->feet[1] + EYE_HEIGHT, self->feet[2], self->yaw, self->pitch);
+			rlDrawRenderBatchActive();
+			glDepthRange(0.0, 1.0);
+		}
 	}
 	grl_camera3d_end(camera);
 	/*
@@ -1556,7 +1582,7 @@ swim(
 	}
 	look_vector(self, &dir[0], &dir[1], &dir[2]);
 	forward = !!(move & LFX_MOVE_FORWARD) - !!(move & LFX_MOVE_BACK);
-	side = !!(move & LFX_MOVE_RIGHT) - !!(move & LFX_MOVE_LEFT);
+	side = !!(move & LFX_MOVE_LEFT) - !!(move & LFX_MOVE_RIGHT);
 	motion[0] = dir[0] * forward + cosf(self->yaw) * side;
 	motion[1] = dir[1] * forward + !!(move & LFX_MOVE_JUMP);
 	motion[2] = dir[2] * forward - sinf(self->yaw) * side;
@@ -1613,8 +1639,9 @@ lfx_session_move(
 		return;
 	}
 	look_vector(self, &forward[0], &forward[1], &forward[2]);
-	right_x = cosf(self->yaw);
-	right_z = -sinf(self->yaw);
+	/* With +Z forward, camera right is forward cross world up. */
+	right_x = -cosf(self->yaw);
+	right_z = sinf(self->yaw);
 	wish_x = 0.0f;
 	wish_z = 0.0f;
 	if (move & LFX_MOVE_FORWARD) {
@@ -2176,6 +2203,7 @@ lfx_session_fire(LfxSession *self)
 		self->cannon_wait = self->apc ? 0.08f : self->driving ? 0.12f : 0.05f;
 	} else {
 		self->ammo--;
+		self->shot_time = 0.2f;
 	}
 	look_vector(self, &dir[0], &dir[1], &dir[2]);
 	/*
@@ -2193,7 +2221,8 @@ lfx_session_fire(LfxSession *self)
 		} else if (self->weapon_name != NULL && g_ascii_strcasecmp(self->weapon_name, "Riot Stick") == 0) {
 			damage = 15.0f;
 			range = 2.5f;
-		} else if (self->weapon_name != NULL && g_ascii_strcasecmp(self->weapon_name, "rail gun") == 0) {
+		} else if (self->weapon_name != NULL && (!g_ascii_strcasecmp(self->weapon_name, "rail gun")
+			|| !g_ascii_strcasecmp(self->weapon_name, "rail_gun"))) {
 			damage = 80.0f;
 		} else if (self->weapon_name != NULL && g_ascii_strcasecmp(self->weapon_name, "Shotgun") == 0) {
 			damage = 40.0f;
@@ -3110,9 +3139,13 @@ apply_pickup(LfxSession *self)
 		}
 		return;
 	}
-	g_free(self->weapon_name);
-	self->weapon_name = g_strdup(kind != NULL ? kind : "Assault Rifle");
-	self->weapon = 1;
+	/* Ammo, keys and equipment do not replace the held model. */
+	kind = lfx_level_item_weapon(self->level, index);
+	if (kind) {
+		g_free(self->weapon_name);
+		self->weapon_name = g_strdup(kind);
+		self->weapon = 1;
+	}
 	self->ammo += count;
 	if (!shot_is_action(self)) {
 		note_shot(self, "pickup");
@@ -4173,6 +4206,9 @@ lfx_session_tick(
 	if (!self->in_vehicle && !vehicle && dt > 0.1f) {
 		dt = 1.0f / 60.0f;
 	}
+	self->view_time += dt;
+	self->walking = (move & (LFX_MOVE_FORWARD | LFX_MOVE_BACK | LFX_MOVE_LEFT | LFX_MOVE_RIGHT)) != 0;
+	self->shot_time = MAX(0.0f, self->shot_time - dt);
 	/* The player can leave the volume after starting a timed exit. */
 	if (self->exit_delay > 0.0f) {
 		self->exit_delay -= dt;

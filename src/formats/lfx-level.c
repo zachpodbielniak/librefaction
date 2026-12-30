@@ -30,6 +30,7 @@
  * header.  A zero id restores the default white texture.
  */
 extern void rlSetTexture(unsigned int id);
+extern void rlGenTextureMipmaps(unsigned int id, int width, int height, int format, int *mipmaps);
 
 #include <math.h>
 #include <string.h>
@@ -313,8 +314,9 @@ struct _LfxLevel {
 	 * Member pointers stay valid for the life of the level.
 	 */
 	GPtrArray        *image_packs;
-	LfxVpp           *held_pack;
-	gchar            *held_path;
+	GHashTable       *packs;
+	GHashTable       *characters;
+	GHashTable       *weapons;
 	/*
 	 * GPU ids for the decoded members.  The key is the texture
 	 * name.  The value is a guint id from grl_rlgl_load_texture.
@@ -396,6 +398,16 @@ typedef struct {
 	gint32 uid;
 	gboolean hidden;
 	gboolean alert;
+	gfloat yaw;
+	gfloat phase;
+	gfloat flinch;
+	gfloat attack;
+	gboolean moving;
+	gboolean human;
+	gboolean engaged;
+	gfloat aim_time;
+	gfloat last_seen[3];
+	gfloat search_time;
 	gboolean dead;
 	gchar *klass;
 } LfxActor;
@@ -406,6 +418,7 @@ typedef struct {
  */
 typedef struct {
 	gchar *kind;
+	gchar *weapon;
 	gchar *mesh_name;
 	gfloat x;
 	gfloat y;
@@ -426,6 +439,7 @@ typedef struct {
 	gfloat y;
 	gfloat z;
 	gint32 link;
+	GArray *outputs;
 	gint32 uid;
 	gboolean fired;
 	gfloat delay;
@@ -498,6 +512,7 @@ lfx_level_finalize(GObject *object)
 
 			item = &g_array_index(self->items, LfxItem, i);
 			g_free(item->kind);
+			g_free(item->weapon);
 			g_free(item->mesh_name);
 		}
 		g_array_unref(self->items);
@@ -512,6 +527,7 @@ lfx_level_finalize(GObject *object)
 
 			event = &g_array_index(self->events, LfxEvent, i);
 			g_free(event->kind);
+			g_clear_pointer(&event->outputs, g_array_unref);
 			g_free(event->script);
 			g_free(event->text);
 		}
@@ -602,8 +618,9 @@ lfx_level_finalize(GObject *object)
 		}
 		g_hash_table_unref(self->gpu_ids);
 	}
-	g_clear_object(&self->held_pack);
-	g_free(self->held_path);
+	g_clear_pointer(&self->packs, g_hash_table_unref);
+	g_clear_pointer(&self->characters, g_hash_table_unref);
+	g_clear_pointer(&self->weapons, g_hash_table_unref);
 	G_OBJECT_CLASS(lfx_level_parent_class)->finalize(object);
 }
 
@@ -647,8 +664,7 @@ lfx_level_init(LfxLevel *self)
 	self->decoded = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)decoded_free);
 	self->image_packs = NULL;
 	self->gpu_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-	self->held_pack = NULL;
-	self->held_path = NULL;
+	self->packs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
 	self->movers = g_array_new(FALSE, FALSE, sizeof(LfxMover));
 }
 
@@ -1084,6 +1100,7 @@ parse_entity(
 	gchar *script_name;
 	gchar *class_name;
 	gfloat pos[3];
+	gfloat rotation[9];
 	guint8 flag;
 	gint32 cooperation;
 	gint32 friendliness;
@@ -1114,7 +1131,12 @@ parse_entity(
 	 * The first identifier still records the vehicle type. */
 	fighter = g_ascii_strcasecmp(script_name, "Fighter01") == 0;
 	g_free(script_name);
-	if (!skip(reader, 36) || !read_vstr(reader, &class_name)) {
+	for (i = 0; i < 9; i++) {
+		if (!read_f32(reader, &rotation[i])) {
+			return FALSE;
+		}
+	}
+	if (!read_vstr(reader, &class_name)) {
 		return FALSE;
 	}
 	if (!read_u8(reader, &flag)) {
@@ -1210,6 +1232,8 @@ parse_entity(
 		actor.ai_mode = (gint)ai_mode;
 		actor.hidden = hidden == 1;
 		actor.alert = ai_mode != 0 && hidden != 1;
+		actor.yaw = atan2f(rotation[0], rotation[6]);
+		actor.phase = (gfloat)(uid & 255) / 100.0f;
 		actor.dead = life <= 0.0f;
 		actor.klass = g_strdup(fighter ? "Fighter01" : class_name);
 		g_array_append_val(level->actors, actor);
@@ -1336,6 +1360,7 @@ parse_event(
 	gfloat pos[3];
 	gfloat unused_f;
 	gboolean load_level;
+	g_autoptr(GArray) outputs = NULL;
 	LfxEvent event;
 
 	memset(&event, 0, sizeof(event));
@@ -1406,12 +1431,18 @@ parse_event(
 			g_free(text);
 			return FALSE;
 		}
+		if (link_count > 1 && !g_ascii_strcasecmp(class_name, "When_Dead")) {
+			outputs = g_array_new(FALSE, FALSE, sizeof(gint32));
+		}
 		for (i = 1; i < link_count; i++) {
 			if (!read_i32(reader, &unused)) {
 				g_free(class_name);
 				g_free(script);
 				g_free(text);
 				return FALSE;
+			}
+			if (outputs) {
+				g_array_append_val(outputs, unused);
 			}
 		}
 	}
@@ -1433,6 +1464,7 @@ parse_event(
 		g_free(text);
 		return FALSE;
 	}
+	event.outputs = g_steal_pointer(&outputs);
 	event.kind = class_name;
 	event.script = script;
 	event.text = text;
@@ -3817,6 +3849,7 @@ lfx_level_add_hostile(
 	actor.ai_mode = 1;
 	actor.hidden = FALSE;
 	actor.alert = TRUE;
+	actor.engaged = TRUE;
 	actor.dead = FALSE;
 	g_array_append_val(self->actors, actor);
 	self->n_entities++;
@@ -3947,6 +3980,14 @@ lfx_level_damage_hostile(
 		actor->life -= amount;
 		actor->dead = FALSE;
 		return actor->life;
+	}
+	if (actor->hidden) {
+		return actor->life;
+	}
+	if (amount > 0.0f && !actor->dead) {
+		actor->alert = TRUE;
+		actor->engaged = TRUE;
+		actor->flinch = 0.24f;
 	}
 	actor->life -= amount;
 	if (actor->life <= 0.0f) {
@@ -5558,20 +5599,30 @@ lfx_level_step_hostiles(
 		gboolean clear;
 
 		actor = &g_array_index(self->actors, LfxActor, i);
-		/*
-		 * A catatonic or hidden actor does not shoot.  An alarm
-		 * or a hit sets alert.  Friendliness above 0 is not an
-		 * enemy.
-		 */
-		if (actor->dead || actor->friendliness > 0 || actor->life <= 0.0f || !actor->alert
-			|| g_strcmp0(actor->klass, "APC") == 0
-			|| g_strcmp0(actor->klass, "fish") == 0) {
+		actor->phase += dt;
+		actor->moving = FALSE;
+		actor->flinch = MAX(0.0f, actor->flinch - dt);
+		actor->attack = MAX(0.0f, actor->attack - dt);
+		if (actor->dead || actor->hidden || actor->life <= 0.0f
+			|| g_strcmp0(actor->klass, "APC") == 0 || g_strcmp0(actor->klass, "Driller01") == 0
+			|| g_strcmp0(actor->klass, "Jeep01") == 0 || g_strcmp0(actor->klass, "fish") == 0) {
 			continue;
 		}
 		dx = px - actor->x;
 		dy = py - actor->y;
 		dz = pz - actor->z;
-		dist = sqrtf(dx * dx + dz * dz);
+		dist = hypotf(dx, dz);
+		/* Nearby bystanders watch the player, but never attack. */
+		if (actor->friendliness > 0 || !actor->alert) {
+			if (actor->human && dist < 6.0f && lfx_level_sight_clear(self, actor->x,
+				actor->y + LFX_SIGHT_EYE, actor->z, px, py + LFX_SIGHT_EYE, pz)) {
+				actor->yaw = atan2f(dx, dz);
+			}
+			continue;
+		}
+		if (!actor->engaged && dist > LFX_HOSTILE_RANGE) {
+			continue;
+		}
 		clear = lfx_level_sight_clear(
 			self,
 			actor->x,
@@ -5581,39 +5632,33 @@ lfx_level_step_hostiles(
 			py + LFX_SIGHT_EYE,
 			pz
 		);
-		/*
-		 * A floor between the two bodies is a wall the eye ray
-		 * can miss by running under a ceiling.  Sample the line.
-		 * A point with a slab within 6 m above and 6 m below is
-		 * inside a floor the shot must not cross.  A 3 m upward
-		 * probe misses that ceiling and the shot still lands.
-		 */
-		if (clear && dist > 4.0f) {
-			gint sample;
-
-			for (sample = 1; sample <= 4; sample++) {
-				gfloat t;
-				gfloat sx;
-				gfloat sy;
-				gfloat sz;
-				gboolean above;
-				gboolean below;
-
-				t = (gfloat)sample / 5.0f;
-				sx = actor->x + dx * t;
-				sy = actor->y + LFX_SIGHT_EYE + (py - actor->y) * t;
-				sz = actor->z + dz * t;
-				above = lfx_level_raycast(
-					self, sx, sy, sz, 0.0f, 1.0f, 0.0f, 6.0f, NULL, NULL, NULL, NULL
-				);
-				below = lfx_level_raycast(
-					self, sx, sy, sz, 0.0f, -1.0f, 0.0f, 6.0f, NULL, NULL, NULL, NULL
-				);
-				if (above && below) {
-					clear = FALSE;
-					break;
+		/* Eye-to-eye geometry already tests walls and intervening
+		 * floors. A floor and ceiling enclosing both actors are clear. */
+		if (!clear && !actor->engaged) {
+			continue;
+		}
+		/* Pursue the last visible position for a limited time. A
+		 * player behind a wall cannot steer the guard through it. */
+		if (actor->human) {
+			if (clear) {
+				actor->last_seen[0] = px;
+				actor->last_seen[1] = py;
+				actor->last_seen[2] = pz;
+				actor->search_time = 5.0f;
+			} else {
+				actor->search_time -= dt;
+				if (actor->search_time <= 0.0f ||
+				    hypotf(actor->last_seen[0] - actor->x, actor->last_seen[2] - actor->z) < 0.5f) {
+					actor->engaged = FALSE;
+					actor->aim_time = 0.0f;
+					continue;
 				}
 			}
+		}
+		actor->engaged = TRUE;
+		actor->aim_time = clear ? actor->aim_time + dt : 0.0f;
+		if (clear && dist > 0.01f) {
+			actor->yaw = atan2f(dx, dz);
 		}
 		/*
 		 * Require line of sight and three-dimensional reach. Actors on
@@ -5627,9 +5672,14 @@ lfx_level_step_hostiles(
 		/* The unarmed fish stays passive. The larger creature's
 		 * sonar uses the shorter AI range from the weapon table. */
 		reach = g_strcmp0(actor->klass, "Sea_Creature") == 0 ? LFX_SONAR_RANGE : LFX_HOSTILE_RANGE;
-		if (clear && dist * dist + dy * dy <= reach * reach) {
+		if (clear && dist * dist + dy * dy <= reach * reach
+			&& (!actor->human || (actor->aim_time > 0.45f && actor->flinch <= 0.0f))) {
+			actor->attack = 0.15f;
 			dealt += LFX_HOSTILE_SHOT_DPS * dt;
 			hit = TRUE;
+			if (actor->human && dist < 7.0f) {
+				continue;
+			}
 		}
 		/*
 		 * A wall blocks the straight step.  The baked route's next
@@ -5645,9 +5695,9 @@ lfx_level_step_hostiles(
 				actor->x,
 				actor->y,
 				actor->z,
-				px,
-				py,
-				pz,
+				actor->human ? actor->last_seen[0] : px,
+				actor->human ? actor->last_seen[1] : py,
+				actor->human ? actor->last_seen[2] : pz,
 				&wx,
 				&wz,
 				FALSE
@@ -5665,14 +5715,30 @@ lfx_level_step_hostiles(
 		}
 		if (dist > 1e-4f) {
 			gfloat sy;
+			gfloat start_x, start_z;
 
 			sy = 0.0f;
-			if (fabsf(dy) > 0.5f) {
+			if (!actor->human && fabsf(dy) > 0.5f) {
 				sy = dy > 0.0f ? step : -step;
 				if (fabsf(sy) > fabsf(dy)) {
 					sy = dy;
 				}
 			}
+			if (actor->human) {
+				gfloat ground;
+
+				/* A walking actor needs support at the proposed step.
+				 * Avoid floating up to a player on a different deck. */
+				if (!lfx_level_raycast(self, actor->x + dx / dist * step,
+					actor->y + 0.6f, actor->z + dz / dist * step, 0, -1, 0,
+					1.6f, NULL, &ground, NULL, NULL)) {
+					continue;
+				}
+				sy = ground - actor->y;
+			}
+			actor->yaw = atan2f(dx, dz);
+			start_x = actor->x;
+			start_z = actor->z;
 			slide_hostile(
 				self,
 				actor,
@@ -5680,6 +5746,7 @@ lfx_level_step_hostiles(
 				sy,
 				dz / dist * step
 			);
+			actor->moving = hypotf(actor->x - start_x, actor->z - start_z) > 0.0001f;
 		}
 	}
 	if (damage != NULL) {
@@ -5730,7 +5797,7 @@ lfx_level_nearest_hostile(
 		gfloat miss;
 
 		actor = &g_array_index(self->actors, LfxActor, i);
-		if (actor->dead || actor->friendliness > 0) {
+		if (actor->dead || actor->hidden || actor->friendliness > 0) {
 			continue;
 		}
 		vx = actor->x - x;
@@ -5794,6 +5861,8 @@ lfx_level_get_exit_name(LfxLevel *self)
 	return self->exit_name;
 }
 
+static gchar *class_binding(const gchar *table, gsize length, const gchar *klass, gboolean weapon);
+
 guint
 lfx_level_add_item(
 	LfxLevel    *self,
@@ -5809,6 +5878,17 @@ lfx_level_add_item(
 	g_return_val_if_fail(kind != NULL, 0);
 	memset(&item, 0, sizeof(item));
 	item.kind = g_strdup(kind);
+	/* Spawned pickups arrive after the level's initial table pass. */
+	if (self->install_root) {
+		const guint8 *table;
+		gsize length;
+
+		table = lfx_level_resolve_member(self, "tables.vpp", "items.tbl", &length);
+		if (table) {
+			item.weapon = class_binding((const gchar *)table, length, kind, TRUE);
+			item.mesh_name = class_binding((const gchar *)table, length, kind, FALSE);
+		}
+	}
 	item.x = x;
 	item.y = y;
 	item.z = z;
@@ -5862,6 +5942,22 @@ lfx_level_item_at(
 		}
 	}
 	return found;
+}
+
+const gchar *
+lfx_level_item_weapon(
+	LfxLevel *self,
+	guint     index
+){
+	LfxItem *item;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), NULL);
+	if (index >= self->items->len) {
+		return NULL;
+	}
+	item = &g_array_index(self->items, LfxItem, index);
+	/* Planted items without installed tables already use weapon names. */
+	return self->weapons ? item->weapon : item->kind;
 }
 
 const gchar *
@@ -6058,7 +6154,36 @@ lfx_level_mark_event(
 	if (self->events == NULL || index >= self->events->len) {
 		return;
 	}
-	g_array_index(self->events, LfxEvent, index).fired = TRUE;
+	/* Death events can also enable the next encounter. Follow only
+	 * direct UnHide outputs, never arbitrary cyclic event chains. */
+	{
+		LfxEvent *event;
+		guint i;
+
+		event = &g_array_index(self->events, LfxEvent, index);
+		if (event->fired) {
+			return;
+		}
+		event->fired = TRUE;
+		for (i = 0; event->outputs && i < event->outputs->len; i++) {
+			gint target;
+			guint j;
+
+			target = lfx_level_event_for_uid(self, g_array_index(event->outputs, gint32, i));
+			if (target < 0 || g_strcmp0(lfx_level_event_kind(self, target), "UnHide")) {
+				continue;
+			}
+			for (j = 0; j < self->actors->len; j++) {
+				LfxActor *actor;
+
+				actor = &g_array_index(self->actors, LfxActor, j);
+				if (actor->uid == lfx_level_event_link(self, target)) {
+					actor->hidden = FALSE;
+					actor->alert = actor->ai_mode != 0;
+				}
+			}
+		}
+	}
 }
 
 guint
@@ -8336,9 +8461,10 @@ decode_named(LfxLevel *self, const gchar *name)
 		try_name = with_ext != NULL ? with_ext : name;
 		index = lfx_vpp_find(pack, try_name);
 		if (index < 0 && with_ext != NULL) {
-			g_free(with_ext);
-			with_ext = g_strdup_printf("%s.vbm", name);
-			index = lfx_vpp_find(pack, with_ext);
+			g_autofree gchar *animation = NULL;
+
+			animation = g_strdup_printf("%s.vbm", name);
+			index = lfx_vpp_find(pack, animation);
 		}
 		if (index < 0) {
 			index = lfx_vpp_find(pack, name);
@@ -8668,10 +8794,11 @@ lfx_level_sample_face(
  * case-insensitive and stops at the next $Name.
  */
 static gchar *
-clutter_mesh_name(
+class_binding(
 	const gchar *table,
 	gsize        length,
-	const gchar *klass
+	const gchar *klass,
+	gboolean     weapon
 ){
 	const gchar *cursor;
 	const gchar *end;
@@ -8702,7 +8829,7 @@ clutter_mesh_name(
 			q = memchr(line, '"', (gsize)(nl - line));
 			if (q != NULL && q + 1 + klen < nl &&
 			    g_ascii_strncasecmp(q + 1, klass, klen) == 0 &&
-			    (q[1 + klen] == '"' || q[1 + klen] == ' ')) {
+			    q[1 + klen] == '"') {
 				body = nl + 1;
 				while (body < end) {
 					const gchar *next;
@@ -8717,7 +8844,8 @@ clutter_mesh_name(
 						break;
 					}
 					if ((gsize)(next - body) > 13 &&
-					    (g_ascii_strncasecmp(body, "$V3D Filename:", 14) == 0 ||
+					    (weapon ? g_ascii_strncasecmp(body, "$Gives Weapon:", 14) == 0 :
+					     g_ascii_strncasecmp(body, "$V3D Filename:", 14) == 0 ||
 					     g_ascii_strncasecmp(body, "$V3DFilename:", 13) == 0)) {
 						const gchar *mq;
 
@@ -8844,6 +8972,8 @@ clutter_skin_bitmap(
 	return NULL;
 }
 
+#include "lfx-motion-table.inc"
+
 void
 lfx_level_bind_install(
 	LfxLevel   *self,
@@ -8860,6 +8990,11 @@ lfx_level_bind_install(
 	g_return_if_fail(LFX_IS_INSTALL(install));
 	g_free(self->install_root);
 	self->install_root = g_strdup(lfx_install_get_path(install));
+	g_hash_table_remove_all(self->packs);
+	g_clear_pointer(&self->characters, g_hash_table_unref);
+	g_clear_pointer(&self->weapons, g_hash_table_unref);
+	self->characters = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, motion_set_free);
+	self->weapons = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, motion_set_free);
 	/*
 	 * Open the bitmap packs before the first frame.  Doing it
 	 * here means New Game does not pause on the first face.
@@ -8893,6 +9028,21 @@ lfx_level_bind_install(
 	if (tables == NULL) {
 		return;
 	}
+	motion_sets_load(self->characters, tables, "entity.tbl", "$V3D Filename:");
+	motion_sets_load(self->weapons, tables, "weapons.tbl", "$1st Person Mesh:");
+	/* RFL humanoid origins are near the pelvis. Use feet for
+	 * navigation, hitscan and sight just as for the player capsule. */
+	for (i = 0; self->actors && i < self->actors->len; i++) {
+		LfxActor *actor;
+		LfxMotionSet *set;
+
+		actor = &g_array_index(self->actors, LfxActor, i);
+		set = motion_set_find(self->characters, actor->klass);
+		if (set && set->human && !actor->human) {
+			actor->human = TRUE;
+			actor->y -= 0.9f;
+		}
+	}
 	if (self->clutter != NULL && self->clutter->len > 0) {
 		index = lfx_vpp_find(tables, "clutter.tbl");
 		if (index >= 0) {
@@ -8904,7 +9054,7 @@ lfx_level_bind_install(
 				if (clutter->mesh_name != NULL) {
 					continue;
 				}
-				clutter->mesh_name = clutter_mesh_name((const gchar *)bytes, size, clutter->klass);
+				clutter->mesh_name = class_binding((const gchar *)bytes, size, clutter->klass, FALSE);
 				if (clutter->skin != NULL && strchr(clutter->skin, '.') == NULL) {
 					gchar *bitmap;
 
@@ -8937,7 +9087,9 @@ lfx_level_bind_install(
 				if (item->mesh_name != NULL) {
 					continue;
 				}
-				item->mesh_name = clutter_mesh_name((const gchar *)bytes, size, item->kind);
+				item->mesh_name = class_binding((const gchar *)bytes, size, item->kind, FALSE);
+				g_free(item->weapon);
+				item->weapon = class_binding((const gchar *)bytes, size, item->kind, TRUE);
 			}
 		}
 	}
@@ -8981,36 +9133,28 @@ lfx_level_resolve_member(
 	const gchar *member,
 	gsize       *size
 ){
-	gchar *path;
+	LfxVpp *pack;
 	gint index;
 
 	g_return_val_if_fail(LFX_IS_LEVEL(self), NULL);
-	g_return_val_if_fail(pack_name != NULL, NULL);
-	g_return_val_if_fail(member != NULL, NULL);
-	if (self->install_root == NULL) {
+	g_return_val_if_fail(pack_name != NULL && member != NULL, NULL);
+	if (!self->install_root) {
 		return NULL;
 	}
-	/*
-	 * Nearby clutter asks for meshes.vpp once per prop.  Reopening
-	 * that pack for each prop is the same stall as the bitmaps.
-	 * A different path still replaces the held pack.
-	 */
-	path = g_build_filename(self->install_root, pack_name, NULL);
-	if (self->held_pack == NULL || g_strcmp0(self->held_path, path) != 0) {
-		g_clear_object(&self->held_pack);
-		g_free(self->held_path);
-		self->held_path = g_strdup(path);
-		self->held_pack = lfx_vpp_open(path, NULL);
+	/* Skinning reads a motion while its mesh is still borrowed. */
+	pack = g_hash_table_lookup(self->packs, pack_name);
+	if (!pack) {
+		g_autofree gchar *path = NULL;
+
+		path = g_build_filename(self->install_root, pack_name, NULL);
+		pack = lfx_vpp_open(path, NULL);
+		if (!pack) {
+			return NULL;
+		}
+		g_hash_table_insert(self->packs, g_strdup(pack_name), pack);
 	}
-	g_free(path);
-	if (self->held_pack == NULL) {
-		return NULL;
-	}
-	index = lfx_vpp_find(self->held_pack, member);
-	if (index < 0) {
-		return NULL;
-	}
-	return lfx_vpp_get_member(self->held_pack, index, size);
+	index = lfx_vpp_find(pack, member);
+	return index < 0 ? NULL : lfx_vpp_get_member(pack, index, size);
 }
 
 guint
@@ -9156,6 +9300,17 @@ gpu_for_name(LfxLevel *self, const gchar *name)
 	 * Face UVs tile past 0..1.  Repeat so a wall samples the
 	 * member instead of the edge texel.
 	 */
+	/* Filtering across mip levels suppresses shimmer on distant
+	 * floors and thin details. Keep repeat on both tiled axes. */
+	{
+		gint levels;
+
+		levels = 1;
+		rlGenTextureMipmaps(id, image->width, image->height,
+			GRL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, &levels);
+		grl_rlgl_texture_parameters(id, 0x2801, levels > 1 ? 0x2703 : 0x2601);
+		grl_rlgl_texture_parameters(id, 0x2800, 0x2601);
+	}
 	grl_rlgl_texture_parameters(id, 0x2802, 0x2901);
 	grl_rlgl_texture_parameters(id, 0x2803, 0x2901);
 	g_hash_table_insert(self->gpu_ids, g_strdup(name), GUINT_TO_POINTER(id));
@@ -9627,6 +9782,9 @@ draw_marker(
 	g_autoptr(GrlVector3) c = NULL;
 	g_autoptr(GrlColor) color = NULL;
 
+	if (!g_getenv("LIBREFACTION_DEBUG_MARKERS")) {
+		return;
+	}
 	color = grl_color_new(r, g, b, 255);
 	a = grl_vector3_new(x, y, z);
 	bvec = grl_vector3_new(x + 0.3f, y + 1.6f, z);
@@ -9672,6 +9830,8 @@ mesh_f32(const guint8 *p)
 	memcpy(&v, p, sizeof(v));
 	return v;
 }
+
+#include "lfx-pose.inc"
 
 static gsize
 mesh_align16(gsize n)
@@ -9792,6 +9952,10 @@ draw_lod_chunk(
 	const guint8 *data,
 	gsize         data_size,
 	gsize         pos,
+	gsize         uv,
+	gsize         face,
+	gsize         weights,
+	const LfxPose *pose,
 	guint         nv,
 	guint         nf,
 	guint         tex_id,
@@ -9803,20 +9967,29 @@ draw_lod_chunk(
 	gfloat        seat,
 	const gfloat *rot
 ){
-	gsize nrm;
-	gsize uv;
-	gsize face;
+	g_autofree gfloat *xyz = NULL;
 	guint f;
 	gboolean drew;
 
-	if (nv < 3 || nf < 1 || pos + (gsize)nv * 12 > data_size) {
+	if (nv < 3 || !nf || pos + nv*12 > data_size || uv + nv*8 > data_size
+		|| face + nf*8 > data_size || (pose && weights + nv*8 > data_size)) {
 		return FALSE;
 	}
-	nrm = mesh_align16(pos + (gsize)nv * 12);
-	uv = mesh_align16(nrm + (gsize)nv * 12);
-	face = mesh_align16(uv + (gsize)nv * 8);
-	if (face + (gsize)nf * 8 > data_size) {
-		return FALSE;
+	/* Transform shared vertices once per chunk. Only animated vertices
+	 * carry a four-weight blend and four local joint indices. */
+	xyz = g_new(gfloat, nv * 3);
+	for (f = 0; f < nv; f++) {
+		gfloat v[3];
+		guint j;
+
+		for (j = 0; j < 3; j++) {
+			v[j] = mesh_f32(data + pos + f*12 + j*4);
+		}
+		if (pose) {
+			pose_vertex(pose, data + weights + f*8, v);
+		}
+		place_point(rot, scale, lift, seat, v[0], v[1], v[2],
+			&xyz[3*f], &xyz[3*f+1], &xyz[3*f+2]);
 	}
 	drew = FALSE;
 	for (f = 0; f < nf; f++) {
@@ -9845,27 +10018,15 @@ draw_lod_chunk(
 		if (ia >= nv || ib >= nv || ic >= nv) {
 			continue;
 		}
-		place_point(
-			rot, scale, lift, seat,
-			mesh_f32(data + pos + (gsize)ia * 12),
-			mesh_f32(data + pos + (gsize)ia * 12 + 4),
-			mesh_f32(data + pos + (gsize)ia * 12 + 8),
-			&ax, &ay, &az
-		);
-		place_point(
-			rot, scale, lift, seat,
-			mesh_f32(data + pos + (gsize)ib * 12),
-			mesh_f32(data + pos + (gsize)ib * 12 + 4),
-			mesh_f32(data + pos + (gsize)ib * 12 + 8),
-			&bx, &by, &bz
-		);
-		place_point(
-			rot, scale, lift, seat,
-			mesh_f32(data + pos + (gsize)ic * 12),
-			mesh_f32(data + pos + (gsize)ic * 12 + 4),
-			mesh_f32(data + pos + (gsize)ic * 12 + 8),
-			&cx, &cy, &cz
-		);
+		ax = xyz[ia*3];
+		ay = xyz[ia*3+1];
+		az = xyz[ia*3+2];
+		bx = xyz[ib*3];
+		by = xyz[ib*3+1];
+		bz = xyz[ib*3+2];
+		cx = xyz[ic*3];
+		cy = xyz[ic*3+1];
+		cz = xyz[ic*3+2];
 		u0 = mesh_f32(data + uv + (gsize)ia * 8);
 		v0 = mesh_f32(data + uv + (gsize)ia * 8 + 4);
 		u1 = mesh_f32(data + uv + (gsize)ib * 8);
@@ -9910,6 +10071,7 @@ draw_lod_chunk(
 static gboolean
 draw_lod(
 	LfxLevel     *self,
+	const LfxPose *pose,
 	const guint8 *lod,
 	gsize         remain,
 	gfloat        ox,
@@ -9953,6 +10115,7 @@ draw_lod(
 		guint faces_alloc;
 		guint uvs_alloc;
 		guint wi_alloc;
+		gsize weights;
 		gsize pos;
 		gsize nrm;
 		gsize uv;
@@ -9968,7 +10131,7 @@ draw_lod(
 		vecs_alloc = mesh_u16(info + 44);
 		faces_alloc = mesh_u16(info + 46);
 		wi_alloc = mesh_u16(info + 50);
-		uvs_alloc = mesh_u16(info + 52);
+		uvs_alloc = mesh_u16(info + 48);
 		if (nv < 3 || nf < 1) {
 			continue;
 		}
@@ -9989,14 +10152,17 @@ draw_lod(
 		if ((flags & 0x20) != 0) {
 			end = mesh_align16(end + (gsize)nf * 16);
 		}
-		end = mesh_align16(end + (vecs_alloc / 12) * 2);
+		/* The duplicate vertex map has its own byte count. It may
+		 * exceed two bytes per vertex at material seams. */
+		end = mesh_align16(end + mesh_u16(info + 52));
+		weights = end;
 		if (wi_alloc > 0) {
 			end = mesh_align16(end + wi_alloc);
 		}
 		if ((flags & 0x01) != 0) {
 			end = mesh_align16(end + (gsize)mesh_u32(lod + 4) * 2);
 		}
-		if (end > data_size || face + (gsize)nf * 8 > data_size) {
+		if (weights + wi_alloc > data_size || face + (gsize)nf * 8 > data_size) {
 			break;
 		}
 		/*
@@ -10034,7 +10200,7 @@ draw_lod(
 			}
 			g_free(chunk_skin);
 		}
-		if (draw_lod_chunk(data, data_size, pos, nv, nf, tex_id, ox, oy, oz, scale, lift, seat, rot)) {
+		if (draw_lod_chunk(data, data_size, pos, uv, face, weights, pose, nv, nf, tex_id, ox, oy, oz, scale, lift, seat, rot)) {
 			drew = TRUE;
 		}
 		cursor = end;
@@ -10489,6 +10655,7 @@ lfx_level_submesh_count(
 static void
 draw_v3m_at(
 	LfxLevel     *self,
+	const LfxPose *pose,
 	const guint8 *bytes,
 	gsize         size,
 	gfloat        ox,
@@ -10577,7 +10744,7 @@ draw_v3m_at(
 			dy = oy - eye_y;
 			dz = oz - eye_z;
 			dist = sqrtf(dx * dx + dy * dy + dz * dz);
-			pick = pick_lod(bytes + sub, n_levels, dist);
+			pick = pose ? 0 : pick_lod(bytes + sub, n_levels, dist);
 			/*
 			 * LOD 0 starts at the documented header.  A later
 			 * LOD is the next header after that vertex block.
@@ -10599,6 +10766,7 @@ draw_v3m_at(
 			if (lod_at != 0 && chunk_in_range(size, lod_at, 16)) {
 				if (draw_lod(
 					self,
+					pose,
 					bytes + lod_at,
 					size - lod_at,
 					ox,
@@ -10640,6 +10808,98 @@ draw_v3m_at(
 	}
 }
 
+/* Prefer the requested action and use the standing track if the
+ * installed model has no compatible animation for that action. */
+static gboolean
+model_pose(
+	LfxLevel     *self,
+	LfxMotionSet *set,
+	const guint8 *mesh,
+	gsize         size,
+	const gchar  *action,
+	const gchar  *rest,
+	gfloat        clock,
+	LfxPose      *pose
+){
+	guint i;
+
+	if (!set) {
+		return FALSE;
+	}
+	for (i = 0; i < 2; i++) {
+		const gchar *name;
+		const guint8 *data;
+		gsize length;
+
+		name = g_hash_table_lookup(set->clips, i == 0 ? action : rest);
+		if (name) {
+			data = lfx_level_resolve_member(self, "motions.vpp", name, &length);
+			if (data && pose_build(pose, mesh, size, data, length, clock)) {
+				return TRUE;
+			}
+		}
+		if (g_str_equal(action, rest)) {
+			break;
+		}
+	}
+	return FALSE;
+}
+
+gboolean
+lfx_level_draw_weapon(
+	LfxLevel    *self,
+	const gchar *weapon,
+	const gchar *action,
+	gfloat       seconds,
+	gfloat       x,
+	gfloat       y,
+	gfloat       z,
+	gfloat       yaw,
+	gfloat       pitch
+){
+	LfxMotionSet *set;
+	LfxPose pose;
+	const guint8 *mesh;
+	gsize size;
+	gfloat sy, cy, sp, cp;
+	gfloat axes[9];
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	g_return_val_if_fail(action != NULL, FALSE);
+	set = motion_set_find(self->weapons, weapon);
+	if (!set || !set->mesh) {
+		return FALSE;
+	}
+	mesh = lfx_level_resolve_member(self, "meshes.vpp", set->mesh, &size);
+	if (!mesh || !model_pose(self, set, mesh, size, action, "idle", seconds, &pose)) {
+		return FALSE;
+	}
+	/* First-person keys are already relative to the eye. Our
+	 * placement routine takes the up, forward and right axes. */
+	sy = sinf(yaw);
+	cy = cosf(yaw);
+	sp = sinf(pitch);
+	cp = cosf(pitch);
+	axes[0] = -sy * sp;
+	axes[1] = cp;
+	axes[2] = -cy * sp;
+	/* First-person poses were framed for a tighter field of view
+	 * than the world camera. Shorten camera-space depth so the
+	 * open stock and sleeve terminate below the viewport. */
+	axes[3] = sy * cp * 0.7f;
+	axes[4] = sp * 0.7f;
+	axes[5] = cy * cp * 0.7f;
+	axes[6] = -cy;
+	axes[7] = 0;
+	axes[8] = sy;
+	draw_v3m_at(self, &pose, mesh, size,
+		x + axes[6]*set->offset[0] + axes[0]*set->offset[1] + axes[3]*set->offset[2],
+		y + axes[1]*set->offset[1] + axes[4]*set->offset[2],
+		z + axes[8]*set->offset[0] + axes[2]*set->offset[1] + axes[5]*set->offset[2],
+		1.0f, NULL, 0, 0, axes, x, y, z);
+	return TRUE;
+}
+
 static void
 draw_placed(
 	LfxLevel *self,
@@ -10661,8 +10921,13 @@ draw_placed(
 			const guint8 *bytes;
 			gsize size;
 			gchar *file;
+			LfxMotionSet *set;
 
 			actor = &g_array_index(self->actors, LfxActor, i);
+			if (actor->dead || actor->hidden) {
+				continue;
+			}
+			set = motion_set_find(self->characters, actor->klass);
 			dx = actor->x - eye_x;
 			dy = actor->y - eye_y;
 			dz = actor->z - eye_z;
@@ -10671,7 +10936,8 @@ draw_placed(
 			}
 			file = NULL;
 			if (actor->klass != NULL) {
-				file = g_strdup_printf("%s.v3c", actor_mesh_stem(actor->klass));
+				file = set && set->mesh ? g_strdup(set->mesh)
+					: g_strdup_printf("%s.v3c", actor_mesh_stem(actor->klass));
 			}
 			bytes = NULL;
 			if (file != NULL) {
@@ -10686,7 +10952,22 @@ draw_placed(
 				g_free(alt);
 			}
 			if (bytes != NULL) {
-				draw_v3m_at(self, bytes, size, actor->x, actor->y, actor->z, 1.8f, NULL, 0.0f, 0.0f, NULL, eye_x, eye_y, eye_z);
+				LfxPose pose;
+				gboolean animated;
+				const gchar *action;
+				gfloat clock;
+				gfloat rotation[9] = { 0, 1, 0, 0, 0, 1, 1, 0, 0 };
+
+				action = actor->flinch > 0 ? "flinch_stand" : actor->moving ? "run"
+					: actor->attack > 0 ? "fire_stand" : "stand";
+				clock = actor->flinch > 0 ? 0.24f - actor->flinch : actor->phase;
+				animated = model_pose(self, set, bytes, size, action, "stand", clock, &pose);
+				rotation[3] = sinf(actor->yaw);
+				rotation[5] = cosf(actor->yaw);
+				rotation[6] = rotation[5];
+				rotation[8] = -rotation[3];
+				draw_v3m_at(self, animated ? &pose : NULL, bytes, size,
+					actor->x, actor->y + (actor->human ? 0.9f : 0.0f), actor->z, 1.0f, NULL, 0, 0, rotation, eye_x, eye_y, eye_z);
 			} else {
 				draw_marker(actor->x, actor->y, actor->z, 180, 40, 40);
 			}
@@ -10728,7 +11009,7 @@ draw_placed(
 				g_free(v3m);
 			}
 			if (bytes != NULL) {
-				draw_v3m_at(self, bytes, size, item->x, item->y, item->z, 4.0f, NULL, 0.0f, 0.0f, NULL, eye_x, eye_y, eye_z);
+				draw_v3m_at(self, NULL, bytes, size, item->x, item->y, item->z, 1.0f, NULL, 0.0f, 0.0f, NULL, eye_x, eye_y, eye_z);
 			} else {
 				draw_marker(item->x, item->y, item->z, 40, 180, 60);
 			}
@@ -10777,6 +11058,7 @@ draw_placed(
 				{
 					draw_v3m_at(
 						self,
+						NULL,
 						bytes,
 						size,
 						clutter->x,

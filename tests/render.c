@@ -1,0 +1,151 @@
+/* Offscreen installed-data checks. SPDX-License-Identifier: AGPL-3.0-or-later */
+#include <librefaction.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GL/gl.h>
+#include <rlgl.h>
+
+/* Count changed pixels against black and compare successive poses without
+ * keeping snapshots of the player's installed artwork. */
+static guint
+capture(
+	guint *coverage
+){
+	static guint8 pixels[500 * 800 * 3];
+	guint i, hash;
+
+	rlDrawRenderBatchActive();
+	glReadPixels(0, 0, 800, 500, GL_RGB, GL_UNSIGNED_BYTE, pixels);
+	g_assert_cmpint(glGetError(), ==, GL_NO_ERROR);
+	hash = 0;
+	*coverage = 0;
+	for (i = 0; i < sizeof(pixels); i += 3) {
+		if (pixels[i] || pixels[i + 1] || pixels[i + 2]) {
+			(*coverage)++;
+			hash = hash * 33 + i + pixels[i];
+		}
+	}
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	return hash;
+}
+
+/* Use the same mesh, skinning and draw paths as the game. Keep the
+ * character away from level geometry so no world pixels mask failure. */
+static void
+test_models(void)
+{
+	static const gchar *weapons[] = {
+		"Remote Charge", "Riot Stick", "12mm handgun", "Shotgun",
+		"Sniper Rifle", "Rocket Launcher", "Machine Pistol", "Grenade",
+		"flamethrower", "riot shield", "rail_gun", "heavy_machine_gun",
+		"scope_assault_rifle", "shoulder_cannon"
+	};
+	g_autoptr(LfxInstallLocator) locator = lfx_install_locator_new(NULL);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(LfxInstall) install = lfx_install_locator_resolve(locator, &error);
+	g_autoptr(LfxLevel) level = NULL;
+	guint idle, moving, coverage, i;
+	gfloat x, y, z, after, damage;
+
+	g_assert_no_error(error);
+	level = lfx_level_load_named(install, "L1S1.rfl", &error);
+	g_assert_no_error(error);
+	glClearColor(0, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	g_assert_true(lfx_level_draw_weapon(level, "Assault Rifle", "idle", 0, 0, 0, 0, 0, 0));
+	idle = capture(&coverage);
+	g_assert_cmpuint(coverage, >, 1000);
+	g_assert_cmpuint(coverage, <, 200000);
+	g_assert_true(lfx_level_draw_weapon(level, "Assault Rifle", "run", 0.15f, 0, 0, 0, 0, 0));
+	moving = capture(&coverage);
+	g_assert_cmpuint(coverage, >, 1000);
+	g_assert_cmpuint(moving, !=, idle);
+
+	/* Include both clip revisions and catch successful lookups that
+	 * nevertheless leave the view empty. */
+	for (i = 0; i < G_N_ELEMENTS(weapons); i++) {
+		g_test_message("Drawing %s", weapons[i]);
+		g_assert_true(lfx_level_draw_weapon(level, weapons[i], "idle", 0, 0, 0, 0, 0, 0));
+		capture(&coverage);
+		g_assert_cmpuint(coverage, >, 5000);
+		g_assert_cmpuint(coverage, <, 240000);
+	}
+
+	/* A visible target ten metres down the corridor should prompt
+	 * pursuit, followed by incoming fire after the aim delay. */
+	lfx_level_hostile_position(level, 0, &x, &y, &z);
+	for (i = 0; i < 40; i++) {
+		lfx_level_step_hostiles(level, x, y, z + 10, 1.0f / 60, &damage);
+		if (i == 0) {
+			g_assert_cmpfloat(damage, ==, 0);
+		}
+	}
+	lfx_level_hostile_position(level, 0, NULL, NULL, &after);
+	g_assert_cmpfloat(after, >, z + 1);
+	g_assert_cmpfloat(damage, >, 0);
+
+	lfx_level_place_hostile(level, 0, 0, -0.9f, 2);
+	lfx_level_step_hostiles(level, 0, -0.9f, 6, 0.2f, NULL);
+	lfx_level_draw_nearby(level, 0, 0, 0, 3);
+	idle = capture(&coverage);
+	g_assert_cmpuint(coverage, >, 5000);
+	g_assert_cmpuint(coverage, <, 200000);
+	lfx_level_damage_hostile(level, 0, 1);
+	lfx_level_step_hostiles(level, 0, -0.9f, 8, 0.1f, NULL);
+	lfx_level_draw_nearby(level, 0, 0, 0, 3);
+	moving = capture(&coverage);
+	g_assert_cmpuint(coverage, >, 5000);
+	g_assert_cmpuint(moving, !=, idle);
+	lfx_level_damage_hostile(level, 0, 10000);
+	lfx_level_draw_nearby(level, 0, 0, 0, 3);
+	capture(&coverage);
+	g_assert_cmpuint(coverage, ==, 0);
+}
+
+/* A surfaceless EGL display never opens a desktop window. */
+int
+main(
+	int    argc,
+	char **argv
+){
+	const EGLint attributes[] = {
+		EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+		EGL_DEPTH_SIZE, 24, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE
+	};
+	const EGLint size[] = { EGL_WIDTH, 800, EGL_HEIGHT, 500, EGL_NONE };
+	EGLDisplay display;
+	EGLConfig config;
+	EGLint count;
+	EGLSurface surface;
+	EGLContext context;
+	gint result;
+
+	g_test_init(&argc, &argv, NULL);
+	display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+	g_assert_true(eglInitialize(display, NULL, NULL));
+	g_assert_true(eglBindAPI(EGL_OPENGL_API));
+	g_assert_true(eglChooseConfig(display, attributes, &config, 1, &count));
+	g_assert_cmpint(count, ==, 1);
+	surface = eglCreatePbufferSurface(display, config, size);
+	context = eglCreateContext(display, config, EGL_NO_CONTEXT, NULL);
+	g_assert_true(eglMakeCurrent(display, surface, surface, context));
+	rlLoadExtensions((void *)eglGetProcAddress);
+	rlglInit(800, 500);
+	rlViewport(0, 0, 800, 500);
+	rlMatrixMode(RL_PROJECTION);
+	rlLoadIdentity();
+	rlFrustum(-0.061, 0.061, -0.038, 0.038, 0.05, 200);
+	rlMatrixMode(RL_MODELVIEW);
+	rlLoadIdentity();
+	rlRotatef(180, 0, 1, 0);
+	rlEnableDepthTest();
+	rlDisableBackfaceCulling();
+	g_test_add_func("/render/models", test_models);
+	result = g_test_run();
+	rlglClose();
+	eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglDestroyContext(display, context);
+	eglDestroySurface(display, surface);
+	eglTerminate(display);
+	return result;
+}

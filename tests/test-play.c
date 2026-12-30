@@ -1531,6 +1531,12 @@ test_pickup_and_credits(void)
 	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, ammo + 8);
 	g_assert_cmpstr(lfx_session_get_shot(loaded), ==, "pickup");
 
+	/* A box of ammunition cannot become the held weapon. */
+	lfx_level_add_item(level, "10gauge_ammo", x, y + 0.9f, z, 4);
+	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
+	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Shotgun");
+	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, ammo + 12);
+
 	lfx_level_add_item(level, "Remote Charges", x, y + 0.9f, z, 3);
 	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
 	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Remote Charges");
@@ -1643,12 +1649,45 @@ test_rifle_reload(void)
 	g_assert_cmpint(lfx_session_get_ammo(session), ==, 1);
 }
 
+/* Drive the keyboard path with two camera headings. Positive Z is
+ * forward at yaw zero, so the left edge of the image is positive X. */
+static void
+test_camera_strafe(void)
+{
+	g_autoptr(GByteArray) file = build_room();
+	g_autoptr(GError) error = NULL;
+	g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, &error);
+	g_autoptr(LfxSession) session = NULL;
+	gfloat x, y, z, start_x, start_z;
+
+	g_assert_no_error(error);
+	session = lfx_session_new(level);
+	g_assert_true(lfx_session_prepare(session, &error));
+	g_assert_no_error(error);
+	lfx_session_get_feet(session, &start_x, &y, &start_z);
+	lfx_session_set_look(session, 0, 0);
+	lfx_session_hold_key(GRL_KEY_A, TRUE);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	lfx_session_hold_key(GRL_KEY_A, FALSE);
+	lfx_session_get_feet(session, &x, &y, &z);
+	g_assert_cmpfloat(x, >, start_x);
+	g_assert_cmpfloat_with_epsilon(z, start_z, 0.001f);
+
+	lfx_session_set_look(session, G_PI_2, 0);
+	lfx_session_hold_key(GRL_KEY_D, TRUE);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	lfx_session_hold_key(GRL_KEY_D, FALSE);
+	lfx_session_get_feet(session, &x, &y, &z);
+	g_assert_cmpfloat(z, >, start_z);
+}
+
 int
 main(
 	int    argc,
 	char **argv
 ){
 	g_test_init(&argc, &argv, NULL);
+	g_test_add_func("/play/camera-strafe", test_camera_strafe);
 	g_test_add_func("/play/geomod-hole", test_geomod_hole);
 	g_test_add_func("/play/walk-and-hitscan", test_walk_and_hitscan);
 	g_test_add_func("/play/fight-to-death", test_fight_to_death);

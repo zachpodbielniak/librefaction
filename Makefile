@@ -102,6 +102,7 @@ help:
 	@echo "make            release build"
 	@echo "make DEBUG=1    debug build"
 	@echo "make tests      windowless GTest suite"
+	@echo "make test-render  installed weapon and character checks with surfaceless Mesa EGL"
 	@echo "make test-window  window and GPU checks on private headless mutter (WINDOW_DISPLAY=headless|host|xvfb; default headless)"
 	@echo "make gir        GObject Introspection"
 	@echo "make print-deps Fedora package names"
@@ -109,3 +110,8 @@ help:
 	@echo "make clean"
 
 include rules.mk
+
+.PHONY: test-render
+$(OUTDIR)/tests/render: EXE_LDFLAGS += -lEGL -lGL
+test-render: $(OUTDIR)/tests/render
+	@LD_LIBRARY_PATH=$(PROJECT_ROOT)/$(OUTDIR):$(LRG_LIBDIR) $<
