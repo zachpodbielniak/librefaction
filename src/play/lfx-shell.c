@@ -1350,6 +1350,15 @@ shell_input(LfxShell *self)
 		}
 		return;
 	}
+	/* Keep the final session alive while its completion frame is drawn. */
+	if (self->session != NULL && lfx_session_credits_done(self->session)
+		&& grl_input_is_key_down(GRL_KEY_ENTER)) {
+		self->mode = LFX_SHELL_MENU;
+		self->sub_menu = FALSE;
+		g_clear_object(&self->session);
+		set_status(self, "campaign complete");
+		return;
+	}
 	if (grl_input_is_key_pressed(GRL_KEY_ESCAPE)) {
 		self->mode = LFX_SHELL_MENU;
 		g_clear_object(&self->session);

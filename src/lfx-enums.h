@@ -47,7 +47,9 @@ typedef enum {
  * @LFX_MOVE_BACK: opposite the look direction (S)
  * @LFX_MOVE_RIGHT: to the look's right (D)
  * @LFX_MOVE_LEFT: to the look's left (A)
+ * @LFX_MOVE_SPRINT: run while held (Shift)
  * @LFX_MOVE_JUMP: a jump impulse (Space)
+ * @LFX_MOVE_RELOAD: reload the rifle (R)
  *
  * One horizontal step for #lfx_session_move.  Combinations are a
  * bitwise or.  Sprint and jump are separate flags.  Jump starts an
@@ -60,7 +62,8 @@ typedef enum {
 	LFX_MOVE_RIGHT = 1 << 2,
 	LFX_MOVE_LEFT = 1 << 3,
 	LFX_MOVE_SPRINT = 1 << 4,
-	LFX_MOVE_JUMP = 1 << 5
+	LFX_MOVE_JUMP = 1 << 5,
+	LFX_MOVE_RELOAD = 1 << 6
 } LfxMove;
 
 /**

@@ -181,6 +181,41 @@ stored_exit(
 	return TRUE;
 }
 
+/* Use at spawn must fail. Walk to the linked console and press again. */
+static void
+finish_campaign(
+	LfxSession *menu,
+	LfxSession *session
+){
+	LfxLevel *level;
+	gfloat tx;
+	gfloat tz;
+	guint frame;
+
+	level = lfx_session_get_level(session);
+	g_assert_cmpstr(lfx_level_get_file_name(level), ==, "L20S3.rfl");
+	lfx_level_trigger_position(level, 0, &tx, NULL, &tz, NULL);
+	for (frame = 0; frame < 120 && !lfx_session_credits_done(session); frame++) {
+		gfloat x;
+		gfloat y;
+		gfloat z;
+		gboolean use;
+
+		lfx_session_get_feet(session, &x, &y, &z);
+		use = frame == 0 || lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, NULL);
+		lfx_session_set_look(session, atan2f(tx - x, tz - z), 0.0f);
+		lfx_session_set_wish(menu, use ? LFX_MOVE_NONE : LFX_MOVE_FORWARD,
+			FALSE, use, FALSE, FALSE, FALSE, FALSE);
+		lfx_session_frame_loaded(menu, 1.0f / 60.0f);
+		if (frame == 0) {
+			g_assert_false(lfx_session_credits_done(session));
+		}
+	}
+	g_assert_true(lfx_session_credits_done(session));
+	g_assert_true(lfx_level_event_fired(level, 0));
+	g_assert_false(lfx_session_is_dead(session));
+}
+
 static void
 test_stored_exits_chain(void)
 {
@@ -220,9 +255,7 @@ test_stored_exits_chain(void)
 		before = g_strdup(lfx_level_get_file_name(level));
 		here = campaign_index_of(names, before);
 		if (g_strcmp0(before, "L20S3.rfl") == 0) {
-			lfx_session_tick(session, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
-			g_assert_cmpstr(lfx_session_get_shot(session), ==, "credits");
-			g_assert_true(lfx_session_credits_done(session));
+			finish_campaign(session, session);
 			break;
 		}
 		if (g_str_equal(before, "L7S3.rfl") || g_str_equal(before, "L14S2.rfl")) {
@@ -276,32 +309,7 @@ test_stored_exits_chain(void)
 				break;
 			}
 		} else {
-			/*
-			 * No later Load_Level.  Use runs the file's own finish
-			 * when it stores one, otherwise the campaign-order
-			 * fallback inside apply_use.  No trigger is planted.
-			 */
-			lfx_session_tick(session, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
-			/* Use at spawn can open a door. Walk clear before the next press. */
-			if (g_strcmp0(lfx_session_get_shot(session), "door open") == 0) {
-				guint step;
-
-				for (step = 0; step < 120 && lfx_session_get_level(session) == level; step++) {
-					lfx_session_tick(session, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
-				}
-				if (lfx_session_get_level(session) == level) {
-					lfx_session_tick(session, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
-				}
-			}
-			if (g_strcmp0(lfx_session_get_shot(session), "credits") == 0) {
-				g_assert_true(lfx_session_credits_done(session));
-				break;
-			}
-			if (g_strcmp0(lfx_session_get_shot(session), "next level") != 0
-				|| g_strcmp0(lfx_level_get_file_name(lfx_session_get_level(session)), before) == 0) {
-				g_test_message("%s no stored forward exit, shot %s", before, lfx_session_get_shot(session));
-				break;
-			}
+			g_error("Missing stored exit from %s", before);
 		}
 		if (g_str_equal(before, "L17S2.rfl")) {
 			g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, "L17S1.rfl");
@@ -328,12 +336,7 @@ test_stored_exits_chain(void)
 		names->len,
 		lfx_session_credits_done(session),
 		lfx_level_get_file_name(lfx_session_get_level(session)));
-	/*
-	 * Stored Load_Level links advance those maps.  A map with no
-	 * later link advances by the shipped campaign-order fallback.
-	 * The last map's Defuse_Nuke is the credits.  No trigger is planted.
-	 */
-	g_assert_cmpuint(advanced, >=, names->len - 2);
+	g_assert_cmpuint(advanced, ==, names->len - 1);
 	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, "L20S3.rfl");
 	g_assert_true(lfx_session_credits_done(session));
 }
@@ -751,6 +754,9 @@ aim_at_enemy(LfxSession *session)
 				continue;
 			}
 		}
+		if (g_str_equal(lfx_level_get_file_name(level), "L18S1.rfl") && z < 154.0f) {
+			continue;
+		}
 		if (g_str_equal(lfx_level_get_file_name(level), "L15S1.rfl") && i == 0) {
 			continue;
 		}
@@ -772,7 +778,7 @@ aim_at_enemy(LfxSession *session)
 			}
 		}
 		lfx_level_hostile_position(level, i, &hx, &hy, &hz);
-		hy += 1.0f;
+		hy += g_str_has_prefix(lfx_level_get_file_name(level), "L20") ? 1.6f : 1.0f;
 		range = hypotf(hx - x, hz - z);
 		if (range > 40.0f || !lfx_level_sight_clear(level, x, y, z, hx, hy, hz)) {
 			continue;
@@ -952,6 +958,7 @@ walk_to_exit(
 		steps = G_N_ELEMENTS(surface);
 	}
 
+	g_test_message("crossing %s", from);
 	hangar = g_str_equal(from, "L7S2.rfl");
 	session = lfx_session_frame_loaded(menu, 1.0f / 60.0f);
 	if (g_str_equal(from, "L15S4.rfl") && lfx_session_in_vehicle(session)) {
@@ -1107,6 +1114,17 @@ walk_to_exit(
 			lfx_level_trigger_position(level, index, &ex, &ey, &ez, &radius);
 			continue;
 		}
+		if ((g_str_has_prefix(from, "L20") || g_str_equal(from, "L18S1.rfl"))
+			&& (frames == 0 || lfx_session_get_ammo(session) <= 0)) {
+			guint wait;
+
+			control_frame(menu, LFX_MOVE_RELOAD, FALSE, FALSE);
+			for (wait = 0; wait < 82; wait++) {
+				control_frame(menu, LFX_MOVE_NONE, FALSE, FALSE);
+			}
+			g_assert_cmpint(lfx_session_get_ammo(session), >, 0);
+			continue;
+		}
 		/* Walk beyond the first of the paired door leaves at the lab. */
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == index
 			&& (!g_str_equal(from, "L17S4.rfl") || lfx_level_trigger_armed(level, index))
@@ -1248,8 +1266,10 @@ walk_to_exit(
 			continue;
 		}
 		move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
-		/* Delay the takeoff at the junction until the edge of the platform. */
-		if (catwalk && frames >= 840 && frames < 1100) {
+		if (g_str_equal(from, "L20S2.rfl") && x < 380.0f) {
+			/* Stay low beneath the ductwork. */
+			move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
+		} else if (catwalk && frames >= 840 && frames < 1100) {
 			if (z < 136.4f && z > 135.7f && y < -27.9f) {
 				move |= LFX_MOVE_JUMP;
 			}
@@ -1825,8 +1845,8 @@ test_l1s2_vehicle_drive(void)
 		lfx_session_in_vehicle(session) ? 1 : 0
 	);
 	lfx_session_tick(session, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
-	g_assert_cmpstr(lfx_session_get_shot(session), ==, "next level");
-	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), !=, before);
+	g_assert_cmpstr(lfx_session_get_shot(session), !=, "next level");
+	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, before);
 }
 
 /*
@@ -1845,14 +1865,13 @@ test_campaign_reached(void)
 	gfloat y;
 	gfloat z;
 	gint frames;
-	gboolean reached;
 	const gchar *file;
 
 	menu = walk_from_new_game();
 	session = lfx_shell_session(lfx_session_get_shell(menu));
 	/*
 	 * L1S2 is left by the stored driller, not by the player start.
-	 * Mount that entity and drive the vehicle volume it sits beside.
+	 * Drive through the yard and tunnel to the actual load boundary.
 	 */
 	{
 		guint i;
@@ -1885,30 +1904,6 @@ test_campaign_reached(void)
 				found = TRUE;
 				break;
 			}
-		}
-		g_assert_true(found);
-		found = FALSE;
-		tx = 0.0f;
-		tz = 0.0f;
-		n = lfx_level_get_n_triggers(lfx_session_get_level(session));
-		for (i = 0; i < n; i++) {
-			gfloat ty;
-			gfloat radius;
-			gfloat dx;
-			gfloat dz;
-
-			if (!lfx_level_trigger_needs_vehicle(lfx_session_get_level(session), i)) {
-				continue;
-			}
-			lfx_level_trigger_position(lfx_session_get_level(session), i, &tx, &ty, &tz, &radius);
-			dx = tx - vx;
-			dz = tz - vz;
-			if (dx * dx + dz * dz < 40.0f * 40.0f) {
-				found = TRUE;
-				break;
-			}
-			(void)ty;
-			(void)radius;
 		}
 		g_assert_true(found);
 		/* Steering targets trace the north rim of the pit and the outer ramp.
@@ -1954,28 +1949,40 @@ test_campaign_reached(void)
 		lfx_session_set_wish(menu, LFX_MOVE_NONE, FALSE, FALSE, FALSE, TRUE, FALSE, FALSE);
 		lfx_session_frame_loaded(menu, 1.0f / 60.0f);
 		g_assert_true(lfx_session_in_vehicle(session));
-		reached = FALSE;
-		for (frames = 0; frames < 400; frames++) {
-			guint inside;
-			gfloat yaw;
-			gfloat dx;
-			gfloat dz;
+		{
+			static const gfloat haul[][2] = {
+				{ 131, -10 }, { 131, 16 }, { 128, 30 }, { 120, 42 },
+				{ 109, 52 }, { 93, 61 }, { 70, 62 }, { 52, 62 }, { 48, 66 },
+				{ 51, 76 }, { 55, 86 }, { 58, 96 }
+			};
 
-			lfx_session_get_feet(session, &x, &y, &z);
-			if (lfx_level_trigger_at(
-				lfx_session_get_level(session),
-				x, y + 0.9f, z, TRUE, &inside
-			) && lfx_level_trigger_needs_vehicle(lfx_session_get_level(session), inside)) {
-				reached = TRUE;
-				break;
+			corner = 0;
+			for (frames = 0; frames < 2100; frames++) {
+				guint inside;
+				LfxLevel *level;
+				gboolean use;
+
+				level = lfx_session_get_level(session);
+				lfx_session_get_feet(session, &x, &y, &z);
+				g_assert_false(lfx_session_is_dead(session));
+				if (hypotf(58.2f - x, 96.0f - z) < 2.0f) {
+					break;
+				}
+				while (corner + 1 < G_N_ELEMENTS(haul)
+					&& hypotf(haul[corner][0] - x, haul[corner][1] - z) < 1.0f) {
+					corner++;
+				}
+				tx = haul[corner][0];
+				tz = haul[corner][1];
+				lfx_session_set_look(session, atan2f(tx - x, tz - z), 0.0f);
+				use = lfx_level_trigger_at(level, x, y + 0.9f, z, TRUE, &inside)
+					&& lfx_level_trigger_is_door(level, inside)
+					&& !lfx_level_door_is_open(level, inside);
+				control_frame(menu, LFX_MOVE_FORWARD, FALSE, use);
+				g_assert_true(lfx_session_get_level(session) == level);
 			}
-			dx = tx - x;
-			dz = tz - z;
-			yaw = atan2f(dx, dz);
-			lfx_session_set_look(session, yaw, 0.0f);
-			control_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE);
+			g_assert_cmpint(frames, <, 2100);
 		}
-		g_assert_true(reached);
 		control_frame(menu, LFX_MOVE_NONE, FALSE, TRUE);
 		g_assert_cmpstr(lfx_session_get_shot(session), ==, "next level");
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
@@ -2599,6 +2606,116 @@ test_campaign_reached(void)
 			{ 0, -17 }
 		};
 
+		/* Follow the downhill route in L18S1. */
+		static const gfloat downhill[][2] = {
+			{ 65, 63 }, { 65, 64 }, { 62, 70 }, { 59, 76 }, { 60, 82 },
+			{ 66, 80 }, { 72, 79 }, { 78, 77 }, { 82, 73 }, { 80, 72 },
+			{ 74, 72 }, { 68, 73 }, { 62, 75 }, { 57, 77 }, { 56, 79 },
+			{ 58, 84 }, { 60, 90 }, { 64, 94 }, { 70, 92 }, { 76, 92 },
+			{ 79, 95 }, { 81, 100 }, { 83, 106 }, { 83, 112 }, { 80, 117 },
+			{ 79, 119 }, { 75, 124 }, { 72, 129 }, { 70, 135 }, { 71, 137 },
+			{ 74, 142 }, { 78, 146 }, { 80, 152 }, { 81, 158 }, { 83, 164 },
+			{ 85, 170 }, { 88, 175 }, { 90, 181 }, { 91, 187 }, { 91, 193 },
+			{ 91, 199 }, { 93, 205 }, { 94, 211 }, { 96, 217 }, { 96, 223 },
+			{ 96, 226 }, { 97, 232 }, { 99, 236 }, { 103, 241 }
+		};
+
+		/* Follow the outpost route in L18S2. */
+		static const gfloat outpost[][2] = {
+			{ -37, -64 }, { -39, -62 }, { -43, -58 }, { -46, -53 }, { -48, -47 },
+			{ -49, -41 }, { -47, -35 }, { -44, -29 }, { -41, -23 }, { -37, -19 },
+			{ -33, -14 }, { -31, -8 }, { -29, -5 }, { -25, 0 }, { -22, 5 },
+			{ -19, 10 }, { -17, 16 }, { -17, 18 }, { -17, 24 }, { -18, 27 },
+			{ -20, 33 }, { -24, 34 }, { -30, 34 }, { -36, 35 }, { -40, 40 },
+			{ -40, 46 }, { -41, 48 }, { -45, 50 }, { -50, 50 }, { -56, 52 },
+			{ -60, 57 }, { -64, 60 }, { -66, 66 }, { -65, 72 }, { -65, 74 },
+			{ -67, 78 }, { -71, 76 }, { -74, 74 }, { -79, 70 }, { -83, 66 },
+			{ -86, 61 }, { -87, 55 }, { -89, 49 }
+		};
+
+		/* Follow the particle switch route in L18S3. */
+		static const gfloat particle_switch[][2] = {
+			{ -16, 375 }, { -22, 375 }, { -28, 373 }, { -34, 373 }, { -40, 371 },
+			{ -44, 366 }, { -48, 362 }, { -48, 360 }, { -49, 354 }, { -50, 353 },
+			{ -50, 347 }, { -50, 341 }, { -50, 335 }, { -50, 329 }, { -50, 323 },
+			{ -49, 317 }, { -49, 311 }, { -51, 305 }, { -52, 304 }, { -57, 301 },
+			{ -63, 298 }, { -67, 299 }, { -73, 300 }, { -79, 299 }, { -81, 300 },
+			{ -87, 303 }, { -91, 305 }, { -95, 308 }, { -99, 312 }, { -105, 313 },
+			{ -109, 309 }, { -112, 309 }, { -114, 310 }, { -125, 305 }, { -139, 304 },
+			{ -165, 305 }, { -165, 344 }, { -188, 346 }, { -202, 346 }, { -207, 350 }
+		};
+
+		/* Follow the landing route in L19S1. */
+		static const gfloat landing[][2] = {
+			{ 0, -6 }, { 9, -9 }, { 10, -16 }
+		};
+
+		/* Follow the access ramp route in L19S2A. */
+		static const gfloat access_ramp[][2] = {
+			{ 8, -14 }, { 9, -12 }, { 9, -6 }, { 10, -3 }, { 9, 2 },
+			{ 10, 8 }, { 12, 10 }, { 16, 14 }, { 22, 15 }, { 28, 15 },
+			{ 34, 14 }, { 37, 14 }, { 43, 15 }, { 47, 16 }, { 49, 18 },
+			{ 51, 24 }, { 51, 28 }, { 51, 34 }, { 52, 40 }, { 52, 44 },
+			{ 52, 50 }
+		};
+
+		/* Follow the second gate route in L19S2B. */
+		static const gfloat second_gate[][2] = {
+			{ 38, -24 }, { 38, -20 }, { 38, -17 }, { 36, -12 }, { 36, -6 },
+			{ 33, -2 }, { 29, -1 }, { 24, 0 }, { 18, 1 }, { 12, 1 },
+			{ 9, 1 }, { 6, 1 }, { 6, 5 }
+		};
+
+		/* Follow the high bridge route in L19S3. */
+		static const gfloat high_bridge[][2] = {
+			{ 20, 71 }, { 28, 72 }, { 29, 74 }, { 29, 94 }, { 35, 93 },
+			{ 43, 93 }, { 46, 93 }, { 50, 92 }, { 52, 94 }, { 52, 98 },
+			{ 52, 104 }, { 52, 110 }, { 52, 116 }, { 52, 122 }, { 52, 128 },
+			{ 53, 134 }, { 54, 140 }, { 53, 146 }, { 52, 147 }, { 52, 151 },
+			{ 56, 155 }, { 60, 160 }
+		};
+
+		/* Follow the hangar exit route in L20S1. */
+		static const gfloat hangar_exit[][2] = {
+			{ 16, -18 }, { 19, -19 }, { 22, -21 }, { 26, -25 }, { 30, -29 },
+			{ 34, -33 }, { 38, -37 }, { 39, -38 }, { 43, -41 }, { 49, -41 },
+			{ 52, -44 }, { 56, -48 }, { 60, -52 }, { 59, -58 }, { 61, -62 },
+			{ 61, -68 }, { 61, -74 }, { 61, -80 }, { 61, -86 }, { 62, -87 },
+			{ 66, -87 }, { 72, -87 }, { 78, -88 }, { 82, -89 }, { 88, -90 },
+			{ 94, -92 }, { 100, -94 }, { 106, -95 }, { 112, -97 }, { 118, -99 },
+			{ 122, -99 }, { 128, -102 }
+		};
+
+		/* Follow the final approach route in L20S2. */
+		static const gfloat final_approach[][2] = {
+			{ 135, -102 }, { 137, -104 }, { 141, -108 }, { 144, -113 }, { 146, -116 },
+			{ 146, -122 }, { 145, -128 }, { 144, -131 }, { 146, -134 }, { 146, -140 },
+			{ 145, -146 }, { 141, -150 }, { 137, -154 }, { 133, -158 }, { 128, -162 },
+			{ 122, -163 }, { 116, -161 }, { 113, -160 }, { 110, -163 }, { 104, -163 },
+			{ 98, -161 }, { 95, -160 }, { 86, -161 }, { 86, -166 }, { 86, -172 },
+			{ 90, -178 }, { 90, -184 }, { 89, -190 }, { 88, -193 }, { 90, -197 },
+			{ 92, -199 }, { 96, -203 }, { 102, -206 }, { 106, -206 }, { 112, -205 },
+			{ 115, -204 }, { 118, -206 }, { 124, -206 }, { 130, -205 }, { 133, -204 },
+			{ 136, -206 }, { 142, -206 }, { 148, -205 }, { 151, -204 }, { 156, -206 },
+			{ 162, -205 }, { 163, -205 }, { 164, -206 }, { 168, -210 }, { 172, -214 },
+			{ 176, -218 }, { 180, -222 }, { 184, -226 }, { 188, -230 }, { 192, -234 },
+			{ 196, -238 }, { 202, -241 }, { 205, -241 }, { 206, -242 }, { 212, -243 },
+			{ 218, -243 }, { 224, -241 }, { 225, -241 }, { 229, -242 }, { 231, -243 },
+			{ 231, -245 }, { 235, -249 }, { 238, -255 }, { 237, -261 }, { 236, -264 },
+			{ 238, -267 }, { 238, -273 }, { 237, -279 }, { 236, -282 }, { 238, -285 },
+			{ 238, -291 }, { 237, -297 }, { 236, -300 }, { 238, -304 }, { 240, -306 },
+			{ 244, -310 }, { 248, -314 }, { 254, -314 }, { 260, -314 }, { 266, -312 },
+			{ 269, -311 }, { 272, -314 }, { 278, -314 }, { 284, -314 }, { 290, -312 },
+			{ 293, -311 }, { 298, -314 }, { 302, -318 }, { 306, -323 }, { 307, -329 },
+			{ 307, -335 }, { 305, -341 }, { 304, -344 }, { 306, -348 }, { 310, -352 },
+			{ 314, -356 }, { 320, -358 }, { 326, -357 }, { 327, -358 }, { 332, -362 },
+			{ 333, -363 }, { 333, -365 }, { 334, -366 }, { 338, -370 }, { 342, -374 },
+			{ 348, -376 }, { 353, -380 }, { 355, -382 }, { 361, -384 }, { 367, -386 },
+			{ 373, -388 }, { 379, -390 }, { 385, -391 }, { 391, -393 }, { 397, -395 },
+			{ 400, -405 }, { 404, -405 }, { 412, -412 }, { 424, -412 }, { 440, -412 },
+			{ 454, -412 }
+		};
+
 		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
@@ -2658,10 +2775,26 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L17S1.rfl", "L17S3.rfl", station_return_path, G_N_ELEMENTS(station_return_path));
 		walk_to_exit(menu, names, "L17S3.rfl", "L17S4.rfl", escape_pod, G_N_ELEMENTS(escape_pod));
 		walk_to_exit(menu, names, "L17S4.rfl", "L18S1.rfl", pod_hatch, G_N_ELEMENTS(pod_hatch));
+		walk_to_exit(menu, names, "L18S1.rfl", "L18S2.rfl", downhill, G_N_ELEMENTS(downhill));
+		walk_to_exit(menu, names, "L18S2.rfl", "L18S3.rfl", outpost, G_N_ELEMENTS(outpost));
+		walk_to_exit(menu, names, "L18S3.rfl", "L19S1.rfl", particle_switch, G_N_ELEMENTS(particle_switch));
+		walk_to_exit(menu, names, "L19S1.rfl", "L19S2A.rfl", landing, G_N_ELEMENTS(landing));
+		walk_to_exit(menu, names, "L19S2A.rfl", "L19S2B.rfl", access_ramp, G_N_ELEMENTS(access_ramp));
+		walk_to_exit(menu, names, "L19S2B.rfl", "L19S3.rfl", second_gate, G_N_ELEMENTS(second_gate));
+		walk_to_exit(menu, names, "L19S3.rfl", "L20S1.rfl", high_bridge, G_N_ELEMENTS(high_bridge));
+		walk_to_exit(menu, names, "L20S1.rfl", "L20S2.rfl", hangar_exit, G_N_ELEMENTS(hangar_exit));
+		walk_to_exit(menu, names, "L20S2.rfl", "L20S3.rfl", final_approach, G_N_ELEMENTS(final_approach));
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
 	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L18S1.rfl");
+	g_assert_cmpstr(file, ==, "L20S3.rfl");
+	finish_campaign(menu, session);
+	/* The shell owns the last session until the player dismisses it. */
+	lfx_session_hold_key(GRL_KEY_ENTER, TRUE);
+	lfx_shell_input(lfx_session_get_shell(menu));
+	lfx_session_hold_key(GRL_KEY_ENTER, FALSE);
+	g_assert_cmpint(lfx_shell_get_mode(lfx_session_get_shell(menu)), ==, LFX_SHELL_MENU);
+	g_assert_null(lfx_shell_session(lfx_session_get_shell(menu)));
 }
 
 static void

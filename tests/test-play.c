@@ -1565,11 +1565,7 @@ test_pickup_and_credits(void)
 	g_assert_cmpstr(lfx_session_get_shot(loaded), ==, "next level");
 	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(loaded)), ==, "L1S2.rfl");
 
-	/*
-	 * The last campaign file.  Use with no exit volume and a
-	 * Defuse_Nuke event is the credits.  The shell returns to the
-	 * menu through the same note the window's frame calls.
-	 */
+	/* Use only finishes the campaign inside the final console volume. */
 	{
 		g_autoptr(LfxLevel) last = NULL;
 		g_autoptr(LfxSession) end = NULL;
@@ -1585,10 +1581,66 @@ test_pickup_and_credits(void)
 		g_assert_true(lfx_session_prepare(end, &error));
 		g_assert_no_error(error);
 		lfx_session_tick(end, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
+		g_assert_false(lfx_session_credits_done(end));
+		lfx_session_set_look(end, -0.2f, 0.0f);
+		for (shots = 0; shots < 90; shots++) {
+			gfloat px;
+			gfloat py;
+			gfloat pz;
+
+			lfx_session_get_feet(end, &px, &py, &pz);
+			if (lfx_level_trigger_at(last, px, py + 0.9f, pz, FALSE, NULL)) {
+				break;
+			}
+			lfx_session_tick(end, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
+		}
+		lfx_session_tick(end, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
 		g_assert_cmpstr(lfx_session_get_shot(end), ==, "credits");
 		g_assert_true(lfx_session_credits_done(end));
 		g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(end)), ==, last_name);
 	}
+}
+
+/* A reload takes simulation time and draws only from the saved reserve. */
+static void
+test_rifle_reload(void)
+{
+	g_autoptr(GByteArray) file = NULL;
+	g_autoptr(LfxLevel) level = NULL;
+	g_autoptr(LfxSession) session = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *blob = NULL;
+	guint i;
+
+	file = build_room();
+	level = lfx_level_load(file->data, file->len, &error);
+	g_assert_no_error(error);
+	session = lfx_session_new(level);
+	g_assert_true(lfx_session_prepare(session, &error));
+	g_assert_no_error(error);
+	lfx_session_set_wish(session, LFX_MOVE_RELOAD, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE);
+	lfx_session_frame_loaded(session, 1.0f / 60.0f);
+	g_assert_false(lfx_session_fire(session));
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 30);
+	for (i = 0; i < 82; i++) {
+		lfx_session_frame_loaded(session, 1.0f / 60.0f);
+	}
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 42);
+	blob = lfx_session_save(session, "room");
+	g_assert_nonnull(strstr(blob, "reserve 188\n"));
+	g_assert_true(lfx_session_load_save(session, "lfx-save 1\nlevel room\nfeet 0 0 0\nhealth 100\nammo 0\nreserve 3\n", NULL, &error));
+	g_assert_no_error(error);
+	for (i = 0; i < 180; i++) {
+		lfx_session_tick(session, LFX_MOVE_RELOAD, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
+	}
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 3);
+	/* A held mouse button repeats without another input edge. */
+	lfx_session_hold_mouse(GRL_MOUSE_BUTTON_LEFT, TRUE);
+	for (i = 0; i < 10; i++) {
+		lfx_session_frame_loaded(session, 1.0f / 60.0f);
+	}
+	lfx_session_hold_mouse(GRL_MOUSE_BUTTON_LEFT, FALSE);
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 1);
 }
 
 int
@@ -1602,6 +1654,7 @@ main(
 	g_test_add_func("/play/fight-to-death", test_fight_to_death);
 	g_test_add_func("/play/loaded-fight", test_loaded_fight);
 	g_test_add_func("/play/training-actions", test_training_actions);
+	g_test_add_func("/play/rifle-reload", test_rifle_reload);
 	g_test_add_func("/play/save-and-vehicle", test_save_and_vehicle);
 	g_test_add_func("/play/use-finishes-exit", test_use_finishes_exit);
 	g_test_add_func("/play/hostile-kills", test_hostile_kills);

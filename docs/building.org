@@ -20,6 +20,19 @@ Add these to the image build.  A transient =bootc usr-overlay= is only for a pac
 | libregnum extras | =openssl-devel sqlite-devel zlib-ng-compat-devel= |
 | =make test-window= private display | =mutter dbus-daemon= |
 
+* Worktrees
+
+For a worktree with an empty submodule directory, point =LIBREGNUM_DIR= at the matching engine checkout. Run from the main project directory with the engine on =feat/librefaction-changes= and at the revision pinned by the worktree.
+
+#+begin_src bash
+export LIBREGNUM_DIR="$PWD/deps/libregnum"
+make -C trees/runtime all
+make -C trees/runtime gir
+make -C trees/runtime tests
+trees/runtime/build/release/librefaction --list-installs
+trees/runtime/build/release/librefaction
+#+end_src
+
 * Targets
 
 - =make= builds libregnum (submodule, =BUILD_EXAMPLES=0 =BUILD_TESTS=0 =STEAM=0 =CAD=0 =MCP=0), then =liblibrefaction= and =librefaction=.

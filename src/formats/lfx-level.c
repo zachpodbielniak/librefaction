@@ -369,6 +369,8 @@ typedef struct {
 	gfloat y;
 	gfloat z;
 	gfloat radius;
+	gfloat axes[9];
+	gfloat size[3];
 	gboolean use_key;
 	gboolean automatic;
 	gboolean in_vehicle;
@@ -1675,7 +1677,19 @@ parse_trigger(
 				return FALSE;
 			}
 		} else {
-			if (!skip(reader, 36 + 12) || !read_u8(reader, &flag)) {
+			guint axis;
+
+			for (axis = 0; axis < 9; axis++) {
+				if (!read_f32(reader, &trigger.axes[axis])) {
+					return FALSE;
+				}
+			}
+			for (axis = 0; axis < 3; axis++) {
+				if (!read_f32(reader, &trigger.size[axis])) {
+					return FALSE;
+				}
+			}
+			if (!read_u8(reader, &flag)) {
 				return FALSE;
 			}
 			radius = 4.0f;
@@ -6139,7 +6153,36 @@ lfx_level_trigger_at(
 		dz = z - trigger->z;
 		d = dx * dx + dy * dy + dz * dz;
 		if (d > trigger->radius * trigger->radius) {
-			continue;
+			guint axis;
+			gint link;
+
+			/* Tall hangar exits span multiple decks. Project onto
+			 * the stored local axes beyond the interaction radius. */
+			if (trigger->size[2] <= 2.0f * trigger->radius || fabsf(dy) <= trigger->radius) {
+				continue;
+			}
+			for (axis = 0; axis < 3; axis++) {
+				const gfloat *v;
+
+				v = &trigger->axes[axis * 3];
+				if (!(fabsf(dx * v[0] + dy * v[1] + dz * v[2]) <= trigger->size[axis] * 0.5f)) {
+					break;
+				}
+			}
+			if (axis < 3) {
+				continue;
+			}
+			for (link = 0; link < trigger->n_links; link++) {
+				gint event;
+
+				event = lfx_level_exit_event(self, trigger->links[link], NULL);
+				if (trigger->in_vehicle || (event >= 0 && g_strcmp0(lfx_level_event_kind(self, event), "Load_Level") == 0)) {
+					break;
+				}
+			}
+			if (link == trigger->n_links) {
+				continue;
+			}
 		}
 		if (!found || d < best_d) {
 			best = i;
