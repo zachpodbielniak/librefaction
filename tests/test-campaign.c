@@ -116,19 +116,19 @@ campaign_index_of(
 }
 
 /*
- * Stand in a volume the loader stored, then tick use.  The volume's
- * linked Load_Level must name a later campaign file.  The last map
- * ends on Defuse_Nuke.  No trigger is planted.
+ * Find a stored Load_Level link to the requested file. Without a target,
+ * choose the earliest later campaign entry for the assisted traversal.
  */
 static gboolean
-stored_forward_exit(
-	LfxLevel  *level,
-	GPtrArray *names,
-	gint       here,
-	guint     *index,
-	gfloat    *x,
-	gfloat    *y,
-	gfloat    *z
+stored_exit(
+	LfxLevel    *level,
+	GPtrArray   *names,
+	gint         here,
+	const gchar *target,
+	guint       *index,
+	gfloat      *x,
+	gfloat      *y,
+	gfloat      *z
 ){
 	guint i;
 	gint best_trigger;
@@ -160,7 +160,9 @@ stored_forward_exit(
 					continue;
 				}
 				dest = campaign_index_of(names, text);
-				if (dest <= here || dest >= best_dest) {
+				if (dest < 0 || (target != NULL
+					? dest != campaign_index_of(names, target)
+					: dest <= here || dest >= best_dest)) {
 					continue;
 				}
 				best_dest = dest;
@@ -218,7 +220,7 @@ test_stored_exits_chain(void)
 			g_assert_true(lfx_session_credits_done(session));
 			break;
 		}
-		if (stored_forward_exit(level, names, here, &index, &x, &y, &z)) {
+		if (stored_exit(level, names, here, NULL, &index, &x, &y, &z)) {
 			lfx_session_set_feet(session, x + 40.0f, y - 0.9f, z);
 			lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
 			lfx_session_set_feet(session, x, y - 0.9f, z);
@@ -362,9 +364,9 @@ test_vehicle_exit(void)
 }
 
 /*
- * Walk from the player start toward the stored forward exit.  No
+ * Walk from the player start toward the stored return exit.  No
  * teleport.  The session tick is the only mover.  A door in the way
- * is opened with use.  L4S4's exit is in the start room, so the walk
+ * is opened with use.  L4S4's return to L4S5 is in the start room, so the walk
  * reaches it.  Use there loads the next file through the same tick.
  */
 static void
@@ -384,16 +386,16 @@ test_walked_exit(void)
 	gfloat z;
 	gint frames;
 	gboolean reached;
-	const gchar *before;
 
 	install = open_install();
 	names = lfx_campaign_level_names(install);
 	level = lfx_level_load_named(install, "L4S4.rfl", &error);
 	g_assert_no_error(error);
-	g_assert_true(stored_forward_exit(
+	g_assert_true(stored_exit(
 		level,
 		names,
 		campaign_index_of(names, "L4S4.rfl"),
+		"L4S5.rfl",
 		&index,
 		&ex,
 		&ey,
@@ -403,7 +405,6 @@ test_walked_exit(void)
 	lfx_session_set_install(session, install);
 	g_assert_true(lfx_session_prepare(session, &error));
 	g_assert_no_error(error);
-	before = lfx_level_get_file_name(lfx_session_get_level(session));
 	reached = FALSE;
 	for (frames = 0; frames < 1800 && !reached; frames++) {
 		gfloat dx;
@@ -459,11 +460,11 @@ test_walked_exit(void)
 				lfx_level_trigger_is_exit(lfx_session_get_level(session), stood));
 		}
 	}
-	lfx_level_trigger_arm(lfx_session_get_level(session), index);
+	g_assert_true(lfx_level_trigger_armed(lfx_session_get_level(session), index));
 	lfx_session_tick(session, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE, 1.0f / 60.0f);
 	g_test_message("shot %s", lfx_session_get_shot(session));
 	g_assert_cmpstr(lfx_session_get_shot(session), ==, "next level");
-	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), !=, before);
+	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, "L4S5.rfl");
 	(void)ey;
 }
 
@@ -559,10 +560,11 @@ walk_from_new_game(void)
 	g_assert_cmpstr(lfx_level_get_file_name(level), ==, "L1S1.rfl");
 	g_assert_no_error(error);
 	g_assert_cmpuint(lfx_level_get_n_movers(level), >, 0);
-	g_assert_true(stored_forward_exit(
+	g_assert_true(stored_exit(
 		level,
 		names,
 		campaign_index_of(names, "L1S1.rfl"),
+		NULL,
 		&index,
 		&ex,
 		&ey,
@@ -782,19 +784,22 @@ walk_to_exit(
 	gfloat z;
 	gint frames;
 	gboolean reached;
+	gfloat radius;
 
 	session = lfx_session_frame_loaded(menu, 1.0f / 60.0f);
 	level = lfx_session_get_level(session);
 	g_assert_cmpstr(lfx_level_get_file_name(level), ==, from);
-	g_assert_true(stored_forward_exit(
+	g_assert_true(stored_exit(
 		level,
 		names,
 		campaign_index_of(names, from),
+		to,
 		&index,
 		&ex,
 		&ey,
 		&ez
 	));
+	lfx_level_trigger_position(level, index, &ex, &ey, &ez, &radius);
 	reached = FALSE;
 	for (frames = 0; frames < 8000 && !reached; frames++) {
 		gfloat wx;
@@ -818,6 +823,14 @@ walk_to_exit(
 			break;
 		}
 		use = FALSE;
+		if (frames == 0 && g_str_equal(from, "L4S5.rfl")) {
+			/* The other branch's default start is over 30 m away. */
+			g_assert_cmpfloat(hypotf(x - 116.5f, z + 37.0f), <, 4.0f);
+		}
+		if (frames == 0 && g_str_equal(from, "L5S4.rfl")) {
+			/* This passage moves with the map origin. */
+			g_assert_cmpfloat(hypotf(x - 85.0f, z - 28.0f), <, 4.0f);
+		}
 		/* A recalled car used to launch the player above this shaft. */
 		if (g_str_equal(from, "L4S1a.rfl")) {
 			g_assert_cmpfloat(y, <, 80.0f);
@@ -859,7 +872,12 @@ walk_to_exit(
 			continue;
 		}
 		move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
-		if ((route != shaft || corner < 6) && frames % 60 == 0) {
+		/* Delay the takeoff at the junction until the edge of the platform. */
+		if (g_str_equal(from, "L4S5.rfl") && frames >= 350) {
+			if (frames % 60 == 4) {
+				move |= LFX_MOVE_JUMP;
+			}
+		} else if ((route != shaft || corner < 6) && frames % 60 == 0) {
 			move |= LFX_MOVE_JUMP;
 		}
 		/* These call switches are separate from the moving door slabs. */
@@ -868,6 +886,14 @@ walk_to_exit(
 			use = TRUE;
 		}
 		control_frame(menu, (use || fire) ? LFX_MOVE_NONE : move, fire, use);
+		/* A facing door can win over a closer switch in the same volume.
+		 * Check the last position before dereferencing any old map data. */
+		if (lfx_session_get_level(session) != level) {
+			g_assert_cmpfloat(hypotf(hypotf(x - ex, z - ez), y + 0.9f - ey), <=, radius);
+			g_assert_cmpstr(lfx_session_get_shot(session), ==, "next level");
+			g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, to);
+			return;
+		}
 	}
 	g_test_message(
 		"frames %d dead %d feet %.1f %.1f %.1f health %.1f",
@@ -931,10 +957,11 @@ test_l7s1_walked_exit(void)
 	names = lfx_campaign_level_names(install);
 	level = lfx_level_load_named(install, "L7S1.rfl", &error);
 	g_assert_no_error(error);
-	g_assert_true(stored_forward_exit(
+	g_assert_true(stored_exit(
 		level,
 		names,
 		campaign_index_of(names, "L7S1.rfl"),
+		"L7S2.rfl",
 		&index,
 		&ex,
 		&ey,
@@ -1730,6 +1757,87 @@ test_campaign_reached(void)
 			{ 41, 69 }, { 57, 34 }, { 62, 29 }
 		};
 
+		/* Cross the lower valley, double back along the ramp and follow the ridge. */
+		static const gfloat ridge[][2] = {
+			{ 64, 28 }, { 68, 22 }, { 55, 14 }, { 43, 9 }, { 39, 0 },
+			{ 41, -7 }, { 47, -6 }, { 51, -3 }, { 56.5, 0 }, { 56.5, -3 },
+			{ 53, -5 }, { 51, -7 }, { 45, -12 }, { 39, -18 }, { 34, -23 },
+			{ 30, -31 }, { 34, -39 }, { 43, -48 }
+		};
+
+		/* Stay on the catwalk as it turns alongside the shaft. */
+		static const gfloat catwalk[][2] = {
+			{ 58, -58 }, { 65, -59 }, { 76, -59 }, { 79, -58 }, { 79, -48 },
+			{ 85, -48 }, { 90.7, -47 }, { 90.7, -40 }, { 93, -39 }, { 101, -39 },
+			{ 101, -45 }
+		};
+
+		/* Jump for the beam and follow it to the upper tunnel. */
+		static const gfloat bridge[][2] = {
+			{ 100, -81 }, { 107, -82 }, { 112, -84 }, { 121, -85 }, { 122, -75 },
+			{ 115, -75 }, { 115, -71 }, { 117, -71 }, { 117, -65 }, { 114, -64 },
+			{ 114, -60 }, { 115, -53 }, { 116, -38 }
+		};
+
+		/* Take the shared entrance across the shaft to the far passage. */
+		static const gfloat junction[][2] = {
+			{ 117, -24 }, { 118, -15 }, { 118, -8 }, { 125, -3 }, { 124, 1 },
+			{ 128, 3 }, { 140, 1 }, { 140, -20 }
+		};
+
+		/* Follow the walkway around the pit to the linked door. */
+		static const gfloat plant[][2] = {
+			{ 140, -31 }, { 146, -43 }, { 150, -52 }, { 156, -56 }, { 175, -56 },
+			{ 187, -56 }, { 194, -62 }, { 194, -86 }, { 189, -93 }, { 192, -98 },
+			{ 194, -105 }, { 201, -111 }, { 210, -113 }, { 222, -113 }, { 222, -125 }
+		};
+
+		/* Use each gate along the straight passage. */
+		static const gfloat gates[][2] = {
+			{ -4, -7 }, { 17, -7 }, { 17, -68 }, { 14, -72 }, { 14, -87 }
+		};
+
+		/* Follow the switchback down to the lower exit. */
+		static const gfloat switchback[][2] = {
+			{ -3, 16 }, { -12, 15 }, { -12, 3 }, { -39, 3 }, { -39, -28 },
+			{ -44, -28 }, { -44, -9 }, { -52, -9 }
+		};
+
+		/* Descend through the lower passage toward the far side. */
+		static const gfloat slope[][2] = {
+			{ 108, 19 }, { 83, 18 }, { 83, 2 }, { 65, 2 }, { 40, 2 },
+			{ 28, 8 }, { 10, 10 }, { -10, 0 }, { -38, 0 }, { -58, -2 },
+			{ -80, -11 }, { -100, -21 }, { -111, -24 }
+		};
+
+		/* Descend to the track and round the stair divider at the far station. */
+		static const gfloat tram[][2] = {
+			{ 76, 25 }, { 60, 19 }, { 49, 16 }, { 35, 12 }, { 20, 5 },
+			{ -10, -17 }, { -40, -17 }, { -44.6, -20 }, { -45, -22 }, { -55, -20 },
+			{ -60, -20 }, { -63, -21 }, { -63, -32 }, { -70, -32 }, { -70, -26 },
+			{ -174, -26 }, { -179, -36 }, { -183, -36 }, { -183, -27 }, { -185.5, -27 },
+			{ -185, -34 }
+		};
+
+		/* Follow the long corridor past the overlapping door volumes. */
+		static const gfloat corridor[][2] = {
+			{ 11, -4.6 }, { 6, -4.6 }, { 4, 0 }, { 4, 27 }, { 45, 27 },
+			{ 50, 35 }, { 57, 40 }, { 90, 44 }, { 99, 44 }
+		};
+
+		/* Use the lower hallway beneath the overhead walkway. */
+		static const gfloat underpass[][2] = {
+			{ -59, 9 }, { -54, 9 }, { -20, 9 }, { -12, 10 }, { -10, 0 },
+			{ 8, 0 }, { 8, 10 }, { 65, 11 }, { 72, 21 }, { 85, 21 },
+			{ 85, -5 }
+		};
+
+		/* Turn away from the checkpoint and follow the winding passage. */
+		static const gfloat bend[][2] = {
+			{ 12, 12 }, { 14, 18 }, { 24, 18 }, { 31, 12 }, { 32, 0 },
+			{ 33, -8 }, { 40, -13 }, { 43, -18 }, { 51, -20 }
+		};
+
 		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
@@ -1738,10 +1846,23 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L3S3.rfl", "L3S4.rfl", gallery, G_N_ELEMENTS(gallery));
 		walk_to_exit(menu, names, "L3S4.rfl", "L4S1a.rfl", lower_hall, G_N_ELEMENTS(lower_hall));
 		walk_to_exit(menu, names, "L4S1a.rfl", "L4S1b.rfl", descent, G_N_ELEMENTS(descent));
+		walk_to_exit(menu, names, "L4S1b.rfl", "L4S2.rfl", ridge, G_N_ELEMENTS(ridge));
+		walk_to_exit(menu, names, "L4S2.rfl", "L4S3.rfl", catwalk, G_N_ELEMENTS(catwalk));
+		walk_to_exit(menu, names, "L4S3.rfl", "L4S5.rfl", bridge, G_N_ELEMENTS(bridge));
+		walk_to_exit(menu, names, "L4S5.rfl", "L4S4.rfl", junction, G_N_ELEMENTS(junction));
+		walk_to_exit(menu, names, "L4S4.rfl", "L5S1.rfl", plant, G_N_ELEMENTS(plant));
+		walk_to_exit(menu, names, "L5S1.rfl", "L5S2.rfl", gates, G_N_ELEMENTS(gates));
+		walk_to_exit(menu, names, "L5S2.rfl", "L5S3.rfl", switchback, G_N_ELEMENTS(switchback));
+		walk_to_exit(menu, names, "L5S3.rfl", "L5S4.rfl", slope, G_N_ELEMENTS(slope));
+		walk_to_exit(menu, names, "L5S4.rfl", "L6S1.rfl", tram, G_N_ELEMENTS(tram));
+		walk_to_exit(menu, names, "L6S1.rfl", "L6S2.rfl", corridor, G_N_ELEMENTS(corridor));
+		walk_to_exit(menu, names, "L6S2.rfl", "L6S3.rfl", NULL, 0);
+		walk_to_exit(menu, names, "L6S3.rfl", "L7S1.rfl", underpass, G_N_ELEMENTS(underpass));
+		walk_to_exit(menu, names, "L7S1.rfl", "L7S2.rfl", bend, G_N_ELEMENTS(bend));
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
 	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L4S1b.rfl");
+	g_assert_cmpstr(file, ==, "L7S2.rfl");
 }
 
 static void

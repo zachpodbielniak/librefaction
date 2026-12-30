@@ -94,6 +94,7 @@ extern LfxGlEnum glCheckFramebufferStatus(LfxGlEnum target);
  * that ramp without treating a wall as a floor.
  */
 #define STEP_HEIGHT (0.45f)
+#define LEDGE_REACH (2.15f)
 #define MAX_SLOPE (60.0f)
 #define MOUSE_SENS (0.0025f)
 #define MAX_PITCH (1.45f)
@@ -1436,6 +1437,64 @@ move_on_climb(
 	return TRUE;
 }
 
+/*
+ * At the top of a forward jump a player can catch a ledge within
+ * arm's reach. Sweep up first and then across so a low ceiling or
+ * a solid partition blocks the pull-up even if the far side is clear.
+ */
+static gboolean
+catch_ledge(
+	LfxSession *self,
+	gfloat      dx,
+	gfloat      dz
+){
+	LrgCollisionMesh *mesh;
+	LrgCollisionHit hit;
+	gfloat down[3] = { 0.0f, -1.0f, 0.0f };
+	gfloat up[3] = { 0.0f, 0.0f, 0.0f };
+	gfloat across[3];
+	gfloat probe[3];
+	gfloat raised[3];
+	gfloat length;
+	gfloat rise;
+
+	length = hypotf(dx, dz);
+	if (length < 1e-5f) {
+		return FALSE;
+	}
+	mesh = lfx_level_collision(self->level, NULL);
+	across[0] = dx / length;
+	across[1] = 0.0f;
+	across[2] = dz / length;
+	probe[0] = self->feet[0] + across[0];
+	probe[1] = self->feet[1] + (LEDGE_REACH + 0.05f);
+	probe[2] = self->feet[2] + across[2];
+	if (!lrg_collision_mesh_raycast(mesh, probe, down, (LEDGE_REACH + 0.05f), &hit)
+		|| fabsf(hit.normal[1]) < 0.7f) {
+		return FALSE;
+	}
+	rise = (LEDGE_REACH + 0.05f) - hit.distance;
+	if (rise < STEP_HEIGHT || rise > LEDGE_REACH) {
+		return FALSE;
+	}
+	up[1] = rise + 0.05f;
+	if (lrg_collision_mesh_sweep_capsule(mesh, self->feet, CAPSULE_RADIUS, CAPSULE_HEIGHT, up, NULL)) {
+		return FALSE;
+	}
+	memcpy(raised, self->feet, sizeof(raised));
+	raised[1] += up[1];
+	if (lrg_collision_mesh_sweep_capsule(mesh, raised, CAPSULE_RADIUS, CAPSULE_HEIGHT, across, NULL)) {
+		return FALSE;
+	}
+	probe[1] = raised[1];
+	if (lrg_collision_mesh_overlap_capsule(mesh, probe, CAPSULE_RADIUS, CAPSULE_HEIGHT)) {
+		return FALSE;
+	}
+	memcpy(self->feet, probe, sizeof(self->feet));
+	self->vy = 0.0f;
+	return TRUE;
+}
+
 void
 lfx_session_move(
 	LfxSession *self,
@@ -1506,6 +1565,11 @@ lfx_session_move(
 	if ((move & LFX_MOVE_JUMP) && self->grounded) {
 		self->vy = JUMP_SPEED;
 		self->grounded = FALSE;
+	}
+	/* Test only once, when upward velocity crosses zero. */
+	if ((move & LFX_MOVE_FORWARD) && self->vy > 0.0f && self->vy <= GRAVITY * dt
+		&& catch_ledge(self, wish_x, wish_z)) {
+		return;
 	}
 	self->vy -= GRAVITY * dt;
 	if (self->vy < -20.0f) {
@@ -3160,6 +3224,91 @@ level_has_later_load(LfxSession *self)
 }
 
 /*
+ * Some junctions share corridors with more than one incoming map.
+ * When the default spawn is in another corridor, check that the new
+ * map repeats the Load_Level boundary and has room for the body.
+ * An unset spawn can also belong to a translated corridor. Require
+ * the same event UID for those so unrelated exits cannot match.
+ */
+static gboolean
+shared_entry(
+	LfxSession *self,
+	guint       index,
+	gint        uid,
+	LfxLevel   *next,
+	gfloat      feet[3]
+){
+	gfloat x;
+	gfloat y;
+	gfloat z;
+	gfloat radius;
+	gfloat sx;
+	gfloat sy;
+	gfloat sz;
+	guint i;
+
+	lfx_level_trigger_position(self->level, index, &x, &y, &z, &radius);
+	lfx_level_get_player_start(next, &sx, &sy, &sz);
+	if (hypotf(hypotf(sx - x, sz - z), sy - y) <= 2.0f * radius) {
+		return FALSE;
+	}
+	for (i = 0; i < lfx_level_get_n_triggers(next); i++) {
+		gfloat tx;
+		gfloat ty;
+		gfloat tz;
+		gfloat r;
+		LrgCollisionMesh *world;
+		gint n;
+		gboolean match;
+		gboolean translated;
+
+		lfx_level_trigger_position(next, i, &tx, &ty, &tz, &r);
+
+		if (fabsf(r - radius) > 0.01f) {
+			continue;
+		}
+		translated = fabsf(tx - x) > 0.01f || fabsf(ty - y) > 0.01f || fabsf(tz - z) > 0.01f;
+		if (translated && (sx != 0.0f || sy != 0.0f || sz != 0.0f)) {
+			continue;
+		}
+		match = FALSE;
+		for (n = 0; n < lfx_level_trigger_n_links(next, i); n++) {
+			gint link;
+			gint event;
+			gchar dest[64];
+			gchar name[64];
+
+			link = lfx_level_trigger_link_at(next, i, n);
+			if (translated && link != uid) {
+				continue;
+			}
+			event = lfx_level_event_for_uid(next, link);
+			if (event < 0 || g_strcmp0(lfx_level_event_kind(next, event), "Load_Level") != 0) {
+				continue;
+			}
+			stem_name(lfx_level_event_text(next, event), dest, sizeof(dest));
+			stem_name(lfx_level_get_file_name(next), name, sizeof(name));
+			if (g_ascii_strcasecmp(dest, name) == 0) {
+				match = TRUE;
+				break;
+			}
+		}
+		if (!match) {
+			continue;
+		}
+		feet[0] = self->feet[0] + (tx - x);
+		feet[1] = self->feet[1] + (ty - y);
+		feet[2] = self->feet[2] + (tz - z);
+		world = lfx_level_collision(next, NULL);
+		return world != NULL
+			&& !lrg_collision_mesh_overlap_capsule(world, feet, CAPSULE_RADIUS, CAPSULE_HEIGHT)
+			&& lfx_level_raycast(next, feet[0], feet[1] + 0.2f, feet[2],
+				0.0f, -1.0f, 0.0f, 32.0f, NULL, NULL, NULL, NULL);
+	}
+	return FALSE;
+}
+
+/*
  * A volume that links a Load_Level loads that file.  The campaign
  * order is only the fallback when the link does not name one.
  * A reload of the current file is not an advance.
@@ -3235,6 +3384,10 @@ fire_exit(
 			}
 			{
 				g_autoptr(LfxLevel) named = NULL;
+				gboolean shared;
+				gfloat feet[3];
+				gfloat yaw;
+				gfloat pitch;
 
 				named = lfx_level_load_named_file(install, text, NULL);
 				if (named == NULL) {
@@ -3244,7 +3397,16 @@ fire_exit(
 					&& g_ascii_strcasecmp(lfx_level_get_file_name(named), current) == 0) {
 					continue;
 				}
+				shared = shared_entry(self, index,
+					lfx_level_trigger_link_at(self->level, index, nth), named, feet);
+				yaw = self->yaw;
+				pitch = self->pitch;
 				if (swap_level(self, named, NULL)) {
+					if (shared) {
+						memcpy(self->feet, feet, sizeof(feet));
+						lfx_session_set_look(self, yaw, pitch);
+						self->grounded = FALSE;
+					}
 					note_shot(self, "next level");
 					return TRUE;
 				}
@@ -3470,7 +3632,7 @@ apply_use(LfxSession *self)
 		}
 		/*
 		 * A map whose stored links never name a later file still
-		 * finishes in campaign order.  L4S5 is the first of those.
+		 * finishes in campaign order.  This is a fallback for incomplete links.
 		 * A map that does store a later Load_Level stays put until
 		 * the capsule is inside that armed volume.  Use at the
 		 * L1S1 start must not skip the file.
@@ -3776,8 +3938,8 @@ door_chosen:
 	}
 	/*
 	 * The capsule is inside a volume that did not load a later file.
-	 * L4S5's player start sits in one of those.  When the map stores
-	 * no later Load_Level, use still finishes in campaign order.
+	 * Use still finishes in campaign order when the map stores no
+	 * later Load_Level.
 	 * A map that does store one stays until the player reaches it.
 	 * A door that just opened keeps that note when no install can
 	 * name the next file.

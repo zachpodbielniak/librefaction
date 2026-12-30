@@ -752,18 +752,18 @@ test_hostile_ranged_blocked(void)
 	g_assert_cmpfloat(fabsf(hx - x) + fabsf(hz - 8.0f), <, 0.5f);
 }
 
-/*
- * A 0.6 m ledge across the room.  The walk step is 0.2 m, so a walk
- * stops at the face.  Space is the only way over it.
- */
+/* Build a step across the room with optional overhead clearance limit. */
 static GByteArray *
-build_ledge(void)
+build_ledge(
+	gfloat   height,
+	gboolean ceiling
+)
 {
 	GByteArray *file;
 	GByteArray *geom;
 	GByteArray *player;
 	guint8 flags[8];
-	gfloat verts[12][3];
+	gfloat verts[16][3];
 	gint i;
 
 	/* floor south of the ledge */
@@ -771,16 +771,23 @@ build_ledge(void)
 	verts[1][0] = 6.0f; verts[1][1] = 0.0f; verts[1][2] = 0.0f;
 	verts[2][0] = 6.0f; verts[2][1] = 0.0f; verts[2][2] = 3.0f;
 	verts[3][0] = 0.0f; verts[3][1] = 0.0f; verts[3][2] = 3.0f;
-	/* ledge top, 0.6 m up, north of z = 3 */
-	verts[4][0] = 0.0f; verts[4][1] = 0.6f; verts[4][2] = 3.0f;
-	verts[5][0] = 6.0f; verts[5][1] = 0.6f; verts[5][2] = 3.0f;
-	verts[6][0] = 6.0f; verts[6][1] = 0.6f; verts[6][2] = 8.0f;
-	verts[7][0] = 0.0f; verts[7][1] = 0.6f; verts[7][2] = 8.0f;
+	/* ledge top, north of z = 3 */
+	verts[4][0] = 0.0f; verts[4][1] = height; verts[4][2] = 3.0f;
+	verts[5][0] = 6.0f; verts[5][1] = height; verts[5][2] = 3.0f;
+	verts[6][0] = 6.0f; verts[6][1] = height; verts[6][2] = 8.0f;
+	verts[7][0] = 0.0f; verts[7][1] = height; verts[7][2] = 8.0f;
 	/* vertical face of the ledge */
 	verts[8][0] = 0.0f; verts[8][1] = 0.0f; verts[8][2] = 3.0f;
 	verts[9][0] = 6.0f; verts[9][1] = 0.0f; verts[9][2] = 3.0f;
-	verts[10][0] = 6.0f; verts[10][1] = 0.6f; verts[10][2] = 3.0f;
-	verts[11][0] = 0.0f; verts[11][1] = 0.6f; verts[11][2] = 3.0f;
+	verts[10][0] = 6.0f; verts[10][1] = height; verts[10][2] = 3.0f;
+	verts[11][0] = 0.0f; verts[11][1] = height; verts[11][2] = 3.0f;
+
+	/* Cover both the approach and landing with a horizontal slab. */
+	for (i = 0; i < 4; i++) {
+		verts[12 + i][0] = verts[i][0];
+		verts[12 + i][1] = 3.6f;
+		verts[12 + i][2] = i < 2 ? 0.0f : 8.0f;
+	}
 
 	file = g_byte_array_new();
 	put_i32(file, (gint32)0xD4BADA55);
@@ -810,16 +817,19 @@ build_ledge(void)
 	put_i32(geom, 0);
 	put_i32(geom, 0);
 	put_i32(geom, 0);
-	put_i32(geom, 12);
-	for (i = 0; i < 12; i++) {
+	put_i32(geom, ceiling ? 16 : 12);
+	for (i = 0; i < (ceiling ? 16 : 12); i++) {
 		put_f32(geom, verts[i][0]);
 		put_f32(geom, verts[i][1]);
 		put_f32(geom, verts[i][2]);
 	}
-	put_i32(geom, 3);
+	put_i32(geom, ceiling ? 4 : 3);
 	put_face(geom, 0, 1, 2, 3);
 	put_face(geom, 4, 5, 6, 7);
 	put_face(geom, 8, 9, 10, 11);
+	if (ceiling) {
+		put_face(geom, 15, 14, 13, 12);
+	}
 
 	player = g_byte_array_new();
 	put_f32(player, 3.0f);
@@ -1011,7 +1021,7 @@ test_jump_clears_ledge(void)
 	gfloat jumped_y;
 	gint i;
 
-	file = build_ledge();
+	file = build_ledge(0.6f, FALSE);
 	level = lfx_level_load(file->data, file->len, &error);
 	g_assert_no_error(error);
 	session = lfx_session_new(level);
@@ -1055,6 +1065,46 @@ test_jump_clears_ledge(void)
 	g_assert_cmpfloat(z, >, 3.3f);
 	g_assert_cmpfloat(z, <, 7.5f);
 	g_assert_cmpfloat(fabsf(y - 0.6f), <, 0.2f);
+}
+
+/* The pull-up needs a reachable top and clearance for a standing body. */
+static void
+test_jump_reach(void)
+{
+	guint i;
+
+	for (i = 0; i < 3; i++) {
+		g_autoptr(GByteArray) file = build_ledge(i == 1 ? 4.0f : 3.0f, i == 2);
+		g_autoptr(GError) error = NULL;
+		g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, &error);
+		g_autoptr(LfxSession) session = NULL;
+		gfloat y;
+		gfloat z;
+		guint frame;
+
+		g_assert_no_error(error);
+		session = lfx_session_new(level);
+		g_assert_true(lfx_session_prepare(session, &error));
+		g_assert_no_error(error);
+		lfx_session_set_look(session, 0.0f, 0.0f);
+		for (frame = 0; frame < 110; frame++) {
+			LfxMove move;
+
+			move = frame >= 35 && frame < 65 ? LFX_MOVE_FORWARD : LFX_MOVE_NONE;
+			if (frame == 20) {
+				move |= LFX_MOVE_JUMP;
+			}
+			lfx_session_move(session, move, 1.0f / 60.0f);
+		}
+		lfx_session_get_feet(session, NULL, &y, &z);
+		if (i == 0) {
+			g_assert_cmpfloat(z, >, 3.0f);
+			g_assert_cmpfloat_with_epsilon(y, 3.0f, 0.1f);
+		} else {
+			g_assert_cmpfloat(z, <, 3.0f);
+			g_assert_cmpfloat_with_epsilon(y, 0.0f, 0.1f);
+		}
+	}
 }
 
 /*
@@ -1549,6 +1599,7 @@ main(
 	g_test_add_func("/play/use-finishes-exit", test_use_finishes_exit);
 	g_test_add_func("/play/hostile-kills", test_hostile_kills);
 	g_test_add_func("/play/hostile-ranged-blocked", test_hostile_ranged_blocked);
+	g_test_add_func("/play/jump-reach", test_jump_reach);
 	g_test_add_func("/play/jump-clears-ledge", test_jump_clears_ledge);
 	g_test_add_func("/play/hostile-routes-around", test_hostile_routes_around);
 	g_test_add_func("/play/frame-wires-keys", test_frame_wires_keys);

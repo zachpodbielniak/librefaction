@@ -26,14 +26,14 @@
 G_BEGIN_DECLS
 
 /*
- * Published single-player order of the 1.20 packs.  Training is not
+ * Single-player traversal order. L4S3 leads through L4S5 to L4S4.  Training is not
  * in this list.  L20 is the bonus mission after the credits.
  */
 #define LFX_CAMPAIGN_LEVELS \
 	"L1S1.rfl", "L1S2.rfl", "L1S3.rfl", \
 	"L2S1.rfl", "L2S2a.rfl", "L2S3.rfl", \
 	"L3S1.rfl", "L3S2.rfl", "L3S3.rfl", "L3S4.rfl", \
-	"L4S1a.rfl", "L4S1b.rfl", "L4S2.rfl", "L4S3.rfl", "L4S4.rfl", "L4S5.rfl", \
+	"L4S1a.rfl", "L4S1b.rfl", "L4S2.rfl", "L4S3.rfl", "L4S5.rfl", "L4S4.rfl", \
 	"L5S1.rfl", "L5S2.rfl", "L5S3.rfl", "L5S4.rfl", \
 	"L6S1.rfl", "L6S2.rfl", "L6S3.rfl", \
 	"L7S1.rfl", "L7S2.rfl", "L7S3.rfl", "L7S4.rfl", \
