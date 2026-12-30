@@ -3860,6 +3860,7 @@ route_clear(
 #define LFX_SIGHT_EYE (1.2f)
 #define LFX_HOSTILE_MELEE (1.2f)
 #define LFX_HOSTILE_RANGE (40.0f)
+#define LFX_SONAR_RANGE (15.0f)
 #define LFX_HOSTILE_SPEED (3.5f)
 #define LFX_HOSTILE_MELEE_DPS (15.0f)
 #define LFX_HOSTILE_SHOT_DPS (8.0f)
@@ -5455,6 +5456,7 @@ lfx_level_step_hostiles(
 		gfloat dz;
 		gfloat dist;
 		gfloat step;
+		gfloat reach;
 		gboolean clear;
 
 		actor = &g_array_index(self->actors, LfxActor, i);
@@ -5463,7 +5465,8 @@ lfx_level_step_hostiles(
 		 * or a hit sets alert.  Friendliness above 0 is not an
 		 * enemy.
 		 */
-		if (actor->dead || actor->friendliness > 0 || actor->life <= 0.0f || !actor->alert) {
+		if (actor->dead || actor->friendliness > 0 || actor->life <= 0.0f || !actor->alert
+			|| g_strcmp0(actor->klass, "fish") == 0) {
 			continue;
 		}
 		dx = px - actor->x;
@@ -5522,7 +5525,10 @@ lfx_level_step_hostiles(
 			hit = TRUE;
 			continue;
 		}
-		if (clear && dist * dist + dy * dy <= LFX_HOSTILE_RANGE * LFX_HOSTILE_RANGE) {
+		/* The unarmed fish stays passive. The larger creature's
+		 * sonar uses the shorter AI range from the weapon table. */
+		reach = g_strcmp0(actor->klass, "Sea_Creature") == 0 ? LFX_SONAR_RANGE : LFX_HOSTILE_RANGE;
+		if (clear && dist * dist + dy * dy <= reach * reach) {
 			dealt += LFX_HOSTILE_SHOT_DPS * dt;
 			hit = TRUE;
 		}
