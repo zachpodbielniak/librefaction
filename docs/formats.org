@@ -55,3 +55,7 @@ Section =0x50000= is clutter: class, position, a nine-float orientation, and a s
 * Underwater combat
 
 The installed entity table assigns no weapon to fish. They remain passive during hostile updates. The sea creature uses the 15 m AI attack range of its sonar weapon. Damage still uses the generic hostile rate.
+
+* Glass collision
+
+The reader treats static polygons with the =gls_= texture prefix as breakable. Each polygon retains a separate identifier across triangulation and mesh rebuilds. A shot stops at the first solid surface. Glass loses its polygon and any coincident reverse face, leaving the surrounding frame intact. This material heuristic does not model every glass strength or damage effect.

@@ -717,6 +717,9 @@ aim_at_enemy(LfxSession *session)
 				continue;
 			}
 		}
+		if (g_str_equal(lfx_level_get_file_name(level), "L11S3.rfl") && i != 0) {
+			continue;
+		}
 		/* Reserve the magazine for the armed patrols on the road. */
 		if (g_str_equal(lfx_level_get_file_name(level), "L10S1.rfl")
 			|| g_str_equal(lfx_level_get_file_name(level), "L10S2.rfl")) {
@@ -939,6 +942,10 @@ walk_to_exit(
 		level = lfx_session_get_level(session);
 		g_assert_cmpstr(lfx_level_get_file_name(level), ==, from);
 		lfx_session_get_feet(session, &x, &y, &z);
+		if (g_str_equal(from, "L11S3.rfl") && x > 70.0f) {
+			g_assert_cmpfloat(lfx_level_hostile_life(level, 0), <=, 0.0f);
+			g_assert_cmpfloat(y, >, -78.0f);
+		}
 		/* Walk beyond the first of the paired door leaves at the lab. */
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == index
 			&& (!(g_str_equal(from, "L8S4.rfl") || g_str_equal(from, "L11S1.rfl"))
@@ -1020,7 +1027,18 @@ walk_to_exit(
 		yaw = atan2f(dx, dz);
 
 		lfx_session_set_look(session, yaw, station && corner == 5 && hypotf(dx, dz) < 0.2f ? -1.55f : 0.0f);
-		fire = aim_at_enemy(session);
+		if (g_str_equal(from, "L11S3.rfl")) {
+			/* Fire through the observation pane, then track the boss
+			 * while crossing the ramp. Save ammunition on approach. */
+			fire = z < -140.5f && aim_at_enemy(session);
+			if (z < -137.0f && z > -141.0f && frames % 10 == 0
+				&& lfx_session_get_ammo(session) > 20) {
+				lfx_session_set_look(session, (gfloat)G_PI, -0.3f);
+				fire = TRUE;
+			}
+		} else {
+			fire = aim_at_enemy(session);
+		}
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door)
 			&& lfx_level_trigger_is_door(level, door)
 			&& !lfx_level_door_is_open(level, door)) {
@@ -1195,6 +1213,33 @@ walk_caverns(
 
 	walk_to_exit(session, names, "L9S3.rfl", "L9S4.rfl", tunnel, G_N_ELEMENTS(tunnel));
 	walk_split_gate(session, names);
+}
+
+/* A single round must clear both sides of the pane. The adjoining
+ * frame remains solid even when a second shot hits it directly. */
+static void
+test_window_shot(void)
+{
+	const gfloat origin[] = { 55.4f, -64.8f, -138.0f };
+	const gfloat frame[] = { 55.4f, -63.25f, -138.0f };
+	const gfloat dir[] = { 0.0f, 0.0f, -1.0f };
+	g_autoptr(LfxInstall) install = open_install();
+	g_autoptr(GError) error = NULL;
+	g_autoptr(LfxLevel) level = lfx_level_load_named(install, "L11S3.rfl", &error);
+	gfloat before;
+	gfloat after;
+
+	g_assert_no_error(error);
+	g_assert_true(lfx_level_raycast(level, frame[0], frame[1], frame[2], 0, 0, -1,
+		4, NULL, NULL, NULL, &before));
+	g_assert_false(lfx_level_shatter_window(level, origin, dir, 1.0f));
+	g_assert_true(lfx_level_shatter_window(level, origin, dir, 4.0f));
+	g_assert_false(lfx_level_raycast(level, origin[0], origin[1], origin[2], 0, 0, -1,
+		4, NULL, NULL, NULL, NULL));
+	g_assert_false(lfx_level_shatter_window(level, frame, dir, 4.0f));
+	g_assert_true(lfx_level_raycast(level, frame[0], frame[1], frame[2], 0, 0, -1,
+		4, NULL, NULL, NULL, &after));
+	g_assert_cmpfloat_with_epsilon(before, after, 0.001f);
 }
 
 /* Exercise the two caverns from a fresh session as a gate regression. */
@@ -1427,6 +1472,7 @@ main(
 	g_test_add_func("/campaign/walked-exit", test_walked_exit);
 	g_test_add_func("/campaign/l1s1-walked-exit", test_l1s1_walked_exit);
 	g_test_add_func("/campaign/l2s1-walked-exit", test_l2s1_walked_exit);
+	g_test_add_func("/campaign/window-shot", test_window_shot);
 	g_test_add_func("/campaign/split-gate", test_split_gate);
 	g_test_add_func("/campaign/l7s1-walked-exit", test_l7s1_walked_exit);
 	g_test_add_func("/campaign/l1s2-vehicle-drive", test_l1s2_vehicle_drive);
@@ -2226,6 +2272,14 @@ test_campaign_reached(void)
 			{ 66, -97 }, { 64, -107 }, { 64, -117 }, { 64, -126 }
 		};
 
+		/* Break the observation window and take the east ramp past the arena. */
+		static const gfloat arena[][2] = {
+			{ 61, -128 }, { 58, -128 }, { 56, -131 }, { 56, -134 }, { 55, -138 },
+			{ 55, -143 }, { 61, -142 }, { 64, -141 }, { 64, -156 }, { 64, -160 },
+			{ 70, -160 }, { 75, -160 }, { 80, -161 }, { 84, -171 }, { 90, -172 },
+			{ 103, -172 }, { 109, -180 }, { 116, -181 }, { 121, -181 }
+		};
+
 		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
@@ -2266,10 +2320,11 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L10S4.rfl", "L11S1.rfl", descent_road, G_N_ELEMENTS(descent_road));
 		walk_to_exit(menu, names, "L11S1.rfl", "L11S2.rfl", street, G_N_ELEMENTS(street));
 		walk_to_exit(menu, names, "L11S2.rfl", "L11S3.rfl", medical, G_N_ELEMENTS(medical));
+		walk_to_exit(menu, names, "L11S3.rfl", "L12S1.rfl", arena, G_N_ELEMENTS(arena));
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
 	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L11S3.rfl");
+	g_assert_cmpstr(file, ==, "L12S1.rfl");
 }
 
 static void

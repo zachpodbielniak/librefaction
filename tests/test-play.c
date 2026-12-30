@@ -1326,7 +1326,14 @@ test_training_actions(void)
 
 	lfx_level_add_hostile(level, 0.0f, 0.0f, 0.0f, 50.0f);
 	lfx_session_get_feet(session, &x, &y, &z);
-	lfx_level_place_hostile(level, 0, x, y, z + 2.0f);
+	/* The far wall at Z=6 shields an actor beyond the room. Move the
+	 * target back inside before testing the unobstructed shot. */
+	lfx_level_place_hostile(level, 0, x, y, 7.0f);
+	ammo = lfx_session_get_ammo(session);
+	g_assert_false(lfx_session_fire(session));
+	g_assert_cmpfloat(lfx_session_hostile_life(session, 0), ==, 50.0f);
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, ammo - 1);
+	lfx_level_place_hostile(level, 0, x, y, (z + 6.0f) * 0.5f);
 	ammo = lfx_session_get_ammo(session);
 	g_assert_cmpuint(lfx_session_get_n_hostiles(session), >=, 1);
 	lfx_session_tick(session, LFX_MOVE_NONE, TRUE, FALSE, FALSE, FALSE, 1.0f / 60.0f);

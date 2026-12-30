@@ -1872,26 +1872,6 @@ lfx_level_mesh(LfxLevel *self);
 #endif
 
 /**
- * lfx_level_raycast:
- * @self: an #LfxLevel
- * @ox: origin X
- * @oy: origin Y
- * @oz: origin Z
- * @dx: direction X
- * @dy: direction Y
- * @dz: direction Z
- * @max_distance: longest accepted hit
- * @hit_x: (out) (optional): hit X
- * @hit_y: (out) (optional): hit Y
- * @hit_z: (out) (optional): hit Z
- * @hit_distance: (out) (optional): distance along the ray
- *
- * Nearest hit against the solid triangles.  The collision mesh is
- * built on the first call and kept.
- *
- * Returns: %TRUE when something was hit
- */
-/**
  * lfx_level_subtract_sphere:
  * @self: an #LfxLevel
  * @x: sphere centre X
@@ -1914,6 +1894,43 @@ lfx_level_subtract_sphere(
 	gfloat    radius
 );
 
+/**
+ * lfx_level_shatter_window:
+ * @self: a level
+ * @origin: (array fixed-size=3): shot origin
+ * @direction: (array fixed-size=3): unit direction
+ * @range: maximum travel in metres
+ *
+ * Returns: %TRUE if the first solid hit was a glass polygon and it broke
+ */
+gboolean
+lfx_level_shatter_window(
+	LfxLevel     *self,
+	const gfloat  origin[3],
+	const gfloat  direction[3],
+	gfloat        range
+);
+
+/**
+ * lfx_level_raycast:
+ * @self: an #LfxLevel
+ * @ox: origin X
+ * @oy: origin Y
+ * @oz: origin Z
+ * @dx: direction X
+ * @dy: direction Y
+ * @dz: direction Z
+ * @max_distance: longest accepted hit
+ * @hit_x: (out) (optional): hit X
+ * @hit_y: (out) (optional): hit Y
+ * @hit_z: (out) (optional): hit Z
+ * @hit_distance: (out) (optional): distance along the ray
+ *
+ * Nearest hit against the solid triangles.  The collision mesh is
+ * built on the first call and kept.
+ *
+ * Returns: %TRUE when something was hit
+ */
 gboolean
 lfx_level_raycast(
 	LfxLevel *self,

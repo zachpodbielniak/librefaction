@@ -95,6 +95,8 @@ typedef struct {
 	gfloat uv_scale[2];
 	/* Index plus one in the level's stable mover array, zero for static faces. */
 	guint mover;
+	/* One-based source polygon shared by every triangle in a pane. */
+	guint pane;
 } LfxFacePaint;
 
 typedef struct {
@@ -1829,7 +1831,8 @@ add_triangle(
 	gint           tex,
 	const gfloat  *uv,
 	gint           lm,
-	const gfloat  *lmuv
+	const gfloat  *lmuv,
+	guint          pane
 );
 
 static void inject_closed_movers(LfxLevel *level);
@@ -2414,7 +2417,8 @@ add_triangle(
 	gint            tex,
 	const gfloat   *uv,
 	gint            lm,
-	const gfloat   *lmuv
+	const gfloat   *lmuv,
+	guint          pane
 ){
 	guint ia;
 	guint ib;
@@ -2459,6 +2463,7 @@ add_triangle(
 		level->paints = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
 	}
 	paint.mover = 0;
+	paint.pane = pane;
 	paint.tex = tex;
 	paint.lm = lm;
 	paint.frag_x = 0;
@@ -2690,6 +2695,7 @@ parse_static(
 			gint32 portal_plus;
 			gint32 n_face_verts;
 			gint32 indices[64];
+			guint pane;
 			gfloat face_uv[64 * 2];
 			gfloat face_lm[64 * 2];
 			gint k;
@@ -2752,6 +2758,15 @@ parse_static(
 				continue;
 			}
 
+			pane = 0;
+			if (texture >= 0 && texture < n_tex) {
+				const gchar *name;
+
+				name = lfx_level_get_texture_name(level, texture);
+				if (name != NULL && g_ascii_strncasecmp(name, "gls_", 4) == 0) {
+					pane = (guint)i + 1;
+				}
+			}
 			for (k = 1; k < n_face_verts - 1; k++) {
 				gboolean hole;
 				LfxVec3 tri[3];
@@ -2791,7 +2806,8 @@ parse_static(
 							tex,
 							uv,
 							surface == -1 ? -1 : (gint)surface,
-							surface == -1 ? NULL : lmuv
+							surface == -1 ? NULL : lmuv,
+							pane
 						);
 						continue;
 					}
@@ -2822,7 +2838,8 @@ parse_static(
 						tex,
 						uv,
 						surface == -1 ? -1 : (gint)surface,
-						surface == -1 ? NULL : lmuv
+						surface == -1 ? NULL : lmuv,
+						pane
 					);
 				}
 			}
@@ -10768,6 +10785,7 @@ ensure_collision(
 	GError  **error
 ){
 	g_autoptr(GArray) solid = NULL;
+	g_autofree guint32 *tags = NULL;
 	GArray *faces;
 	guint i;
 
@@ -10775,20 +10793,92 @@ ensure_collision(
 		return TRUE;
 	}
 	faces = self->collision;
+	tags = g_new(guint32, faces->len / 3);
 	if (self->has_water) {
 		solid = g_array_sized_new(FALSE, FALSE, sizeof(LfxVec3), faces->len);
 		for (i = 0; i + 2 < faces->len; i += 3) {
 			if (!liquid_face(self, i)) {
+				tags[solid->len / 3] = paint_at(self, i / 3).pane;
 				g_array_append_vals(solid, &g_array_index(faces, LfxVec3, i), 3);
 			}
 		}
 		faces = solid;
+	} else {
+		for (i = 0; i < faces->len / 3; i++) {
+			tags[i] = paint_at(self, i).pane;
+		}
 	}
 	self->collision_mesh = lrg_collision_mesh_new();
 	if (!lrg_collision_mesh_set_triangles(self->collision_mesh, (const gfloat *)faces->data,
-		faces->len * 3, NULL, error)) {
+		faces->len * 3, tags, error)) {
 		g_clear_object(&self->collision_mesh);
 		return FALSE;
+	}
+	return TRUE;
+}
+
+static void
+remove_pane(
+	LfxLevel *self,
+	guint32   pane
+){
+	guint i;
+	guint kept;
+
+	/* Compact vertices and their paint together. Adjacent panes and
+	 * the metal frame can share vertices with the broken polygon. */
+	kept = 0;
+	for (i = 0; i < self->collision->len / 3; i++) {
+		LfxFacePaint paint;
+
+		paint = paint_at(self, i);
+		if (paint.pane == pane) {
+			continue;
+		}
+		if (kept != i) {
+			memcpy(&g_array_index(self->collision, LfxVec3, 3 * kept),
+				&g_array_index(self->collision, LfxVec3, 3 * i), 3 * sizeof(LfxVec3));
+			g_array_index(self->paints, LfxFacePaint, kept) = paint;
+		}
+		kept++;
+	}
+	g_array_set_size(self->collision, 3 * kept);
+	g_array_set_size(self->paints, kept);
+	g_clear_object(&self->nav);
+	g_clear_pointer(&self->floor_centres, g_array_unref);
+	g_clear_pointer(&self->route_path, g_array_unref);
+	self->route_set = FALSE;
+	self->route_hold = FALSE;
+	self->route_still = 0;
+	self->route_gain_set = FALSE;
+	rebuild_mesh_from_collision(self);
+}
+
+gboolean
+lfx_level_shatter_window(
+	LfxLevel     *self,
+	const gfloat  origin[3],
+	const gfloat  direction[3],
+	gfloat        range
+){
+	LrgCollisionHit hit;
+	gfloat limit;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	g_return_val_if_fail(origin != NULL && direction != NULL, FALSE);
+	if (!ensure_collision(self, NULL)
+		|| !lrg_collision_mesh_raycast(self->collision_mesh, origin, direction, range, &hit)
+		|| hit.tag == 0) {
+		return FALSE;
+	}
+	/* Some windows have two coincident, oppositely wound polygons.
+	 * Only remove a second face at the original contact distance. */
+	limit = hit.distance + 0.001f;
+	remove_pane(self, hit.tag);
+	if (ensure_collision(self, NULL)
+		&& lrg_collision_mesh_raycast(self->collision_mesh, origin, direction, limit, &hit)
+		&& hit.tag != 0 && hit.distance >= limit - 0.002f) {
+		remove_pane(self, hit.tag);
 	}
 	return TRUE;
 }

@@ -2168,6 +2168,10 @@ lfx_session_fire(LfxSession *self)
 			damage = 40.0f;
 			range = 30.0f;
 		}
+		/* A shot stops at the nearest solid, even with an actor
+		 * directly behind a pane. */
+		lfx_level_raycast(self->level, self->feet[0], self->feet[1] + EYE_HEIGHT,
+			self->feet[2], dir[0], dir[1], dir[2], range, NULL, NULL, NULL, &range);
 		if (!lfx_level_nearest_hostile(
 			self->level,
 			self->feet[0],
@@ -2179,6 +2183,13 @@ lfx_session_fire(LfxSession *self)
 			range,
 			&index
 		)) {
+			gfloat eye[3];
+
+			memcpy(eye, self->feet, sizeof(eye));
+			eye[1] += EYE_HEIGHT;
+			if (lfx_level_shatter_window(self->level, eye, dir, range + 0.001f)) {
+				rebind_body(self);
+			}
 			return FALSE;
 		}
 		lfx_level_damage_hostile(self->level, index, damage);
