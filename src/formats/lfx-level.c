@@ -352,6 +352,10 @@ typedef struct {
 	gfloat home_y;
 	gfloat travel_dy;
 	LfxVec3 transit;
+	LfxVec3 track[64];
+	gint track_len;
+	gint stop;
+	gint terminal;
 	gfloat ridden;
 	gboolean open;
 	gboolean riding;
@@ -2094,6 +2098,9 @@ parse_moving_groups(
 		gfloat closed[3];
 		gfloat opened[3];
 		LfxVec3 transit = { 0 };
+		LfxVec3 track[64];
+		gint terminal = -1;
+		gint track_len = 0;
 		gint32 key_uids[4];
 		gint n_key_uids;
 		gboolean have_closed;
@@ -2180,7 +2187,14 @@ parse_moving_groups(
 				if (n_key_uids < 4) {
 					key_uids[n_key_uids++] = uid;
 				}
-				(void)event_uid;
+				track[k].x = pos[0];
+				track[k].y = pos[1];
+				track[k].z = pos[2];
+				if (k == n_keys - 1 && k > 0 && event_uid >= 0
+					&& hypotf(pos[0] - closed[0], pos[2] - closed[2]) > 16.0f) {
+					terminal = event_uid;
+					track_len = n_keys;
+				}
 				(void)item1;
 				(void)item2;
 				if (k == 0) {
@@ -2298,6 +2312,9 @@ parse_moving_groups(
 				}
 				mover->group_uid = brush_uid;
 				mover->transit = transit;
+				mover->terminal = terminal;
+				mover->track_len = track_len;
+				memcpy(mover->track, track, sizeof(LfxVec3) * track_len);
 				mover->is_door = is_door;
 				mover->n_keys = n_key_uids;
 				for (k = 0; k < n_key_uids && k < 4; k++) {
@@ -6801,6 +6818,168 @@ nudge_mover(
 	 * Rebuilding it on the nudge made the lift unusable.
 	 */
 	g_clear_object(&self->collision_mesh);
+	return TRUE;
+}
+
+/* Only tracks whose terminal event resolves to a level load are
+ * campaign trains. Ordinary gates also have end-of-travel events. */
+static LfxMover *
+exit_train(LfxLevel *self)
+{
+	guint i;
+
+	for (i = 0; self->movers != NULL && i < self->movers->len; i++) {
+		LfxMover *part;
+		gint event;
+
+		part = &g_array_index(self->movers, LfxMover, i);
+		if (part->track_len < 2) {
+			continue;
+		}
+		event = lfx_level_exit_event(self, part->terminal, NULL);
+		if (event >= 0 && g_strcmp0(lfx_level_event_kind(self, event), "Load_Level") == 0) {
+			return part;
+		}
+	}
+	return NULL;
+}
+
+/* The first switch calls the train directly or through a timer.
+ * Subsequent platforms have a trigger centred on the track key. */
+static gint
+station_trigger(LfxLevel *self, LfxMover *car, gint stop)
+{
+	guint i;
+
+	for (i = 0; i < lfx_level_get_n_triggers(self); i++) {
+		LfxTrigger *trigger;
+		gint n;
+
+		trigger = trigger_at_index(self, i);
+		if (stop > 0) {
+			if (hypotf(trigger->x - car->track[stop].x, trigger->z - car->track[stop].z) < 1.0f
+				&& fabsf(trigger->y - car->track[stop].y) < 2.0f && trigger->n_links > 0) {
+				return (gint)i;
+			}
+			continue;
+		}
+		for (n = 0; n < trigger->n_links; n++) {
+			gint link;
+			gint event;
+
+			link = trigger->links[n];
+			event = lfx_level_event_for_uid(self, link);
+			if (event >= 0 && g_strcmp0(lfx_level_event_kind(self, event), "Delay") == 0) {
+				link = lfx_level_event_link(self, event);
+			}
+			if (link == car->key_uids[0]) {
+				return (gint)i;
+			}
+		}
+	}
+	return -1;
+}
+
+gint
+lfx_level_train_stop(LfxLevel *self)
+{
+	LfxMover *car;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), -1);
+	car = exit_train(self);
+	return car != NULL ? station_trigger(self, car, car->stop) : -1;
+}
+
+gboolean
+lfx_level_train_use(
+	LfxLevel *self,
+	guint     index,
+	gfloat   *feet,
+	gint     *event
+){
+	LfxMover *car;
+	LfxVec3 *start;
+	LfxVec3 *end;
+	LfxVec3 delta;
+	gint next;
+	guint i;
+	gboolean passenger;
+
+	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
+	g_return_val_if_fail(feet != NULL && event != NULL, FALSE);
+	*event = -1;
+	car = exit_train(self);
+	if (car == NULL || car->stop >= car->track_len - 1
+		|| station_trigger(self, car, car->stop) != (gint)index) {
+		return FALSE;
+	}
+	start = &car->track[car->stop];
+	passenger = hypotf(feet[0] - start->x, feet[2] - start->z) < 3.5f
+		&& fabsf(feet[1] - start->y) < 3.5f;
+	{
+		LfxTrigger *trigger;
+
+		trigger = trigger_at_index(self, index);
+		if (trigger == NULL || hypotf(hypotf(feet[0] - trigger->x, feet[2] - trigger->z),
+			feet[1] + 0.9f - trigger->y) > trigger->radius) {
+			return FALSE;
+		}
+	}
+	next = car->stop + 1;
+	while (next < car->track_len - 1 && station_trigger(self, car, next) < 0) {
+		next++;
+	}
+	if (!passenger && (car->stop != 0 || next == car->track_len - 1)) {
+		return FALSE;
+	}
+	end = &car->track[next];
+	delta.x = end->x - start->x;
+	delta.y = end->y - start->y;
+	delta.z = end->z - start->z;
+	/* Translate owned faces together, preserving the cabin's local
+	 * geometry and avoiding a mesh rebuild per individual brush. */
+	for (i = 0; i + 2 < self->collision->len; i += 3) {
+		guint owner;
+		guint j;
+
+		owner = paint_at(self, i / 3).mover;
+		if (owner == 0 || owner > self->movers->len
+			|| g_array_index(self->movers, LfxMover, owner - 1).group_uid != car->group_uid) {
+			continue;
+		}
+		for (j = i; j < i + 3; j++) {
+			LfxVec3 *v;
+
+			v = &g_array_index(self->collision, LfxVec3, j);
+			v->x += delta.x;
+			v->y += delta.y;
+			v->z += delta.z;
+		}
+	}
+	for (i = 0; i < self->movers->len; i++) {
+		LfxMover *part;
+
+		part = &g_array_index(self->movers, LfxMover, i);
+		if (part->group_uid == car->group_uid) {
+			part->origin[0] += delta.x;
+			part->origin[1] += delta.y;
+			part->origin[2] += delta.z;
+			part->stop = next;
+		}
+	}
+	g_clear_object(&self->collision_mesh);
+	g_clear_object(&self->nav);
+	g_clear_pointer(&self->floor_centres, g_array_unref);
+	self->route_set = FALSE;
+	rebuild_mesh_from_collision(self);
+	if (passenger) {
+		feet[0] += delta.x;
+		feet[1] += delta.y;
+		feet[2] += delta.z;
+		if (next == car->track_len - 1) {
+			*event = car->terminal;
+		}
+	}
 	return TRUE;
 }
 

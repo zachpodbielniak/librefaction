@@ -905,6 +905,32 @@ lfx_level_exit_event(
 );
 
 /**
+ * lfx_level_train_stop:
+ * @self: an #LfxLevel
+ *
+ * Returns: the current call or boarding trigger for an exit train, or -1
+ */
+gint
+lfx_level_train_stop(LfxLevel *self);
+
+/**
+ * lfx_level_train_use:
+ * @self: an #LfxLevel
+ * @index: the call or boarding trigger occupied by the player
+ * @feet: (inout) (array fixed-size=3): passenger position
+ * @event: (out): terminal event UID or -1 at intermediate stops
+ *
+ * Returns: whether the train moved
+ */
+gboolean
+lfx_level_train_use(
+	LfxLevel *self,
+	guint     index,
+	gfloat   *feet,
+	gint     *event
+);
+
+/**
  * lfx_level_event_for_uid:
  * @self: an #LfxLevel
  * @uid: an event uid stored by the loader

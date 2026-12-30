@@ -140,6 +140,7 @@ struct _LfxSession {
 	gfloat                  cannon_wait;
 	gfloat                  exit_delay;
 	guint                   exit_trigger;
+	gint                    train_event;
 	gfloat                  vehicle[3];
 	GArray                 *holes;
 	gchar                  *save_path;
@@ -241,6 +242,7 @@ static void
 lfx_session_init(LfxSession *self)
 {
 
+	self->train_event = -1;
 	self->install = NULL;
 	self->shell = NULL;
 	self->level = NULL;
@@ -2547,6 +2549,7 @@ swap_level(
 	g_clear_object(&self->body);
 	g_set_object(&self->level, loaded);
 	self->exit_delay = 0.0f;
+	self->train_event = -1;
 	self->vy = 0.0f;
 	self->climbing = FALSE;
 	self->grounded = TRUE;
@@ -3377,7 +3380,8 @@ level_has_route(LfxSession *self)
 			}
 		}
 	}
-	return return_destination(self->level, names, here) >= 0;
+	return lfx_level_train_stop(self->level) >= 0 || self->exit_delay > 0.0f
+		|| return_destination(self->level, names, here) >= 0;
 }
 
 /*
@@ -3535,7 +3539,7 @@ fire_exit(
 	 * next file; that use must not load it.  A planted use-key exit
 	 * is armed by the same leave-and-return the campaign volumes use.
 	 */
-	if (!lfx_level_trigger_armed(self->level, index)) {
+	if (self->train_event < 0 && !lfx_level_trigger_armed(self->level, index)) {
 		return FALSE;
 	}
 	install = self->campaign != NULL ? self->campaign : self->install;
@@ -3560,11 +3564,11 @@ fire_exit(
 		gint nth;
 		gfloat delay;
 
-		n_links = lfx_level_trigger_n_links(self->level, index);
+		n_links = self->train_event >= 0 ? 1 : lfx_level_trigger_n_links(self->level, index);
 		for (nth = 0; nth < n_links; nth++) {
 			event_index = lfx_level_exit_event(
 				self->level,
-				lfx_level_trigger_link_at(self->level, index, nth), &delay
+				self->train_event >= 0 ? self->train_event : lfx_level_trigger_link_at(self->level, index, nth), &delay
 			);
 			if (event_index < 0) {
 				continue;
@@ -3609,7 +3613,7 @@ fire_exit(
 					continue;
 				}
 				flying = self->flying;
-				shared = shared_entry(self, index,
+				shared = self->train_event < 0 && shared_entry(self, index,
 					lfx_level_trigger_link_at(self->level, index, nth), named, feet);
 				yaw = self->yaw;
 				pitch = self->pitch;
@@ -3693,6 +3697,28 @@ apply_use(LfxSession *self)
 		return;
 	}
 	lfx_session_get_feet(self, &x, &y, &z);
+	/* A remote switch brings an empty train to the platform. Only
+	 * passengers reach the terminal key's delayed load event. */
+	{
+		gint stop;
+
+		stop = lfx_level_train_stop(self->level);
+		if (stop >= 0) {
+			gfloat feet[3] = { x, y, z };
+			gint event;
+
+			if (lfx_level_train_use(self->level, stop, feet, &event)) {
+				lfx_session_set_feet(self, feet[0], feet[1], feet[2]);
+				rebind_body(self);
+				note_shot(self, "train moved");
+				if (event >= 0) {
+					self->train_event = event;
+					fire_exit(self, stop, FALSE);
+				}
+				return;
+			}
+		}
+	}
 	/*
 	 * Overlapping door volumes share a doorway.  The slab the look
 	 * hits is the door.  The nearest centre is a different volume.

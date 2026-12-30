@@ -69,3 +69,7 @@ Navigation reuses the floor triangle centres for off-mesh start and goal queries
 * Cable car
 
 The first segment of the L12S1 track is horizontal. The terminal key supplies the full horizontal and vertical displacement. Use at the boarding apron calls the linked groups. The controller checks the passenger position before applying the displacement once across all the linked parts. Like the lifts, the car completes travel in one simulation step. Intermediate motion and reverse trips remain unimplemented.
+
+* Rail transitions
+
+The keyframe event after the five movement parameters can point to a Delay that targets Load_Level. The first key identifies the call switch. Later keys with a trigger centred on the track are stops. The remote call moves the empty cabin to the first stop. Use within boarding range moves the player with the owned collision faces and dispatches the terminal event only after the last leg. Travel between stops currently completes in one step. The intermediate scripted encounters and continuous motion still need verification.
