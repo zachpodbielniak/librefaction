@@ -2,6 +2,15 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #pragma once
 
+typedef struct {
+	gchar *kind, *weapon, *ammo_for, *sound;
+	gint count;
+} LfxPickup;
+
+const LfxPickup *lfx_level_pickup(LfxLevel *self, const gchar *kind);
+void lfx_level_ammo_limits(LfxLevel *self, const gchar *weapon, gint *clip, gint *reserve);
+gfloat lfx_level_weapon_damage(LfxLevel *self, const gchar *weapon);
+
 gfloat lfx_level_draw_yaw(LfxLevel *self, guint index);
 gboolean lfx_level_step_combat(LfxLevel *self, gfloat px, gfloat py, gfloat pz,
 	gfloat dt, gfloat *damage, void (*shot)(const gchar *, gpointer), gpointer data);
@@ -25,5 +34,6 @@ lfx_level_find_pickup(
 	gfloat    z,
 	gfloat    radius,
 	guint    *index,
-	gboolean (*skip_kind)(const gchar *)
+	gboolean (*skip_kind)(const gchar *, gpointer),
+	gpointer data
 );

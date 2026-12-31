@@ -106,6 +106,18 @@ extern LfxGlEnum glCheckFramebufferStatus(LfxGlEnum target);
 #define MAX_WIDTH (3840)
 #define MAX_HEIGHT (2160)
 
+/* Append only: checkpoint rows use these stable indices. */
+static const gchar *const ammo_slots[] = {
+	"Assault Rifle", "12mm handgun", "Machine Pistol", "Shotgun", "Sniper Rifle",
+	"Rocket Launcher", "Grenade", "Flamethrower", "rail_gun", "heavy_machine_gun",
+	"scope_assault_rifle", "shoulder_cannon", "Riot Stick", "riot shield", "Remote Charges"
+};
+
+typedef struct {
+	gint loaded[G_N_ELEMENTS(ammo_slots)];
+	gint spare[G_N_ELEMENTS(ammo_slots)];
+} LfxAmmo;
+
 /* A retry rebuilds the level from disk. Keep only what crossed the
  * boundary, including the alternate entrance and mounted equipment. */
 typedef struct {
@@ -115,6 +127,7 @@ typedef struct {
 	gboolean flying, apc;
 	gfloat hull, max_hull;
 	gint cannon_ammo, rockets;
+	LfxAmmo bank;
 	gboolean suppressed;
 	gfloat armor;
 	guint weapons;
@@ -150,6 +163,7 @@ struct _LfxSession {
 	LfxDifficulty           difficulty;
 	gint                    ammo;
 	gint                    reserve;
+	LfxAmmo                 bank;
 	gfloat                  reload_wait;
 	gfloat                  repeat_wait;
 	gfloat                  view_time;
@@ -306,6 +320,47 @@ is_charge(const gchar *name)
 		!g_ascii_strcasecmp(name, "Remote Charges"));
 }
 
+/* Pistol and machine pistol have independent clips but share 12mm rounds. */
+static guint
+ammo_slot(const gchar *name)
+{
+	guint i;
+
+	for (i = 0; name && i < G_N_ELEMENTS(ammo_slots); i++) {
+		if (!g_ascii_strcasecmp(name, ammo_slots[i])) {
+			return i;
+		}
+	}
+	return 0;
+}
+
+static guint
+reserve_slot(guint slot)
+{
+	return slot == 2 ? 1 : slot;
+}
+
+/* Commit the live counters before looking at another weapon or saving. */
+static void
+store_ammo(LfxSession *self)
+{
+	if (self->weapon_name) {
+		guint slot = ammo_slot(self->weapon_name);
+
+		self->bank.loaded[slot] = self->ammo;
+		self->bank.spare[reserve_slot(slot)] = self->reserve;
+	}
+}
+
+static void
+read_ammo(LfxSession *self)
+{
+	guint slot = ammo_slot(self->weapon_name);
+
+	self->ammo = self->weapon_name ? self->bank.loaded[slot] : 0;
+	self->reserve = self->weapon_name ? self->bank.spare[reserve_slot(slot)] : 0;
+}
+
 static void
 select_weapon(
 	LfxSession *self,
@@ -319,24 +374,30 @@ select_weapon(
 	if (self->weapon_name && self->weapon == index) {
 		return;
 	}
+	store_ammo(self);
 	self->weapon = index;
 	self->weapon_name = g_ptr_array_index(self->inventory, index);
+	read_ammo(self);
 	self->switch_left = self->detonator_left = 0;
 	self->shot_time = 0.0f;
 	self->repeat_wait = 0.0f;
 }
 
-/* Slot 1 and reload prefer an acquired rifle, then the first firearm.
- * Neither operation can manufacture a weapon in an empty inventory. */
+/* Slot 1 prefers a supplied rifle, then the first supplied firearm. */
 static void
 select_primary(LfxSession *self)
 {
 	guint i, primary = 0;
 	gboolean found = FALSE;
 
+	store_ammo(self);
 	for (i = 0; i < self->inventory->len; i++) {
 		const gchar *name = self->inventory->pdata[i];
+		guint slot = ammo_slot(name);
 
+		if (!self->bank.loaded[slot] && !self->bank.spare[reserve_slot(slot)]) {
+			continue;
+		}
 		if (!g_ascii_strcasecmp(name, "Assault Rifle")) {
 			primary = i;
 			break;
@@ -355,7 +416,9 @@ static void
 entry_loadout(LfxSession *self)
 {
 	if (lfx_level_starts_unarmed(self->level)) {
+		self->weapon_name = NULL;
 		g_ptr_array_set_size(self->inventory, 0);
+		memset(&self->bank, 0, sizeof(self->bank));
 		self->ammo = self->reserve = self->rockets = 0;
 		self->suppressed = FALSE;
 	}
@@ -403,8 +466,8 @@ lfx_session_init(LfxSession *self)
 	self->look_ready = FALSE;
 	self->health = 100.0f;
 	self->difficulty = LFX_DIFFICULTY_MEDIUM;
-	self->ammo = 30;
-	self->reserve = 200;
+	self->bank.loaded[0] = 30;
+	self->bank.spare[0] = 200;
 	self->reload_wait = 0.0f;
 	self->rockets = 4;
 	self->inventory = g_ptr_array_new_with_free_func(g_free);
@@ -554,7 +617,8 @@ banner_text(LfxSession *self)
 	if (self->notice_time > 0) {
 		return g_strdup(self->notice);
 	}
-	if (!self->in_vehicle && self->weapon_name && !self->ammo && g_ascii_strcasecmp(self->weapon_name, "Riot Stick")) {
+	if (!self->in_vehicle && self->weapon_name && !is_charge(self->weapon_name) &&
+		!self->ammo && g_ascii_strcasecmp(self->weapon_name, "Riot Stick")) {
 		return g_strdup(self->reserve ? "R  Reload" : "Out of ammunition");
 	}
 	return NULL;
@@ -990,11 +1054,15 @@ hud_bitmap(
 	/* Yellow identifies the filled part of the gauge, including the
 	 * backdrop behind the digits. Use the table's translucent tint. */
 	if (slot == 0 || slot == 3 || slot == 6 || slot == 14) {
-		gint value = slot == 0 ? (gint)lfx_session_get_health(self) :
-			slot == 3 ? (gint)self->armor : slot == 14 ? self->rockets * 10 :
-			MIN(100, lfx_session_get_ammo(self)) * 100 / 42;
-		const guint8 *color = self->hud_fill[value > 50 ? 0 : value > 20 ? 1 : 2];
+		gint clip, limit, value;
+		const guint8 *color;
 		gsize i;
+
+		lfx_level_ammo_limits(self->level, self->weapon_name, &clip, &limit);
+		value = slot == 0 ? (gint)lfx_session_get_health(self) :
+			slot == 3 ? (gint)self->armor : slot == 14 ? self->rockets * 100 / MAX(1, limit) :
+			MIN(1000000, lfx_session_get_ammo(self)) * 100 / MAX(1, clip ? clip : limit);
+		color = self->hud_fill[value > 50 ? 0 : value > 20 ? 1 : 2];
 
 		for (i = 0; color[3] && i < (gsize)w * h; i++) {
 			guint8 *p = pixels + i * 4;
@@ -1027,7 +1095,7 @@ composite_hud_art(
 	gchar name[64];
 	gint values[4], scale, i;
 	gint slots[] = { 1, 4, 9, 11 };
-	gboolean rocket, melee;
+	gboolean rocket, launcher, melee;
 
 	if (self == NULL || self->level == NULL || self->shell == NULL) {
 		return;
@@ -1037,8 +1105,8 @@ composite_hud_art(
 	}
 	scale = MAX(1, MIN(width / 640, height / 480));
 	weapon = lfx_session_get_weapon(self);
-	rocket = !self->in_vehicle && (!g_ascii_strcasecmp(weapon, "Rocket Launcher") ||
-		is_charge(weapon));
+	rocket = !self->in_vehicle && is_charge(weapon);
+	launcher = rocket || !g_ascii_strcasecmp(weapon, "Rocket Launcher");
 	melee = !self->in_vehicle && (!*weapon || !g_ascii_strcasecmp(weapon, "Riot Stick"));
 	values[0] = (gint)ceilf(lfx_session_get_health(self));
 	values[1] = (gint)ceilf(self->armor);
@@ -1049,7 +1117,7 @@ composite_hud_art(
 	g_snprintf(name, sizeof(name), "enviro%d_0.tga", values[1] / 10 * 10);
 	hud_bitmap(self, rgba, width, height, name, 3);
 	if (!melee) {
-		icon = rocket ? "rocket_0.tga" : !g_ascii_strcasecmp(weapon, "Shotgun") ? "shotgun_0.tga" :
+		icon = launcher ? "rocket_0.tga" : !g_ascii_strcasecmp(weapon, "Shotgun") ? "shotgun_0.tga" :
 			!g_ascii_strcasecmp(weapon, "Sniper Rifle") ? "fifty_cal_0.tga" :
 			!g_ascii_strcasecmp(weapon, "Flamethrower") ? "gas_canister_0.tga" :
 			!g_ascii_strcasecmp(weapon, "rail_gun") ? "aluminum_slug_0.tga" : "bullet_icon_0.tga";
@@ -1059,7 +1127,7 @@ composite_hud_art(
 	}
 	if (!self->dead && *weapon) {
 		hud_bitmap(self, rgba, width, height, self->apc ? "reticle_apc_0.tga" :
-			rocket ? "reticle_rocket_0.tga" : "reticle_0.tga", -1);
+			launcher ? "reticle_rocket_0.tga" : "reticle_0.tga", -1);
 	}
 	if (rocket) {
 		slots[2] = 17;
@@ -1606,6 +1674,8 @@ remember_entry(LfxSession *self)
 	entry->max_hull = self->max_hull;
 	entry->cannon_ammo = self->cannon_ammo;
 	entry->rockets = self->rockets;
+	store_ammo(self);
+	entry->bank = self->bank;
 	entry->suppressed = self->suppressed;
 	entry->armor = self->armor;
 	entry->weapons = self->inventory->len;
@@ -2576,8 +2646,12 @@ lfx_session_get_weapon(LfxSession *self)
 gint
 lfx_session_get_rockets(LfxSession *self)
 {
+	guint slot;
+
 	g_return_val_if_fail(LFX_IS_SESSION(self), 0);
-	return self->rockets;
+	slot = ammo_slot("Rocket Launcher");
+	store_ammo(self);
+	return self->rockets + self->bank.loaded[slot] + self->bank.spare[slot];
 }
 
 gboolean
@@ -2709,8 +2783,14 @@ lfx_session_fire(LfxSession *self)
 			sound = LFX_STICK;
 		} else if (self->weapon_name != NULL && (!g_ascii_strcasecmp(self->weapon_name, "rail gun")
 			|| !g_ascii_strcasecmp(self->weapon_name, "rail_gun"))) {
-			damage = 80.0f;
+			damage = lfx_level_weapon_damage(self->level, self->weapon_name);
 			sound = LFX_RAIL;
+		} else if (self->weapon_name && (!g_ascii_strcasecmp(self->weapon_name, "scope_assault_rifle") ||
+			!g_ascii_strcasecmp(self->weapon_name, "heavy_machine_gun") ||
+			!g_ascii_strcasecmp(self->weapon_name, "Sniper Rifle"))) {
+			/* These drops have small reserves relative to enemy health.
+			 * Use their installed single-player damage per cartridge. */
+			damage = lfx_level_weapon_damage(self->level, self->weapon_name);
 		} else if (self->weapon_name != NULL && g_ascii_strcasecmp(self->weapon_name, "Shotgun") == 0) {
 			damage = 40.0f;
 			range = 30.0f;
@@ -2803,8 +2883,6 @@ lfx_session_hostile_position(
 	lfx_level_hostile_position(self->level, index, x, y, z);
 }
 
-static gboolean kind_is_rocket(const gchar *kind);
-
 gboolean
 lfx_session_blast(LfxSession *self)
 {
@@ -2824,7 +2902,7 @@ lfx_session_blast(LfxSession *self)
 	if (!self->in_vehicle && (!self->weapon_name || !g_ascii_strcasecmp(self->weapon_name, "Riot Stick"))) {
 		return FALSE;
 	}
-	if (kind_is_rocket(self->weapon_name)) {
+	if (is_charge(self->weapon_name)) {
 		if (self->rockets <= 0) {
 			return FALSE;
 		}
@@ -3095,6 +3173,13 @@ lfx_session_save(
 			g_variant_new("(auauauau)", NULL, NULL, NULL, NULL)));
 	text = g_variant_print(state, FALSE);
 	/* Optional lines before state preserve the original variant schema. */
+	store_ammo(self);
+	for (i = 0; i < G_N_ELEMENTS(ammo_slots); i++) {
+		if (self->bank.loaded[i] || self->bank.spare[i]) {
+			g_string_append_printf(secondary, "magazine %u %d %d\n", i,
+				self->bank.loaded[i], self->bank.spare[i]);
+		}
+	}
 	if (self->level) {
 		g_autofree gchar *encounter = lfx_level_save_encounter(self->level);
 
@@ -3142,6 +3227,7 @@ parse_save(
 	gfloat armor = 0;
 	LfxCharge charges[G_N_ELEMENTS(self->charges)];
 	guint n_charges = 0;
+	LfxAmmo bank = { { 0 }, { 0 } };
 
 	reserve = 200;
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
@@ -3189,6 +3275,21 @@ parse_save(
 		}
 		charges[n_charges++] = c;
 	}
+	extension = blob;
+	while ((extension = strstr(extension, "\nmagazine "))) {
+		guint slot;
+		gint loaded, spare;
+
+		extension += 10;
+		if (sscanf(extension, "%u %d %d", &slot, &loaded, &spare) != 3 ||
+			slot >= G_N_ELEMENTS(ammo_slots) || loaded < 0 || loaded > 1000000 ||
+			spare < 0 || spare > 1000000) {
+			g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Invalid ammunition");
+			return FALSE;
+		}
+		bank.loaded[slot] = loaded;
+		bank.spare[slot] = spare;
+	}
 	extension = strstr(blob, "\nstate ");
 	if (extension) {
 		g_autoptr(GVariant) state = NULL;
@@ -3235,7 +3336,9 @@ parse_save(
 	self->have_footing = self->have_previous = FALSE;
 	lfx_session_set_health(self, health);
 	self->ammo = ammo;
-	self->reserve = CLAMP(reserve, 0, 200);
+	self->reserve = CLAMP(reserve, 0, 1000000);
+	self->bank = bank;
+	store_ammo(self);
 	self->armor = CLAMP(armor, 0, 100);
 	self->reload_wait = 0.0f;
 	if (level_name != NULL) {
@@ -3284,14 +3387,7 @@ swap_level(
 	self->switch_left = self->charge_wait = self->detonator_left = 0;
 	self->dead = FALSE;
 	self->health = 100.0f;
-	/*
-	 * A new file starts with a full magazine.  The boxes on that
-	 * file are past the first guards, and a spent rifle from the
-	 * map just left cannot answer them.  A held launcher is put
-	 * back to the rifle so the rounds are the weapon that fires.
-	 */
-	self->ammo = 30;
-	self->reserve = 200;
+	/* Carry the actual magazines and reserves across map boundaries. */
 	self->reload_wait = 0.0f;
 	entry_loadout(self);
 	self->in_vehicle = FALSE;
@@ -3493,6 +3589,8 @@ retry_entry(LfxSession *self)
 	lfx_session_set_look(self, entry.yaw, entry.pitch);
 	self->grounded = entry.grounded;
 	self->rockets = entry.rockets;
+	self->bank = entry.bank;
+	read_ammo(self);
 	self->suppressed = entry.suppressed;
 	self->armor = entry.armor;
 	/* Pickups only append; roll back acquisitions made after entry. */
@@ -3809,11 +3907,7 @@ shot_is_action(LfxSession *self)
 	);
 }
 
-/*
- * A kit name restores health.  A named weapon replaces the held
- * class and adds its count to the magazine.  Remote charges go to
- * the rocket count the blast spends.
- */
+/* Health and suit repairs have separate capacities. */
 static gboolean
 kind_is_health(const gchar *kind)
 {
@@ -3835,13 +3929,41 @@ kind_is_kit(const gchar *kind)
 	return kind_is_health(kind) || kind_is_suit(kind);
 }
 
+/* Keep full pickups on the ground without hiding another item nearby. */
 static gboolean
-kind_is_rocket(const gchar *kind)
+skip_pickup(const gchar *kind, gpointer data)
 {
-	return kind != NULL && (
-		is_charge(kind)
-		|| g_ascii_strcasecmp(kind, "Rocket Launcher") == 0
-	);
+	LfxSession *self = data;
+	const LfxPickup *item = lfx_level_pickup(self->level, kind);
+	const gchar *weapon;
+	gint clip, limit;
+	guint slot;
+
+	if (kind_is_health(kind)) {
+		return self->health >= 100;
+	}
+	if (kind_is_suit(kind)) {
+		return self->armor >= 100;
+	}
+	if (!item || (!item->weapon && !item->ammo_for)) {
+		return FALSE;
+	}
+	weapon = item->weapon ? item->weapon : item->ammo_for;
+	if (is_charge(weapon)) {
+		weapon = "Remote Charges";
+	}
+	if (item->weapon && !g_ptr_array_find_with_equal_func(self->inventory, weapon, g_str_equal, NULL)) {
+		return FALSE;
+	}
+	lfx_level_ammo_limits(self->level, weapon, &clip, &limit);
+	slot = ammo_slot(weapon);
+	if (is_charge(weapon)) {
+		return self->rockets >= limit;
+	}
+	if (item->weapon && (!g_ascii_strcasecmp(weapon, "Riot Stick") || !limit)) {
+		return TRUE;
+	}
+	return (clip ? self->bank.spare[reserve_slot(slot)] : self->bank.loaded[slot]) >= limit;
 }
 
 static void
@@ -3849,11 +3971,14 @@ apply_pickup(LfxSession *self)
 {
 	guint index;
 	const gchar *kind;
+	const LfxPickup *item;
+	const gchar *weapon;
 	gint count;
 
 	if (self->level == NULL || self->dead) {
 		return;
 	}
+	store_ammo(self);
 	/* Reach from the torso; a kit stays available until needed. */
 	if (!lfx_level_find_pickup(
 		self->level,
@@ -3862,8 +3987,7 @@ apply_pickup(LfxSession *self)
 		self->feet[2],
 		1.65f,
 		&index,
-		self->health >= 100 ? (self->armor >= 100 ? kind_is_kit : kind_is_health) :
-			self->armor >= 100 ? kind_is_suit : NULL
+		skip_pickup, self
 	)) {
 		return;
 	}
@@ -3872,45 +3996,73 @@ apply_pickup(LfxSession *self)
 	if (!lfx_level_take_item(self->level, index)) {
 		return;
 	}
-	g_snprintf(self->notice, sizeof(self->notice), "%s  +%d", kind, count);
+	item = lfx_level_pickup(self->level, kind);
+	weapon = item ? item->weapon : lfx_level_item_weapon(self->level, index);
+	if (item && item->sound) {
+		play_scene_sound(self->level, item->sound, self->effects);
+	} else {
+		lfx_effect_play(self->effects, item && (weapon || item->ammo_for) ? LFX_PICKUP : LFX_POWERUP);
+	}
 	self->notice_time = 1.6f;
 	if (kind_is_kit(kind)) {
-		lfx_effect_play(self->effects, LFX_HEAL);
+		gfloat before = kind_is_suit(kind) ? self->armor : self->health;
+		gfloat after = MIN(100.0f, before + count);
+
+		g_snprintf(self->notice, sizeof(self->notice), "%s  +%d", kind, (gint)ceilf(after - before));
 		if (kind_is_suit(kind)) {
-			self->armor = MIN(100.0f, self->armor + count);
+			self->armor = after;
 		} else {
-			lfx_session_set_health(self, self->health + (gfloat)count);
+			lfx_session_set_health(self, after);
 		}
 		if (!shot_is_action(self)) {
 			note_shot(self, "healed");
 		}
 		return;
 	}
-	lfx_effect_play(self->effects, LFX_PICKUP);
-	if (kind_is_rocket(kind)) {
-		self->rockets += count;
-		equip_pickup(self, is_charge(kind) ? "Remote Charges" : kind);
-		if (!shot_is_action(self)) {
-			note_shot(self, "pickup");
-		}
-		return;
-	}
-	/* Ammo, keys and equipment do not replace the held model. */
-	if (!g_ascii_strcasecmp(kind, "Silenced 12mm Handgun")) {
-		self->suppressed = TRUE;
-	}
-	kind = lfx_level_item_weapon(self->level, index);
-	if (kind) {
-		/* Walking over another baton must not holster a loaded gun. */
-		if (g_ascii_strcasecmp(kind, "Riot Stick") || !self->weapon_name || !self->ammo ||
-			!g_ptr_array_find_with_equal_func(self->inventory, kind, g_str_equal, NULL)) {
-			equip_pickup(self, kind);
-		}
-	}
-	if (kind && !g_ascii_strcasecmp(kind, "Riot Stick")) {
-		g_strlcpy(self->notice, kind, sizeof(self->notice));
-	} else {
+	g_strlcpy(self->notice, kind, sizeof(self->notice));
+	if (!item && !g_ascii_strcasecmp(kind, "ammo")) {
+		/* Synthetic levels have no item table. */
 		self->ammo += count;
+	} else if (weapon || (item && item->ammo_for)) {
+		const gchar *target = weapon ? weapon : item->ammo_for;
+		guint slot;
+		gboolean acquired;
+		gint clip, limit, loaded = 0, added;
+		gint *pool;
+
+		if (is_charge(target)) {
+			target = "Remote Charges";
+		}
+		slot = ammo_slot(target);
+		acquired = weapon && !g_ptr_array_find_with_equal_func(self->inventory, target, g_str_equal, NULL);
+		lfx_level_ammo_limits(self->level, target, &clip, &limit);
+		/* Only a newly acquired gun arrives loaded. Duplicate weapons
+		 * and loose ammunition feed the appropriate reserve. */
+		pool = is_charge(target) ? &self->rockets :
+			clip ? &self->bank.spare[reserve_slot(slot)] : &self->bank.loaded[slot];
+		if (weapon && (!g_ascii_strcasecmp(target, "Riot Stick") || !limit)) {
+			count = 0;
+		}
+		if (acquired && clip) {
+			loaded = MIN(clip, count);
+			self->bank.loaded[slot] = loaded;
+		}
+		added = MIN(count - loaded, MAX(0, limit - *pool));
+		*pool += added;
+		read_ammo(self);
+		if (acquired) {
+			if (self->switch_left > 0 || self->reload_wait > 0) {
+				g_ptr_array_add(self->inventory, g_strdup(target));
+			} else {
+				equip_pickup(self, target);
+			}
+		}
+		if (!g_ascii_strcasecmp(kind, "Silenced 12mm Handgun")) {
+			self->suppressed = TRUE;
+		}
+		if (loaded + added) {
+			g_snprintf(self->notice, sizeof(self->notice), "%s  +%d", kind, loaded + added);
+		}
 	}
 	if (!shot_is_action(self)) {
 		note_shot(self, "pickup");
@@ -4950,6 +5102,8 @@ lfx_session_tick(
 	gboolean    vehicle,
 	gfloat      dt
 ){
+	gint clip = 0, limit;
+
 	g_return_if_fail(LFX_IS_SESSION(self));
 	if (self->level == NULL || self->dead) {
 		return;
@@ -5068,10 +5222,13 @@ lfx_session_tick(
 			}
 		}
 	}
-	/* R readies the rifle and feeds it from the finite reserve. */
+	/* Reload only the selected magazine. */
+	if ((move & LFX_MOVE_RELOAD) || self->reload_wait > 0) {
+		lfx_level_ammo_limits(self->level, self->weapon_name, &clip, &limit);
+	}
 	if (!self->in_vehicle && self->weapon_name && g_ascii_strcasecmp(self->weapon_name, "Riot Stick")
 		&& (move & LFX_MOVE_RELOAD) && self->reload_wait <= 0.0f && self->switch_left <= 0
-		&& self->ammo < 42 && self->reserve > 0) {
+		&& self->ammo < clip && self->reserve > 0) {
 		self->reload_wait = 1.35f;
 		lfx_effect_play(self->effects, LFX_RELOAD);
 	}
@@ -5080,10 +5237,9 @@ lfx_session_tick(
 		if (self->reload_wait <= 0.0f) {
 			gint rounds;
 
-			rounds = CLAMP(42 - self->ammo, 0, self->reserve);
+			rounds = CLAMP(clip - self->ammo, 0, self->reserve);
 			self->ammo += rounds;
 			self->reserve -= rounds;
-			select_primary(self);
 		}
 	}
 	if (fire && (self->in_vehicle || self->weapon_name) && self->reload_wait <= 0.0f &&
@@ -5397,6 +5553,7 @@ lfx_session_read_save(
 	self->armor = saved->armor;
 	self->ammo = saved->ammo;
 	self->reserve = saved->reserve;
+	self->bank = saved->bank;
 	self->reload_wait = 0.0f;
 	self->have_footing = self->have_previous = FALSE;
 	if (world) {

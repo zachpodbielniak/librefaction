@@ -109,7 +109,13 @@ test_scene(void)
 	g_assert_cmpfloat(z, <, 29);
 	g_assert_cmpuint(lines, >=, 6);
 	g_assert_true(lfx_level_event_fired(level, lfx_level_event_for_uid(level, 9494)));
-	g_assert_cmpstr(lfx_level_item_weapon(level, lfx_level_get_n_items(level) - 1), ==, "Riot Stick");
+	/* Other casualties can leave supplies after the disarm. */
+	for (i = 0; i < lfx_level_get_n_items(level); i++) {
+		if (!g_strcmp0(lfx_level_item_weapon(level, i), "Riot Stick")) {
+			break;
+		}
+	}
+	g_assert_cmpuint(i, <, lfx_level_get_n_items(level));
 	g_assert_cmpfloat(lfx_level_hostile_life(level, miner), ==, 0);
 	/* Enabling the item volume must not grant it remotely. */
 	i = lfx_level_event_for_uid(level, 9870);

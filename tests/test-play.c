@@ -1601,11 +1601,109 @@ test_loaded_fight(void)
 	g_assert_cmpint(lfx_session_get_ammo(session), ==, ammo);
 }
 
-/*
- * A pickup the loader stores is granted by the same tick the window
- * calls.  Killing a character fires When_Dead and loads the next
- * file.  Use on the last file's Defuse_Nuke ends the campaign.
- */
+/* Check the installed actors and collect both parts of the opening drop. */
+static void
+test_guard_drops(void)
+{
+	g_autoptr(LfxInstallLocator) locator = lfx_install_locator_new(NULL);
+	g_autoptr(LfxInstall) install = NULL;
+	g_autoptr(LfxLevel) level = NULL;
+	g_autoptr(LfxSession) session = NULL;
+	guint i, checked = 0;
+
+	lfx_install_locator_set_autodetect(locator, TRUE);
+	install = lfx_install_locator_resolve(locator, NULL);
+	if (!install) {
+		g_test_skip("no Red Faction install");
+		return;
+	}
+	level = lfx_level_load_named(install, "L1S1.rfl", NULL);
+	session = lfx_session_new(level);
+	g_assert_true(lfx_session_prepare(session, NULL));
+	for (i = 0; i < lfx_level_get_n_hostiles(level); i++) {
+		gint uid = lfx_level_hostile_uid(level, i);
+		guint first = lfx_level_get_n_items(level);
+		gboolean ammo = uid == 8324 || uid == 8326;
+
+		if (!ammo && uid != 8462 && uid != 9377) {
+			continue;
+		}
+		/* Repeat damage to ensure a corpse cannot dispense more loot. */
+		lfx_level_damage_hostile(level, i, 10000);
+		lfx_level_damage_hostile(level, i, 10000);
+		g_assert_cmpuint(lfx_level_get_n_items(level), ==, first + 2);
+		g_assert_cmpstr(lfx_level_item_kind(level, first), ==,
+			ammo ? "12mm_ammo" : uid == 8462 ? "Medical Kit" : "Suit Repair");
+		g_assert_cmpint(lfx_level_item_count(level, first), ==, ammo ? 32 : 25);
+		g_assert_cmpstr(lfx_level_item_weapon(level, first + 1), ==, "12mm handgun");
+		g_assert_cmpint(lfx_level_item_count(level, first + 1), ==, 16);
+		if (uid == 8324) {
+			gfloat x, y, z;
+			g_autofree gchar *save = NULL;
+			guint tick;
+
+			lfx_level_hostile_position(level, i, &x, &y, &z);
+			lfx_session_set_feet(session, x, y, z);
+			for (tick = 0; tick < 2; tick++) {
+				lfx_session_tick(session, 0, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+			}
+			save = lfx_session_save(session, "L1S1.rfl");
+			g_assert_cmpstr(lfx_session_get_weapon(session), ==, "12mm handgun");
+			g_assert_nonnull(strstr(save, "\nammo 16\nreserve 32\n"));
+			/* A duplicate feeds the reserve without refilling the
+			 * magazine. Excess rounds stop at the single-player cap. */
+			(void)lfx_session_fire(session);
+			lfx_level_add_item(level, "Handgun", x, y + 0.9f, z, 16);
+			lfx_session_tick(session, 0, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+			g_free(save);
+			save = lfx_session_save(session, "L1S1.rfl");
+			g_assert_nonnull(strstr(save, "\nammo 15\nreserve 48\n"));
+			lfx_level_add_item(level, "12mm_ammo", x, y + 0.9f, z, 100);
+			lfx_session_tick(session, 0, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+			g_free(save);
+			save = lfx_session_save(session, "L1S1.rfl");
+			g_assert_nonnull(strstr(save, "\nammo 15\nreserve 125\n"));
+			first = lfx_level_add_item(level, "12mm_ammo", x, y + 0.9f, z, 32);
+			lfx_session_tick(session, 0, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+			g_assert_true(lfx_level_take_item(level, first));
+			/* The SMG has a 30-round single-player clip and shares
+			 * pistol reserves. Its default 32 rounds leave two spare. */
+			lfx_level_add_item(level, "Machine Pistol", x, y + 0.9f, z, 32);
+			lfx_session_tick(session, 0, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+			g_free(save);
+			save = lfx_session_save(session, "L1S1.rfl");
+			g_assert_nonnull(strstr(save, "\nammo 30\nreserve 127\n"));
+			g_assert_true(lfx_session_load_save(session, save, NULL, NULL));
+			lfx_session_hold_key(GRL_KEY_ONE, TRUE);
+			lfx_session_frame_loaded(session, 1.0f / 60);
+			lfx_session_hold_key(GRL_KEY_ONE, FALSE);
+			g_free(save);
+			save = lfx_session_save(session, "L1S1.rfl");
+			g_assert_nonnull(strstr(save, "\nammo 15\nreserve 127\n"));
+		}
+		checked++;
+	}
+	g_assert_cmpuint(checked, ==, 4);
+	/* Near capacity, a repair must not change life or spare ammo. */
+	{
+		gfloat x, y, z;
+		g_autofree gchar *save = NULL;
+
+		lfx_session_get_feet(session, &x, &y, &z);
+		lfx_session_set_health(session, 90);
+		lfx_level_add_item(level, "Suit Repair", x, y + 0.9f, z, 25);
+		lfx_session_tick(session, 0, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+		g_assert_cmpfloat(lfx_session_get_health(session), ==, 90);
+		lfx_level_add_item(level, "First Aid Kit", x, y + 0.9f, z, 25);
+		lfx_session_tick(session, 0, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+		g_assert_cmpfloat(lfx_session_get_health(session), ==, 100);
+		save = lfx_session_save(session, "L1S1.rfl");
+		g_assert_nonnull(strstr(save, "\nammo 15\nreserve 127\narmor 25.00\n"));
+	}
+}
+
+/* Exercise pickups, When_Dead transitions and the last console through
+ * the same tick the window calls. */
 static void
 test_pickup_and_credits(void)
 {
@@ -1665,14 +1763,20 @@ test_pickup_and_credits(void)
 	ammo = lfx_session_get_ammo(loaded);
 	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
 	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Shotgun");
-	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, ammo + 8);
+	g_assert_cmpint(ammo, ==, 10);
+	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, 8);
 	g_assert_cmpstr(lfx_session_get_shot(loaded), ==, "pickup");
 
 	/* A box of ammunition cannot become the held weapon. */
 	lfx_level_add_item(level, "10gauge_ammo", x, y + 0.9f, z, 4);
 	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
 	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Shotgun");
-	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, ammo + 12);
+	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, 8);
+	{
+		g_autofree gchar *save = lfx_session_save(loaded, "L1S1.rfl");
+
+		g_assert_nonnull(strstr(save, "\nammo 8\nreserve 4\n"));
+	}
 
 	/* Switch back without spending a reload. Holding Q cycles once.
 	 * A held shotgun trigger also consumes only one round. */
@@ -1706,7 +1810,7 @@ test_pickup_and_credits(void)
 	lfx_level_add_item(level, "Riot Stick", x, y + 0.9f, z, 1);
 	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
 	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Assault Rifle");
-	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, ammo);
+	g_assert_cmpint(lfx_session_get_ammo(loaded), ==, 10);
 
 	lfx_level_add_item(level, "Remote Charges", x, y + 0.9f, z, 3);
 	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
@@ -1728,11 +1832,15 @@ test_pickup_and_credits(void)
 		gchar *held;
 
 		held = g_strdup("Assault Rifle");
-		/* switch off the rocket class so the shot spends a round */
+		/* A duplicate rifle adds reserve without changing weapons. */
 		lfx_level_add_item(lfx_session_get_level(loaded), held, x, y + 0.9f, z, 10);
 		g_free(held);
 	}
 	lfx_session_tick(loaded, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
+	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Remote Charges");
+	lfx_session_hold_key(GRL_KEY_ONE, TRUE);
+	lfx_session_frame_loaded(menu, 1.0f / 60);
+	lfx_session_hold_key(GRL_KEY_ONE, FALSE);
 	g_assert_cmpstr(lfx_session_get_weapon(loaded), ==, "Assault Rifle");
 	shots = 0;
 	while (g_strcmp0(lfx_session_get_shot(loaded), "next level") != 0 && shots < 8) {
@@ -1865,7 +1973,7 @@ test_rifle_reload(void)
 		lfx_session_frame_loaded(session, 1.0f / 60);
 		lfx_session_hold_mouse(GRL_MOUSE_BUTTON_LEFT, FALSE);
 		g_assert_cmpint(lfx_session_get_rockets(session), ==, 0);
-		g_assert_cmpint(lfx_session_get_ammo(session), ==, 2);
+		g_assert_cmpint(lfx_session_get_ammo(session), ==, 0);
 		armed = lfx_session_save(session, "room");
 		g_assert_nonnull(strstr(armed, "\ncharge "));
 		g_assert_true(lfx_session_load_save(session, armed, NULL, &error));
@@ -1972,6 +2080,7 @@ main(
 	g_test_add_func("/play/frame-wires-keys", test_frame_wires_keys);
 	g_test_add_func("/play/keys-drive-frame", test_keys_drive_frame);
 	g_test_add_func("/play/pickup-and-credits", test_pickup_and_credits);
+	g_test_add_func("/play/guard-drops", test_guard_drops);
 	g_test_add_func("/play/body-and-pickups", test_body_and_pickups);
 	return g_test_run();
 }

@@ -1,6 +1,8 @@
 /* Installed model and state bindings. SPDX-License-Identifier: AGPL-3.0-or-later */
 typedef struct {
 	gchar *mesh;
+	gint clip, reserve;
+	gfloat damage;
 	gboolean human;
 	gfloat offset[3];
 	GHashTable *clips;
@@ -49,6 +51,18 @@ motion_sets_load(
 		line = g_strstrip(lines[i]);
 		if (*line != '$' && *line != '+') {
 			continue;
+		}
+		/* The second number is for multiplayer. */
+		if (set && g_str_has_prefix(line, "$Clip Size:")) {
+			set->clip = CLAMP(g_ascii_strtoll(line + 11, NULL, 10), 0, 1000000);
+		} else if (set && g_str_has_prefix(line, "$Max Ammo:")) {
+			set->reserve = CLAMP(g_ascii_strtoll(line + 10, NULL, 10), 0, 1000000);
+		} else if (set && g_str_has_prefix(line, "$Damage:")) {
+			gdouble damage = g_ascii_strtod(line + 8, NULL);
+
+			if (damage > 0 && damage <= 1000000) {
+				set->damage = damage;
+			}
 		}
 		/* Offsets are unquoted, in local right/up/forward order. */
 		if (set && g_str_has_prefix(line, "$1st Person offset:")) {
@@ -115,4 +129,21 @@ motion_set_find(
 	}
 	key = g_ascii_strdown(name, -1);
 	return g_hash_table_lookup(sets, key);
+}
+
+void
+lfx_level_ammo_limits(LfxLevel *self, const gchar *weapon, gint *clip, gint *reserve)
+{
+	LfxMotionSet *set = motion_set_find(self->weapons, weapon);
+
+	*clip = set ? set->clip : 42;
+	*reserve = set ? set->reserve : 200;
+}
+
+gfloat
+lfx_level_weapon_damage(LfxLevel *self, const gchar *weapon)
+{
+	LfxMotionSet *set = motion_set_find(self->weapons, weapon);
+
+	return set && set->damage > 0 ? set->damage : 25.0f;
 }

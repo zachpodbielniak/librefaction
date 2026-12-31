@@ -3,7 +3,7 @@
 typedef enum {
 	LFX_SCROLL, LFX_SELECT, LFX_RIFLE, LFX_PISTOL, LFX_SHOTGUN,
 	LFX_RAIL, LFX_STICK, LFX_RELOAD, LFX_IMPACT, LFX_HURT,
-	LFX_PICKUP, LFX_HEAL, LFX_BLAST, LFX_STEP, LFX_STEP_ALT,
+	LFX_PICKUP, LFX_POWERUP, LFX_BLAST, LFX_STEP, LFX_STEP_ALT,
 	LFX_SILENT, LFX_ATTACH, LFX_REMOVE, LFX_THROW, LFX_DETONATE,
 	LFX_N_EFFECTS
 } LfxEffect;
@@ -55,7 +55,7 @@ lfx_effects_open(LfxInstall *install)
 		"menu_highlight.wav", "menu_select.wav", "Assault_Attack.wav",
 		"HandGun_Fire01.wav", "FP_shotgun_fire_slow.wav", "Rail_Fire_01.wav",
 		"FP_riot_attack.wav", "Fp_asslt_reload.wav", "Impact_Flesh_01.wav",
-		"Player_Smpain_01.wav", "weapon_pickup.wav", "Medic_Heal.wav",
+		"Player_Smpain_01.wav", "weapon_pickup.wav", "powerup_pickup.wav",
 		"explosion.wav", "Walk_Gravel_01.wav", "Walk_Gravel_02.wav",
 		"silencer_01.wav", "fp_glock_silencer_on.wav", "fp_glock_silencer_off.wav",
 		"fp_charge_throw.wav", "fp_detonator_fire.wav"

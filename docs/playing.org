@@ -30,7 +30,7 @@ The front menu accepts mouse hover and left click, or W/S and Enter. Escape back
 | Shift | Sprint |
 | 1 | Equip the collected rifle or first available firearm. |
 | Q | Cycle through collected weapons in reverse pickup order. |
-| R | Reload with available reserves. The shared magazine holds 42 rounds. Reloading takes 1.35 seconds and equips the primary weapon. |
+| R | Reload the selected gun from its compatible reserve. Reloading takes 1.35 seconds. |
 | Left click | Hold to repeat rifle fire. The riot stick reaches 2.5 m. With remote charges, throw one at 10 m/s. It sticks to the first solid surface it hits. |
 | Right click | Attach or remove the 12 mm pistol suppressor. With remote charges equipped, detonate all thrown charges, including those still in flight. Step back at least 5 m first. |
 | E or F | Use.  Opens a door the capsule is inside.  Finishes an armed exit by loading the file that volume's Load_Level names.  A volume the player has not left does not finish the map, so use in the start room stays on that file.  An armed automatic exit fires when the capsule walks into it.  The window reads this key every frame. |
@@ -109,6 +109,10 @@ These are basic encounter behaviours. Full patrol scripts, squad tactics, weapon
 
 Enter after death rebuilds the current level with fresh enemies and pickups. The retry preserves the entrance, facing, objectives from earlier levels and any fighter or APC carried through the boundary. Falling beyond the bottom of the level now counts as death. F9 remains available after death. F5 cannot overwrite a save while dead.
 
-New Game starts with empty hands, no ammunition and no explosives. Follow the miner and walk over the guard's dropped stick to equip it. Guards can also drop handguns, shotguns and rifles. Collected weapons carry across ordinary map changes, which refresh health and ammunition and select the primary weapon. An automatic inventory reset clears weapons and ammunition before input. Firearms still share ammunition.
+New Game starts with empty hands, no ammunition and no explosives. Follow the miner and walk over the guard's dropped stick to equip it. An enemy can drop both a weapon and a separate supply item. Collecting both from the first pistol guard gives a new pistol with 16 rounds loaded and 32 spare. Additional guns of the same type feed the reserve. The pistol and machine pistol share 12mm reserves but have separate magazines. Remote charges and launcher rockets are separate. Ordinary map changes refresh health and select the primary weapon while keeping ammunition. A scripted inventory reset clears weapons and ammunition before input.
+
+Health kits and suit repairs normally add 25 points to their respective meters, up to 100. Placed pickups can specify other amounts. Full meters leave the corresponding kits available. Weapons and ammunition use the weapon pickup cue; kits and armor use the powerup cue. A sound named by the installed item overrides the default.
+
+The precision rifle, sniper rifle, heavy machine gun and rail gun use the installed single-player damage per round. The simulation still uses simplified hitscan, armor and firing behavior. The drop quantities follow the map and item tables; randomization or adjustments for rounds fired by an enemy have not been verified against the original executable.
 
 F9 and Load Game restore facing, difficulty, inventory, equipped weapon, rockets, goal names and map-local lists of consumed items, kills, fired events and opened doors. New saves also keep NPC positions, health, disarmament, patrol progress, scripted animation clocks, queued commands, trigger activation and dropped items. Map indices assume the same edition of the installed data. Old saves still load with defaults for missing fields. Active vehicle state, moving platforms, damaged terrain and transient combat timers remain outside the checkpoint.

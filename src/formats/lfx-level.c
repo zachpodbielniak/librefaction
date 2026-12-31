@@ -296,6 +296,7 @@ struct _LfxLevel {
 	GHashTable       *packs;
 	GHashTable       *characters;
 	GHashTable       *weapons;
+	GPtrArray        *pickups;
 	/*
 	 * GPU ids for the decoded members.  The key is the texture
 	 * name.  The value is a guint id from grl_rlgl_load_texture.
@@ -405,6 +406,7 @@ typedef struct {
 	gboolean armed;
 	gboolean melee_only;
 	gchar *weapon;
+	gchar *loot;
 	gchar *route;
 	gboolean loop;
 	gboolean ping_pong;
@@ -509,6 +511,7 @@ lfx_level_finalize(GObject *object)
 			g_free(actor->archetype);
 			g_free(actor->death_pose);
 			g_free(actor->weapon);
+			g_free(actor->loot);
 			g_free(actor->route);
 			g_free(actor->klass);
 		}
@@ -644,6 +647,7 @@ lfx_level_finalize(GObject *object)
 	g_clear_pointer(&self->packs, g_hash_table_unref);
 	g_clear_pointer(&self->characters, g_hash_table_unref);
 	g_clear_pointer(&self->weapons, g_hash_table_unref);
+	g_clear_pointer(&self->pickups, g_ptr_array_unref);
 	G_OBJECT_CLASS(lfx_level_parent_class)->finalize(object);
 }
 
@@ -1222,6 +1226,8 @@ parse_entity(
 					actor.melee_only = !g_ascii_strcasecmp(text, "Reeper Claw") ||
 						!g_ascii_strcasecmp(text, "Baby Reeper Claw") ||
 						!g_ascii_strcasecmp(text, "Riot Stick");
+				} else if (s == 2 && *text && g_ascii_strcasecmp(text, "none")) {
+					actor.loot = g_strdup(text);
 				} else if (s == 4 && !g_ascii_strncasecmp(text, "death_", 6)) {
 					/* Placed casualties can have positive life. Their
 					 * initial pose, not the HP value, marks the body. */
@@ -3181,6 +3187,7 @@ parse_player(
 	return TRUE;
 }
 
+#include "lfx-pickups.inc"
 #include "lfx-scenes.inc"
 
 LfxLevel *
@@ -3755,6 +3762,10 @@ lfx_level_damage_hostile(
 		actor->dead = TRUE;
 		actor->phase = 0.0f;
 		actor->death_duration = death_duration(self, actor->klass);
+		/* The carried item is independent of a scripted disarm. */
+		if (actor->loot) {
+			spawn_pickup(self, actor, lfx_level_pickup(self, actor->loot));
+		}
 		if (actor->human && actor->armed && actor->friendliness == 0) {
 			drop_weapon(self, actor);
 		}
@@ -5855,7 +5866,7 @@ lfx_level_item_at(
 	gfloat    radius,
 	guint    *index
 ){
-	return lfx_level_find_pickup(self, x, y, z, radius, index, NULL);
+	return lfx_level_find_pickup(self, x, y, z, radius, index, NULL, NULL);
 }
 
 /* Filter before comparing distances so an unusable kit cannot mask
@@ -5868,7 +5879,8 @@ lfx_level_find_pickup(
 	gfloat    z,
 	gfloat    radius,
 	guint    *index,
-	gboolean (*skip_kind)(const gchar *)
+	gboolean (*skip_kind)(const gchar *, gpointer),
+	gpointer data
 ){
 	guint i;
 	gfloat best;
@@ -5888,14 +5900,14 @@ lfx_level_find_pickup(
 		gfloat dist;
 
 		item = &g_array_index(self->items, LfxItem, i);
-		if (item->taken || (skip_kind && skip_kind(item->kind))) {
+		if (item->taken) {
 			continue;
 		}
 		dx = item->x - x;
 		dy = item->y - y;
 		dz = item->z - z;
 		dist = dx * dx + dy * dy + dz * dz;
-		if (dist <= best && lfx_level_sight_clear(self,
+		if (dist <= best && (!skip_kind || !skip_kind(item->kind, data)) && lfx_level_sight_clear(self,
 			x, y, z, item->x, item->y, item->z)) {
 			best = dist;
 			found = TRUE;
@@ -9013,6 +9025,7 @@ lfx_level_bind_install(
 	}
 	motion_sets_load(self->characters, tables, "entity.tbl", "$V3D Filename:");
 	motion_sets_load(self->weapons, tables, "weapons.tbl", "$1st Person Mesh:");
+	load_pickups(self, tables);
 	/* RFL humanoid origins are near the pelvis. Use feet for
 	 * navigation, hitscan and sight just as for the player capsule. */
 	for (i = 0; self->actors && i < self->actors->len; i++) {

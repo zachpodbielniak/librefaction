@@ -143,23 +143,20 @@ lfx_level_starts_unarmed(LfxLevel *self)
 static void
 drop_weapon(LfxLevel *self, LfxActor *actor)
 {
-	const gchar *kind = actor->weapon;
-	gint count = 1;
+	guint i;
 
-	if (!actor->armed || !kind) {
+	if (!actor->armed || !actor->weapon) {
 		return;
 	}
-	if (!g_ascii_strcasecmp(kind, "12mm handgun")) {
-		kind = "Handgun";
-		count = 16;
-	} else if (!g_ascii_strcasecmp(kind, "Assault Rifle")) {
-		count = 42;
-	} else if (!g_ascii_strcasecmp(kind, "Shotgun")) {
-		count = 8;
-	} else if (g_ascii_strcasecmp(kind, "Riot Stick")) {
-		return;
+	/* Use the first standard pickup, before variants like the silenced gun. */
+	for (i = 0; self->pickups && i < self->pickups->len; i++) {
+		LfxPickup *item = self->pickups->pdata[i];
+
+		if (item->weapon && !g_ascii_strcasecmp(item->weapon, actor->weapon)) {
+			spawn_pickup(self, actor, item);
+			break;
+		}
 	}
-	lfx_level_add_item(self, kind, actor->x, actor->y + 0.15f, actor->z, count);
 	actor->armed = FALSE;
 	actor->melee_only = TRUE;
 	/* A disarmed guard remains a valid opponent. */
@@ -473,7 +470,10 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 				}
 			}
 			if (*event->text && !dropped) {
-				lfx_level_add_item(self, event->text, feet[0], feet[1] + 0.9f, feet[2], 1);
+				const LfxPickup *grant = lfx_level_pickup(self, event->text);
+
+				lfx_level_add_item(self, event->text, feet[0], feet[1] + 0.9f, feet[2],
+					grant ? grant->count : 1);
 			}
 		} else if (!g_ascii_strcasecmp(kind, "When_Dead") || !g_ascii_strcasecmp(kind, "When_Hit")) {
 			for (j = 0; j <= event->outputs->len; j++) {

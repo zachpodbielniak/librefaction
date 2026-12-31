@@ -34,12 +34,14 @@ player_frame(
 	LfxSession *result;
 
 	n = 0;
-	/* Aiming in place with the pistol requires a separate release
+	/* Aiming in place with a semi-automatic requires a separate release
 	 * sample. Keep the route's movement and jump cadence independent. */
 	if (fire && move == LFX_MOVE_NONE && lfx_session_get_shell(menu)) {
 		LfxSession *active = lfx_shell_session(lfx_session_get_shell(menu));
 
-		if (active && !g_ascii_strcasecmp(lfx_session_get_weapon(active), "12mm handgun")) {
+		if (active && !lfx_session_in_vehicle(active) &&
+			g_ascii_strcasecmp(lfx_session_get_weapon(active), "Assault Rifle") &&
+			g_ascii_strcasecmp(lfx_session_get_weapon(active), "Riot Stick")) {
 			lfx_session_frame_loaded(menu, 1.0f / 60);
 		}
 	}
@@ -848,6 +850,7 @@ walk_from_new_game(void)
 		}
 		if (saw_drop && !took_pistol) {
 			g_assert_cmpstr(lfx_session_get_weapon(session), ==, "12mm handgun");
+			g_assert_cmpint(lfx_session_get_ammo(session), ==, 16);
 			took_pistol = TRUE;
 		}
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == index) {
@@ -965,6 +968,11 @@ aim_at_enemy(LfxSession *session)
 		lfx_level_hostile_position(level, i, &hx, &hy, &hz);
 		hy += 1.6f;
 		range = hypotf(hx - x, hz - z);
+		/* Keep the last magazine for guards blocking the airlock. */
+		if ((g_str_equal(lfx_level_get_file_name(level), "L13S1.rfl") ||
+			g_str_equal(lfx_level_get_file_name(level), "L14S2.rfl")) && range > 12) {
+			continue;
+		}
 		if (range > 40.0f || !lfx_level_sight_clear(level, x, y, z, hx, hy, hz)) {
 			continue;
 		}
@@ -1313,7 +1321,10 @@ walk_to_exit(
 			&& frames == 0) || (!lfx_session_in_vehicle(session) && lfx_session_get_ammo(session) <= 0)) {
 			guint wait;
 
+			/* Prefer another supplied gun if the last one is exhausted. */
+			lfx_session_hold_key(GRL_KEY_ONE, TRUE);
 			control_frame(menu, LFX_MOVE_RELOAD, FALSE, FALSE);
+			lfx_session_hold_key(GRL_KEY_ONE, FALSE);
 			for (wait = 0; wait < 82; wait++) {
 				control_frame(menu, LFX_MOVE_NONE, FALSE, FALSE);
 			}
@@ -1324,7 +1335,8 @@ walk_to_exit(
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == index
 			&& (!g_str_equal(from, "L17S4.rfl") || lfx_level_trigger_armed(level, index))
 			&& lfx_level_train_stop(level) < 0
-			&& (!(catwalk || g_str_equal(from, "L3S4.rfl") || g_str_equal(from, "L8S4.rfl") || g_str_equal(from, "L11S1.rfl"))
+			&& (!(catwalk || g_str_equal(from, "L3S4.rfl") || g_str_equal(from, "L8S4.rfl") ||
+				g_str_equal(from, "L9S1.rfl") || g_str_equal(from, "L11S1.rfl"))
 				|| hypotf(x - ex, z - ez) < 1.5f)) {
 			reached = TRUE;
 			break;
@@ -1410,8 +1422,8 @@ walk_to_exit(
 			/* Fire through the observation pane, then track the boss
 			 * while crossing the ramp. */
 			fire = aim_at_enemy(session);
-			if (z < -137.0f && z > -141.0f && frames % 10 == 0
-				&& lfx_session_get_ammo(session) > 20) {
+			if (!fire && z < -137.0f && z > -141.0f && frames % 10 == 0
+				&& lfx_session_get_ammo(session) > 0) {
 				lfx_session_set_look(session, (gfloat)G_PI, -0.3f);
 				fire = TRUE;
 			}
@@ -1475,8 +1487,19 @@ walk_to_exit(
 			if (z < 136.4f && z > 135.7f && y < -27.9f) {
 				move |= LFX_MOVE_JUMP;
 			}
+		} else if ((g_str_equal(from, "L13S1.rfl") && z > -3 && z < 12) ||
+			(g_str_equal(from, "L15S1.rfl") && x < 205 && x > 190)) {
+			move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
+		} else if (g_str_equal(from, "L10S4.rfl") && corner >= 21 && corner <= 24) {
+			/* Walk over the rifle cache instead of jumping over the packs. */
+			move = LFX_MOVE_FORWARD;
 		} else if (g_str_equal(from, "L10S4.rfl") && x > 450.0f && y < -41.65f) {
 			move |= LFX_MOVE_JUMP;
+		} else if (g_str_equal(from, "L8S4.rfl") && z < 134 && z > 115) {
+			/* Use the walkway edges: reloads shift the arrival frame. */
+			if ((z < 128 && z > 126.8f) || (z < 121.66f && z > 120.5f)) {
+				move |= LFX_MOVE_JUMP;
+			}
 		} else if (g_str_equal(from, "L8S4.rfl") && frames >= 420) {
 			if (frames % 60 == 33) {
 				move |= LFX_MOVE_JUMP;
@@ -2140,6 +2163,9 @@ test_campaign_reached(void)
 			level = lfx_session_get_level(session);
 			g_assert_cmpstr(lfx_level_get_file_name(level), ==, "L1S2.rfl");
 			lfx_session_get_feet(session, &x, &y, &z);
+			if (!lfx_session_get_ammo(session)) {
+				control_frame(menu, LFX_MOVE_RELOAD, FALSE, FALSE);
+			}
 
 			if (hypotf(vx - x, vz - z) < 2.0f && fabsf(vy - y) < 2.0f) {
 				break;
@@ -2679,7 +2705,7 @@ test_campaign_reached(void)
 			{ 447, 166 }, { 439, 153 }, { 429, 157 }, { 419, 168 }, { 414, 183 },
 			{ 410, 192 }, { 397, 197 }, { 380, 203 }, { 374, 205 }, { 372, 211 },
 			{ 373, 217 }, { 377, 222 }, { 384, 225 }, { 392, 231 }, { 402, 233 },
-			{ 409, 231 }, { 408, 222 }, { 397, 219 }, { 396, 230 }, { 403, 233 },
+			{ 409, 231 }, { 408, 222 }, { 402.7, 220.6 }, { 400.5, 221.8 }, { 397, 219 }, { 396, 230 }, { 403, 233 },
 			{ 404, 242 }, { 415, 244 }
 		};
 
@@ -2700,7 +2726,7 @@ test_campaign_reached(void)
 
 		/* Break the observation window and take the east ramp past the arena. */
 		static const gfloat arena[][2] = {
-			{ 61, -128 }, { 58, -128 }, { 56, -131 }, { 56, -134 }, { 55, -138 },
+			{ 60.3, -123 }, { 61, -128 }, { 58, -128 }, { 54.7, -129.5 }, { 56, -134 }, { 55, -138 },
 			{ 55, -143 }, { 61, -142 }, { 64, -141 }, { 64, -156 }, { 64, -160 },
 			{ 70, -160 }, { 75, -160 }, { 80, -161 }, { 84, -171 }, { 90, -172 },
 			{ 103, -172 }, { 109, -180 }, { 116, -181 }, { 121, -181 }
@@ -2741,7 +2767,7 @@ test_campaign_reached(void)
 
 		/* Use the right side of the lift and stay on the upper gallery. */
 		static const gfloat west_gallery[][2] = {
-			{ 4.4, -15 }, { 4.4, -11 }, { 3, -11 }, { 3, -5 }, { 9, 10 },
+			{ 4.4, -15 }, { 4.4, -11 }, { 3, -11 }, { 3, -5 }, { 9.6, 4 }, { 9, 10 },
 			{ 9, 24 }, { 9, 32 }, { 9, 40 }, { 3, 45 }, { -5, 47 },
 			{ -6, 50 }, { -20, 50 }, { -27, 59 }, { -27, 70 }, { -23, 74 },
 			{ -18, 74 }, { -18, 81 }, { -18, 91 }, { -15, 97 }, { -10, 97 },
@@ -2772,7 +2798,7 @@ test_campaign_reached(void)
 
 		/* Enter the garage, board the APC and drive out through the vehicle boundary. */
 		static const gfloat motor_pool[][2] = {
-			{ 224, 42 }, { 224, 17 }, { 193, 17 }, { 175, 17 }, { 173.5, 36.5 },
+			{ 224, 42 }, { 224, 17 }, { 196.6, 13.9 }, { 194.8, 15.8 }, { 175, 17 }, { 173.5, 36.5 },
 			{ 173.5, 17 }, { 163, 17 }
 		};
 
