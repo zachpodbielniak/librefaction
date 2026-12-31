@@ -1482,7 +1482,8 @@ walk_to_exit(
 				move |= LFX_MOVE_JUMP;
 			}
 		} else if (g_str_equal(from, "L4S5.rfl") && frames >= 350) {
-			if (frames % 60 == 4) {
+			/* The placed casualty no longer costs a frame of gunfire. */
+			if (frames % 60 == 3) {
 				move |= LFX_MOVE_JUMP;
 			}
 		} else if (!(station && corner == 5) && (route != shaft || corner < 6)

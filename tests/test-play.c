@@ -505,6 +505,7 @@ test_save_and_vehicle(void)
 	g_assert_cmpstr(before, ==, "L1S1.rfl");
 	/* Save state that cannot be recovered from a fresh map load. */
 	lfx_level_damage_hostile(level, 0, 10000);
+	lfx_level_damage_hostile(level, 1, 17);
 	g_assert_true(lfx_level_take_item(level, 0));
 	lfx_level_add_item(level, "Shotgun", x, y + 0.9f, z, 8);
 	lfx_session_set_difficulty(session, LFX_DIFFICULTY_HARD);
@@ -535,6 +536,11 @@ test_save_and_vehicle(void)
 	g_assert_cmpfloat(lfx_session_get_health(restored), ==, 65.0f);
 	g_assert_cmpstr(lfx_session_get_weapon(restored), ==, "Shotgun");
 	g_assert_cmpfloat(lfx_session_hostile_life(restored, 0), ==, 0);
+	g_assert_cmpfloat(lfx_session_hostile_life(restored, 1), ==, 83);
+	g_assert_cmpuint(lfx_level_get_n_items(lfx_session_get_level(restored)), ==, lfx_level_get_n_items(level));
+	g_assert_cmpstr(lfx_level_item_weapon(lfx_session_get_level(restored),
+		lfx_level_get_n_items(level) - 2), ==, "Riot Stick");
+	g_assert_false(lfx_level_take_item(lfx_session_get_level(restored), lfx_level_get_n_items(level) - 1));
 	g_assert_false(lfx_level_take_item(lfx_session_get_level(restored), 0));
 	lfx_session_damage(restored, 10);
 	g_assert_cmpfloat(lfx_session_get_health(restored), ==, 50);
@@ -1841,6 +1847,11 @@ test_rifle_reload(void)
 		g_assert_true(lfx_session_load_save(session, "lfx-save 1\nlevel room\nfeet 0 0 0\nhealth 100\nammo 2\nreserve 3\nstate (0.0, 0.0, 1, 1, 0, [b'12mm handgun', b'Remote Charges'], [], ([], [], [], []))", NULL, &error));
 		lfx_session_hold_mouse(GRL_MOUSE_BUTTON_RIGHT, TRUE);
 		for (i = 0; i < 150; i++) {
+			/* Neither shooting nor reloading may overlap the handoff. */
+			if (i == 10) {
+				lfx_session_set_wish(session, LFX_MOVE_RELOAD, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE);
+				g_assert_false(lfx_session_blast(session));
+			}
 			lfx_session_frame_loaded(session, 1.0f / 60);
 		}
 		lfx_session_hold_mouse(GRL_MOUSE_BUTTON_RIGHT, FALSE);

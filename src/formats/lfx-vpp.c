@@ -18,13 +18,13 @@ typedef struct {
 struct _LfxVpp {
 	GObject     parent_instance;
 	gchar      *path;
-	guint8     *bytes;
+	GMappedFile *mapping;
+	const guint8 *bytes;
 	gsize       length;
 	GArray     *entries;
 	/*
-	 * Lowercased member name to directory index.  Built on the
-	 * first find.  A linear scan of a few thousand names is what
-	 * made New Game pause once per texture.
+	 * Build the immutable name index before publishing the pack to
+	 * the preload thread and the main loop.
 	 */
 	GHashTable *by_name;
 };
@@ -44,7 +44,7 @@ lfx_vpp_finalize(GObject *object)
 		}
 		g_array_unref(self->entries);
 	}
-	g_free(self->bytes);
+	g_clear_pointer(&self->mapping, g_mapped_file_unref);
 	g_free(self->path);
 	if (self->by_name != NULL) {
 		g_hash_table_unref(self->by_name);
@@ -95,7 +95,8 @@ lfx_vpp_open_file(
 	GError     **error
 ){
 	g_autoptr(LfxVpp) self = NULL;
-	gchar *contents;
+	g_autoptr(GMappedFile) mapping = NULL;
+	const gchar *contents;
 	gsize length;
 	gint32 count;
 	gint32 declared;
@@ -104,9 +105,14 @@ lfx_vpp_open_file(
 
 	g_return_val_if_fail(path != NULL, NULL);
 
-	if (!g_file_get_contents(path, &contents, &length, error)) {
+	/* Archive members are immutable for the duration of a session.
+	 * Leave unused audio, levels and textures on disk until accessed. */
+	mapping = g_mapped_file_new(path, FALSE, error);
+	if (!mapping) {
 		return NULL;
 	}
+	contents = g_mapped_file_get_contents(mapping);
+	length = g_mapped_file_get_length(mapping);
 
 	if (length < LFX_VPP_ALIGNMENT) {
 		g_set_error(
@@ -116,7 +122,6 @@ lfx_vpp_open_file(
 			"%s is shorter than one VPP sector",
 			path
 		);
-		g_free(contents);
 		return NULL;
 	}
 	if (read_u32((const guint8 *)contents) != LFX_VPP_SIGNATURE) {
@@ -127,7 +132,6 @@ lfx_vpp_open_file(
 			"%s is not a version-1 VPP",
 			path
 		);
-		g_free(contents);
 		return NULL;
 	}
 	if (read_u32((const guint8 *)contents + 4) != 1) {
@@ -138,7 +142,6 @@ lfx_vpp_open_file(
 			"%s is not VPP version 1",
 			path
 		);
-		g_free(contents);
 		return NULL;
 	}
 
@@ -153,7 +156,6 @@ lfx_vpp_open_file(
 			path,
 			count
 		);
-		g_free(contents);
 		return NULL;
 	}
 	if ((gsize)declared != length) {
@@ -166,13 +168,14 @@ lfx_vpp_open_file(
 			declared,
 			length
 		);
-		g_free(contents);
 		return NULL;
 	}
 
 	self = g_object_new(LFX_TYPE_VPP, NULL);
 	self->path = g_strdup(path);
-	self->bytes = (guint8 *)contents;
+	self->mapping = g_steal_pointer(&mapping);
+	self->bytes = (const guint8 *)contents;
+	self->by_name = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	self->length = length;
 	self->entries = g_array_sized_new(FALSE, TRUE, sizeof(LfxVppEntry), (guint)count);
 
@@ -215,6 +218,14 @@ lfx_vpp_open_file(
 			return NULL;
 		}
 		g_array_append_val(self->entries, entry);
+		/* The first occurrence wins even for differently cased names. */
+		{
+			g_autofree gchar *lower = g_ascii_strdown(entry.name, -1);
+
+			if (!g_hash_table_contains(self->by_name, lower)) {
+				g_hash_table_insert(self->by_name, g_steal_pointer(&lower), GINT_TO_POINTER(i + 1));
+			}
+		}
 		cursor += 64;
 	}
 
@@ -361,7 +372,14 @@ lfx_vpp_preload_dir(const gchar *dir)
 		return;
 	}
 	error = NULL;
-	thread = g_thread_try_new("lfx-vpp", preload_thread, g_strdup(dir), &error);
+	{
+		gchar *directory = g_strdup(dir);
+
+		thread = g_thread_try_new("lfx-vpp", preload_thread, directory, &error);
+		if (!thread) {
+			g_free(directory);
+		}
+	}
 	if (thread == NULL) {
 		g_clear_error(&error);
 		g_atomic_int_set(&preload_done, 1);
@@ -405,26 +423,6 @@ lfx_vpp_find(
 
 	g_return_val_if_fail(LFX_IS_VPP(self), -1);
 	g_return_val_if_fail(name != NULL, -1);
-	/*
-	 * The directory is a few thousand 60-byte names.  A miss used
-	 * to walk all of them, and a texture load misses most packs.
-	 * The table is built once and kept for the life of the pack.
-	 */
-	if (self->by_name == NULL) {
-		guint i;
-
-		self->by_name = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-		for (i = 0; i < self->entries->len; i++) {
-			gchar *lower;
-
-			lower = g_ascii_strdown(g_array_index(self->entries, LfxVppEntry, i).name, -1);
-			if (g_hash_table_lookup(self->by_name, lower) == NULL) {
-				g_hash_table_insert(self->by_name, lower, GINT_TO_POINTER((gint)i + 1));
-			} else {
-				g_free(lower);
-			}
-		}
-	}
 	key = g_ascii_strdown(name, -1);
 	found = g_hash_table_lookup(self->by_name, key);
 	g_free(key);

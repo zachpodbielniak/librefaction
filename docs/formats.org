@@ -10,7 +10,7 @@
 
 Signature =0x51890ACE=, little-endian.  Header is 16 bytes: signature, version 1, file count, archive size.  The directory starts at offset 2048.  Each entry is 60 bytes of name and a 32-bit size.  Member bytes start at the next 2048-byte sector after the directory, and each member is padded to that sector size.
 
-=LfxVpp= maps the file and hands out pointers into that mapping.  The pointer dies with the object.
+=LfxVpp= maps the archive read-only and builds the case-insensitive member index before publishing it to the shared cache. Member pointers last for the lifetime of the mapping. Keep the installed archives unchanged while the player is running.
 
 * Level version 0xB4
 
@@ -25,6 +25,8 @@ The reader walks sections by the length each section declares.  The following se
 Coordinates stay in the file frame: X right, Y up, Z forward, metres. The world projection reflects the camera's horizontal axis so positive X appears on the right at zero yaw. Mouse look and strafing follow that convention. The HUD and first-person weapon use separate camera-relative coordinates.
 
 * Entities, events, items, triggers
+
+Some PC animation references stop at 20 characters, leaving only =.m= or =.mv= of the extension. The loader resolves the complete stem against =motions.vpp= using =.rfa=. Encounter saves identify these clips by event ID and keep playback time in seconds. The fifth entity string after the field of view can specify a starting death pose even when the stored life is positive.
 
 The reader stores each entity it can finish: position, friendliness, and life.  A shot through =lfx_session_fire= changes that stored life.  1.20 PC writes script, position, orientation, then class.  Life is 17 bytes after the waypoint strings.  The flag run before the hand names changes length, so the walker finds the next identifier header.  A map with no entity section reports the event and trigger counts as its placed cast.  A trigger marked in-vehicle sets =lfx_level_requires_vehicle=.
 

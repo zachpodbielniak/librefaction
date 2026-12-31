@@ -384,6 +384,8 @@ typedef struct {
 	gfloat phase;
 	gfloat flinch;
 	gfloat death_duration;
+	gchar *death_pose;
+	gboolean guard;
 	gfloat attack;
 	gboolean moving;
 	gfloat stride_left;
@@ -414,6 +416,7 @@ typedef struct {
 	gfloat goal[3];
 	gboolean going;
 	const guint8 *clip;
+	gint32 clip_uid;
 	gsize clip_size;
 	gfloat clip_left;
 } LfxActor;
@@ -432,6 +435,7 @@ typedef struct {
 	gfloat z;
 	gint count;
 	gboolean taken;
+	gboolean spawned;
 } LfxItem;
 
 /*
@@ -503,6 +507,7 @@ lfx_level_finalize(GObject *object)
 
 			actor = &g_array_index(self->actors, LfxActor, i);
 			g_free(actor->archetype);
+			g_free(actor->death_pose);
 			g_free(actor->weapon);
 			g_free(actor->route);
 			g_free(actor->klass);
@@ -1161,10 +1166,6 @@ parse_entity(
 		g_free(class_name);
 		return FALSE;
 	}
-	/*
-	 * Probe: entity class near the L1S1 start.  Remove once the
-	 * leave-start actor is identified.
-	 */
 	(void)flag;
 	if (!read_i32(reader, &cooperation) || !read_i32(reader, &friendliness) || !read_i32(reader, &team)) {
 		g_free(class_name);
@@ -1221,6 +1222,10 @@ parse_entity(
 					actor.melee_only = !g_ascii_strcasecmp(text, "Reeper Claw") ||
 						!g_ascii_strcasecmp(text, "Baby Reeper Claw") ||
 						!g_ascii_strcasecmp(text, "Riot Stick");
+				} else if (s == 4 && !g_ascii_strncasecmp(text, "death_", 6)) {
+					/* Placed casualties can have positive life. Their
+					 * initial pose, not the HP value, marks the body. */
+					actor.death_pose = g_ascii_strdown(text, -1);
 				}
 				g_free(text);
 				text = NULL;
@@ -1253,7 +1258,11 @@ parse_entity(
 		actor.alert = ai_mode != 0 && hidden != 1;
 		actor.yaw = atan2f(rotation[0], rotation[2]);
 		actor.phase = (gfloat)(uid & 255) / 100.0f;
-		actor.dead = life <= 0.0f;
+		actor.dead = life <= 0.0f || actor.death_pose != NULL;
+		if (actor.dead) {
+			actor.life = 0;
+			actor.alert = FALSE;
+		}
 		actor.klass = g_strdup(fighter ? "Fighter01" : class_name);
 		actor.route = g_steal_pointer(&route);
 		actor.loop = !g_ascii_strcasecmp(mode, "Loop");
@@ -3732,7 +3741,7 @@ lfx_level_damage_hostile(
 			}
 		}
 		actor->alert = TRUE;
-		if (actor->armed && actor->friendliness == 1) {
+		if ((actor->armed || actor->guard) && actor->friendliness == 1) {
 			actor->friendliness = 0;
 		}
 		actor->engaged = TRUE;
@@ -5686,8 +5695,10 @@ lfx_level_nearest_hostile(
 		gfloat miss;
 
 		actor = &g_array_index(self->actors, LfxActor, i);
+		/* Neutral security personnel remain hittable during a scene
+		 * and after disarmament. Do not turn friendly miners into targets. */
 		if (actor->dead || actor->hidden || (actor->friendliness > 0 &&
-			!(actor->friendliness == 1 && actor->armed && actor->human))) {
+			!(actor->friendliness == 1 && actor->human && (actor->armed || actor->guard)))) {
 			continue;
 		}
 		vx = actor->x - x;
@@ -5811,6 +5822,7 @@ lfx_level_add_item(
 	g_return_val_if_fail(kind != NULL, 0);
 	memset(&item, 0, sizeof(item));
 	item.kind = g_strdup(kind);
+	item.spawned = TRUE;
 	item.axes[1] = item.axes[5] = item.axes[6] = 1.0f;
 	/* Spawned pickups arrive after the level's initial table pass. */
 	if (self->install_root) {
@@ -5991,6 +6003,8 @@ lfx_level_take_item(
 	item->taken = TRUE;
 	return TRUE;
 }
+
+#include "lfx-encounter-save.inc"
 
 /* Store indices into this installation's map, never pack members.
  * The four lists represent consumed items, kills, events and doors. */
@@ -9025,6 +9039,13 @@ lfx_level_bind_install(
 			gfloat floor_y;
 
 			actor->human = TRUE;
+			actor->guard = !g_ascii_strcasecmp(actor->klass, "env_guard") ||
+				!g_ascii_strcasecmp(actor->klass, "riot_guard") ||
+				!g_ascii_strcasecmp(actor->klass, "guard1") ||
+				!g_ascii_strcasecmp(actor->klass, "guard2");
+			if (!actor->armed) {
+				actor->melee_only = TRUE;
+			}
 			actor->y -= 0.9f;
 			/* Placed pelvis heights vary, especially on ramps. Use the
 			 * same support ray as walking, even for stationary actors.
@@ -10907,54 +10928,6 @@ death_duration(
 	return end > start ? (end - start) / 4800.0f : 0.0f;
 }
 
-/* The installed pistol stores a named prop point with a local rotation,
- * translation and parent joint. Compose it with the animated gun and the
- * same camera basis used for the hands, including depth compression. */
-static void
-draw_suppressor(LfxLevel *self, const guint8 *mesh, gsize size, const LfxPose *pose,
-	const gfloat *axes, const gfloat *offset, gfloat x, gfloat y, gfloat z)
-{
-	const guint8 *point, *part;
-	LfxTransform local, animated, view, world;
-	gfloat q[4], t[3], rotation[9];
-	guint i, joint;
-	gsize length;
-
-	point = memmem(mesh, size, "silencer\0", 9);
-	if (!point || (gsize)(mesh + size - point) < 100) {
-		return;
-	}
-	joint = mesh_u32(point + 96);
-	if (joint >= pose->count) {
-		return;
-	}
-	for (i = 0; i < 4; i++) {
-		q[i] = mesh_f32(point + 68 + i * 4);
-	}
-	for (i = 0; i < 3; i++) {
-		t[i] = mesh_f32(point + 84 + i * 4);
-		view.m[i][0] = axes[6+i];
-		view.m[i][1] = axes[i];
-		view.m[i][2] = axes[3+i];
-		view.m[i][3] = axes[6+i]*offset[0] + axes[i]*offset[1] + axes[3+i]*offset[2];
-	}
-	if (!transform_init(&local, q, t)) {
-		return;
-	}
-	transform_chain(&animated, &pose->skin[joint], &local);
-	transform_chain(&world, &view, &animated);
-	for (i = 0; i < 3; i++) {
-		rotation[i] = world.m[i][1];
-		rotation[3+i] = world.m[i][2];
-		rotation[6+i] = world.m[i][0];
-	}
-	part = lfx_level_resolve_member(self, "meshes.vpp", "silencer.v3m", &length);
-	if (part) {
-		draw_v3m_at(self, NULL, part, length, x + world.m[0][3], y + world.m[1][3],
-			z + world.m[2][3], 1, NULL, 0, 0, rotation, x, y, z);
-	}
-}
-
 gboolean
 lfx_level_draw_weapon(
 	LfxLevel    *self,
@@ -10985,6 +10958,13 @@ lfx_level_draw_weapon(
 	if (!mesh || !model_pose(self, set, mesh, size, action, "idle", seconds, &pose)) {
 		return FALSE;
 	}
+	/* A single mesh follows either the hand or the barrel. The two
+	 * custom clips reverse the handoff at different key times. */
+	if (pose.suppressor < pose.count && pose.muzzle < pose.count &&
+		((g_str_equal(action, "custom_start") || g_str_equal(action, "custom_leave"))
+			? pose.parked : suppressed)) {
+		pose.skin[pose.suppressor] = pose.skin[pose.muzzle];
+	}
 	/* First-person keys are already relative to the eye. Our
 	 * placement routine takes the up, forward and right axes. */
 	sy = sinf(yaw);
@@ -11008,9 +10988,6 @@ lfx_level_draw_weapon(
 		y + axes[1]*set->offset[1] + axes[4]*set->offset[2],
 		z + axes[8]*set->offset[0] + axes[2]*set->offset[1] + axes[5]*set->offset[2],
 		1.0f, NULL, 0, 0, axes, x, y, z);
-	if (suppressed) {
-		draw_suppressor(self, mesh, size, &pose, axes, set->offset, x, y, z);
-	}
 	return TRUE;
 }
 
@@ -11051,7 +11028,7 @@ draw_placed(
 			LfxMotionSet *set;
 
 			actor = &g_array_index(self->actors, LfxActor, i);
-			if (actor->hidden || (actor->dead && actor->phase >= actor->death_duration)) {
+			if (actor->hidden || (actor->dead && !actor->death_pose && actor->phase >= actor->death_duration)) {
 				continue;
 			}
 			set = motion_set_find(self->characters, actor->klass);
@@ -11087,7 +11064,10 @@ draw_placed(
 
 				clock = actor->phase;
 				if (actor->dead) {
-					action = "death_generic";
+					action = actor->death_pose ? actor->death_pose : "death_generic";
+					if (actor->death_pose) {
+						clock = -1.0f;
+					}
 				} else if (actor->flinch > 0) {
 					action = "flinch_stand";
 					clock = 0.24f - actor->flinch;
@@ -11102,7 +11082,7 @@ draw_placed(
 					pose_build(&pose, bytes, size, actor->clip, actor->clip_size, clock);
 				if (!animated) {
 					animated = model_pose(self, set, bytes, size, action,
-					actor->dead ? action : "stand", clock, &pose);
+					actor->dead ? "death_generic" : "stand", clock, &pose);
 				}
 				if (!animated && !actor->dead && actor->human) {
 					animated = model_pose(self, set, bytes, size, "attack_stand", "idle", clock, &pose);

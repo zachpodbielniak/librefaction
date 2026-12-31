@@ -8,6 +8,8 @@ gboolean lfx_level_step_combat(LfxLevel *self, gfloat px, gfloat py, gfloat pz,
 void lfx_level_draw_charge(LfxLevel *self, const gfloat *pos, const gfloat *eye);
 
 GVariant *lfx_level_checkpoint(LfxLevel *self);
+gchar *lfx_level_save_encounter(LfxLevel *self);
+gboolean lfx_level_load_encounter(LfxLevel *self, const gchar *blob, GError **error);
 gboolean lfx_level_starts_unarmed(LfxLevel *self);
 gboolean lfx_level_actor_is_threat(LfxLevel *self, guint index);
 void lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,

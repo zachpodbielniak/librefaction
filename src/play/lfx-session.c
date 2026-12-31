@@ -2813,7 +2813,7 @@ lfx_session_blast(LfxSession *self)
 	gfloat hole[4];
 
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
-	if (self->dead || self->level == NULL) {
+	if (self->dead || self->level == NULL || self->switch_left > 0) {
 		return FALSE;
 	}
 	/*
@@ -3095,6 +3095,11 @@ lfx_session_save(
 			g_variant_new("(auauauau)", NULL, NULL, NULL, NULL)));
 	text = g_variant_print(state, FALSE);
 	/* Optional lines before state preserve the original variant schema. */
+	if (self->level) {
+		g_autofree gchar *encounter = lfx_level_save_encounter(self->level);
+
+		g_string_append_printf(secondary, "encounter %s\n", encounter);
+	}
 	if (self->suppressed) {
 		g_string_append(secondary, "suppressed 1\n");
 	}
@@ -3531,7 +3536,8 @@ step_play(
 	 * F9 were unbound.  The wish only fills a key the array does
 	 * not already hold.
 	 */
-	if (!self->dead && !self->in_vehicle && self->inventory->len && self->reload_wait <= 0.0f) {
+	if (!self->dead && !self->in_vehicle && self->inventory->len &&
+		self->reload_wait <= 0.0f && self->switch_left <= 0) {
 		if (grl_input_is_key_down(GRL_KEY_ONE)) {
 			select_primary(self);
 		} else if (edge_down(grl_input_is_key_down(GRL_KEY_Q), &self->cycle_latch)) {
@@ -5064,7 +5070,7 @@ lfx_session_tick(
 	}
 	/* R readies the rifle and feeds it from the finite reserve. */
 	if (!self->in_vehicle && self->weapon_name && g_ascii_strcasecmp(self->weapon_name, "Riot Stick")
-		&& (move & LFX_MOVE_RELOAD) && self->reload_wait <= 0.0f
+		&& (move & LFX_MOVE_RELOAD) && self->reload_wait <= 0.0f && self->switch_left <= 0
 		&& self->ammo < 42 && self->reserve > 0) {
 		self->reload_wait = 1.35f;
 		lfx_effect_play(self->effects, LFX_RELOAD);
@@ -5080,7 +5086,9 @@ lfx_session_tick(
 			select_primary(self);
 		}
 	}
-	if (fire && (self->in_vehicle || self->weapon_name) && self->reload_wait <= 0.0f) {
+	if (fire && (self->in_vehicle || self->weapon_name) && self->reload_wait <= 0.0f &&
+		self->switch_left <= 0 && (self->in_vehicle || is_charge(self->weapon_name) ||
+			!g_ascii_strcasecmp(self->weapon_name, "Riot Stick") || self->ammo > 0)) {
 		if (!self->in_vehicle && is_charge(self->weapon_name)) {
 			if (throw_charge(self)) {
 				note_shot(self, "charge thrown");
@@ -5359,6 +5367,10 @@ lfx_session_read_save(
 		if (!loaded) {
 			return FALSE;
 		}
+		/* Recreate drops before applying the consumed-item indices. */
+		if (!lfx_level_load_encounter(loaded, blob, error)) {
+			return FALSE;
+		}
 		if (world) {
 			lfx_level_restore_checkpoint(loaded, world);
 		}
@@ -5378,7 +5390,6 @@ lfx_session_read_save(
 		self->inventory = g_steal_pointer(&saved->inventory);
 		self->weapon_name = NULL;
 		select_weapon(self, saved->weapon);
-		remember_entry(self);
 		lfx_session_set_look(self, saved->yaw, saved->pitch);
 	}
 	memcpy(self->feet, saved->feet, sizeof(self->feet));
@@ -5387,6 +5398,10 @@ lfx_session_read_save(
 	self->ammo = saved->ammo;
 	self->reserve = saved->reserve;
 	self->reload_wait = 0.0f;
+	self->have_footing = self->have_previous = FALSE;
+	if (world) {
+		remember_entry(self);
+	}
 	note_shot(self, "loaded");
 	return TRUE;
 }

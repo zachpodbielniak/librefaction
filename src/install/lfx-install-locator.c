@@ -199,7 +199,7 @@ manifest_installdir(
 ){
 	g_autofree gchar *name = NULL;
 	g_autofree gchar *path = NULL;
-	gchar *text;
+	g_autofree gchar *text = NULL;
 	gchar *hit;
 	gchar *start;
 	gchar *end;
@@ -211,23 +211,18 @@ manifest_installdir(
 	}
 	hit = strstr(text, "\"installdir\"");
 	if (hit == NULL) {
-		g_free(text);
 		return NULL;
 	}
 	start = strchr(hit + 12, '"');
 	if (start == NULL) {
-		g_free(text);
 		return NULL;
 	}
 	start++;
 	end = strchr(start, '"');
 	if (end == NULL) {
-		g_free(text);
 		return NULL;
 	}
-	name = g_strndup(start, (gsize)(end - start));
-	g_free(text);
-	return g_steal_pointer(&name);
+	return g_strndup(start, (gsize)(end - start));
 }
 
 static void

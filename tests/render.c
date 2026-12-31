@@ -69,6 +69,18 @@ test_scene(void)
 			g_assert_cmpfloat(feet[1], <, -5);
 		}
 		lfx_level_step_scripts(level, feet, FALSE, FALSE, 1.0f / 60, count_line, &lines);
+		/* Resume once on the approach and once partway through the
+		 * conversation. The delayed weapon drop must still occur. */
+		if (i == 220 || i == 800) {
+			g_autoptr(LfxLevel) fresh = lfx_level_load_named(install, "L1S1.rfl", NULL);
+			g_autoptr(GVariant) world = g_variant_ref_sink(lfx_level_checkpoint(level));
+			g_autofree gchar *state = lfx_level_save_encounter(level);
+			g_autofree gchar *blob = g_strdup_printf("\nencounter %s\n", state);
+
+			g_assert_true(lfx_level_load_encounter(fresh, blob, NULL));
+			lfx_level_restore_checkpoint(fresh, world);
+			g_set_object(&level, fresh);
+		}
 		/* Stand close enough to trigger incidental bystander tracking
 		 * without advancing the next scripted item trigger. */
 		if (i >= 660) {
@@ -126,12 +138,49 @@ test_scene(void)
 		lfx_session_set_look(session, (gfloat)G_PI, -0.25f);
 		g_assert_true(lfx_session_fire(session));
 		g_assert_cmpfloat(lfx_level_hostile_life(level, guard), <, before);
+		for (i = 0; i < 3; i++) {
+			g_assert_true(lfx_session_fire(session));
+		}
+		g_assert_cmpfloat(lfx_level_hostile_life(level, guard), ==, 0);
 	}
 	/* Use a fresh map before scripted deaths can activate the monitor.
 	 * The movement commands precede both watched actors in the list. */
 	g_clear_object(&level);
 	level = lfx_level_load_named(install, "L1S1.rfl", NULL);
 	g_assert_nonnull(level);
+	/* The unarmed guard in the next scripted encounter used to be
+	 * transparent to bullets. Placed casualties must stay down. */
+	{
+		g_autoptr(LfxSession) session = lfx_session_new(level);
+		guint checked = 0;
+
+		g_assert_true(lfx_session_prepare(session, NULL));
+		lfx_session_get_feet(session, &x, &y, &z);
+		lfx_level_add_item(level, "Handgun", x, y + 0.9f, z, 16);
+		lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+		g_assert_cmpstr(lfx_session_get_weapon(session), ==, "12mm handgun");
+		for (i = 0; i < lfx_level_get_n_hostiles(level); i++) {
+			gint uid = lfx_level_hostile_uid(level, i);
+
+			if (uid == 9423 || uid == 9462) {
+				g_assert_cmpfloat(lfx_level_hostile_life(level, i), ==, 0);
+				checked++;
+			} else if (uid == 8336 || uid == 8324) {
+				guint rounds;
+
+				lfx_level_hostile_position(level, i, &x, &y, &z);
+				lfx_session_set_feet(session, x, y, z + 1);
+				lfx_session_set_look(session, (gfloat)G_PI, -0.3f);
+				g_assert_cmpfloat(lfx_level_hostile_life(level, i), >, 0);
+				for (rounds = 0; rounds < 3 && lfx_level_hostile_life(level, i) > 0; rounds++) {
+					g_assert_true(lfx_session_fire(session));
+				}
+				g_assert_cmpfloat(lfx_level_hostile_life(level, i), ==, 0);
+				checked++;
+			}
+		}
+		g_assert_cmpuint(checked, ==, 4);
+	}
 	for (i = 0; i < lfx_level_get_n_hostiles(level); i++) {
 		if (lfx_level_hostile_uid(level, i) == 8432) {
 			break;
@@ -247,6 +296,22 @@ test_models(void)
 	idle = capture(&coverage);
 	g_assert_true(lfx_level_draw_weapon(level, "Silenced 12mm Handgun", "idle", 0, 0, 0, 0, 0, 0));
 	g_assert_cmpuint(capture(&coverage), !=, idle);
+	/* During the transition the clip owns the handoff regardless of
+	 * which inventory state the input handler has already committed. */
+	for (i = 0; i < 2; i++) {
+		const gchar *action = i ? "custom_leave" : "custom_start";
+		guint frame;
+
+		for (frame = 0; frame < (i ? 134u : 110u); frame++) {
+			gfloat t = frame / 60.0f;
+
+			g_assert_true(lfx_level_draw_weapon(level, "12mm handgun", action, t, 0, 0, 0, 0, 0));
+			moving = capture(&coverage);
+			g_assert_cmpuint(coverage, >, 5000);
+			g_assert_true(lfx_level_draw_weapon(level, "Silenced 12mm Handgun", action, t, 0, 0, 0, 0, 0));
+			g_assert_cmpuint(capture(&coverage), ==, moving);
+		}
+	}
 
 	/* Include both clip revisions and catch successful lookups that
 	 * nevertheless leave the view empty. */

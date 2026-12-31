@@ -309,22 +309,29 @@ scene_inside(LfxTrigger *trigger, gfloat x, gfloat y, gfloat z)
 static void
 scene_animation(LfxLevel *self, LfxActor *actor, const gchar *name)
 {
-	g_autofree gchar *clip = g_strdup(name);
-	gchar *dot = clip ? strrchr(clip, '.') : NULL;
+	g_autofree gchar *clip = NULL;
+	const gchar *dot = name ? strrchr(name, '.') : NULL;
 	const guint8 *bytes;
 	gsize size;
 	guint32 start, end;
 
-	if (!dot || strlen(dot) != 4) {
+	/* The editor truncates long names to twenty characters, sometimes
+	 * leaving only .m or .mv. Allocate space for the complete suffix. */
+	if (!dot || dot == name || (g_ascii_strcasecmp(dot, ".mvf") &&
+		g_ascii_strcasecmp(dot, ".rfa") && !(strlen(name) == 20 &&
+			(!g_ascii_strcasecmp(dot, ".m") || !g_ascii_strcasecmp(dot, ".mv"))))) {
 		return;
 	}
-	memcpy(dot, ".rfa", 4);
+	clip = g_strdup_printf("%.*s.rfa", (gint)(dot - name), name);
 	bytes = lfx_level_resolve_member(self, "motions.vpp", clip, &size);
 	if (!bytes || size < 24 || memcmp(bytes, "VMVF", 4)) {
 		return;
 	}
 	memcpy(&start, bytes + 16, 4);
 	memcpy(&end, bytes + 20, 4);
+	if (GUINT32_FROM_LE(end) <= GUINT32_FROM_LE(start)) {
+		return;
+	}
 	actor->clip = bytes;
 	actor->clip_size = size;
 	actor->phase = 0;
@@ -364,6 +371,7 @@ scene_command(LfxLevel *self, LfxEvent *event, gint32 uid, const gfloat *feet)
 			lfx_level_damage_hostile(self, i, actor->life);
 		} else if (!g_ascii_strcasecmp(kind, "Play_Animation")) {
 			scene_animation(self, actor, event->animation);
+			actor->clip_uid = event->uid;
 		} else if (!g_ascii_strcasecmp(kind, "Look_At") || !g_ascii_strcasecmp(kind, "Attack")) {
 			actor->look_uid = MAX(0, event->argument);
 		} else if (!g_ascii_strcasecmp(kind, "Follow_Waypoints")) {

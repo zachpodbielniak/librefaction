@@ -12,6 +12,9 @@ typedef struct {
 
 typedef struct {
 	guint count;
+	guint suppressor;
+	guint muzzle;
+	gboolean parked;
 	LfxTransform skin[LFX_BONE_LIMIT];
 } LfxPose;
 
@@ -175,7 +178,11 @@ pose_build(
 		return FALSE;
 	}
 	bones += 12;
-	tick = start + fmodf(seconds * 4800.0f, (gfloat)(end - start));
+	pose->suppressor = G_MAXUINT;
+	pose->muzzle = G_MAXUINT;
+	pose->parked = FALSE;
+	/* Placed bodies request the final key, without wrapping to standing. */
+	tick = seconds < 0 ? (gfloat)end : start + fmodf(seconds * 4800.0f, (gfloat)(end - start));
 	for (i = 0; i < count; i++) {
 		gsize offset;
 		const guint8 *track;
@@ -196,6 +203,22 @@ pose_build(
 		}
 		pose_sample(track + 8, nr, TRUE, tick, q);
 		pose_sample(track + 8 + nr*16, nt, FALSE, tick, t);
+		/* The pistol carries a complete, weighted suppressor. Its hand
+		 * track parks it behind the view between the last twist and
+		 * the idle pose. Do not interpolate the metre-long jump across
+		 * the camera: the barrel owns the part during that handoff. */
+		if (joints[i].parent >= 0 && !memcmp(bones + 56*i, "bdbn-silencer01", 16)) {
+			const guint8 *key = track + 8 + nr*16;
+
+			pose->suppressor = i;
+			pose->muzzle = (guint)joints[i].parent;
+			while (nt > 1 && mesh_u32(key + 40) <= tick) {
+				key += 40;
+				nt--;
+			}
+			pose->parked = mesh_f32(key + 12) < -0.5f ||
+				(nt > 1 && mesh_f32(key + 52) < -0.5f && tick > mesh_u32(key));
+		}
 		if (!transform_init(&joints[i].local, q, t)) {
 			return FALSE;
 		}
