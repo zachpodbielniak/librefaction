@@ -81,7 +81,7 @@ put_zeros(
 }
 
 static GByteArray *
-build_level(void)
+build_fixture(gboolean lit)
 {
 	GByteArray *file;
 	GByteArray *geom;
@@ -94,7 +94,7 @@ build_level(void)
 	put_i32(file, 0);
 	put_i32(file, 0);
 	put_i32(file, 0);
-	put_i32(file, 3);
+	put_i32(file, lit ? 4 : 3);
 	put_i32(file, 0);
 	put_vstr(file, "Fixture");
 	put_vstr(file, "");
@@ -124,7 +124,7 @@ build_level(void)
 	put_i32(geom, 1);
 	put_zeros(geom, 16);
 	put_i32(geom, 0);
-	put_i32(geom, -1);
+	put_i32(geom, lit ? 1 : -1);
 	put_i32(geom, 1);
 	put_i32(geom, -1);
 	put_i32(geom, -1);
@@ -144,6 +144,10 @@ build_level(void)
 			put_i32(geom, order[i]);
 			put_f32(geom, 0.0f);
 			put_f32(geom, 0.0f);
+			if (lit) {
+				put_f32(geom, 0.5f);
+				put_f32(geom, 0.5f);
+			}
 		}
 	}
 
@@ -159,20 +163,65 @@ build_level(void)
 		}
 	}
 
-	/* The synthetic faces have no lightmap surfaces. */
-	put_i32(geom, 0);
+	put_i32(geom, lit ? 2 : 0);
+	if (lit) {
+		/* Only the second surface owns the two middle texels. */
+		put_zeros(geom, 92);
+		put_i32(geom, -1);
+		put_i32(geom, 0);
+		put_u8(geom, 1);
+		put_u8(geom, 0);
+		put_u8(geom, 2);
+		put_u8(geom, 1);
+		put_zeros(geom, 88);
+	}
 	put_i32(file, 0x100);
 	put_i32(file, (gint32)geom->len);
 	g_byte_array_append(file, geom->data, geom->len);
 	put_i32(file, 0x70000);
 	put_i32(file, (gint32)player->len);
 	g_byte_array_append(file, player->data, player->len);
+	if (lit) {
+		const guint8 rgb[] = { 255,255,255, 10,30,50, 20,40,70, 0,0,0 };
+
+		put_i32(file, 0x1200);
+		put_i32(file, 12 + sizeof(rgb));
+		put_i32(file, 1);
+		put_i32(file, 4);
+		put_i32(file, 1);
+		g_byte_array_append(file, rgb, sizeof(rgb));
+	}
 	put_i32(file, 0);
 	put_i32(file, 0);
 
 	g_byte_array_unref(geom);
 	g_byte_array_unref(player);
 	return file;
+}
+
+static GByteArray *
+build_level(void)
+{
+	return build_fixture(FALSE);
+}
+
+/* Check the interpolated midpoint and both edges against known RGB. */
+static void
+test_atlas(void)
+{
+	g_autoptr(GByteArray) file = build_fixture(TRUE);
+	g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, NULL);
+	guint8 r, g, b;
+
+	g_assert_nonnull(level);
+	g_assert_true(lfx_level_sample_lightmap(level, 0, 0.5f, 0.5f, &r, &g, &b));
+	g_assert_cmpuint(r, ==, 30);
+	g_assert_cmpuint(g, ==, 70);
+	g_assert_cmpuint(b, ==, 120);
+	g_assert_true(lfx_level_sample_lightmap(level, 0, 0, 0, &r, &g, &b));
+	g_assert_cmpuint(r, ==, 20);
+	g_assert_true(lfx_level_sample_lightmap(level, 0, 1, 1, &r, &g, &b));
+	g_assert_cmpuint(b, ==, 140);
 }
 
 static void
@@ -300,6 +349,7 @@ main(
 ){
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/level/synthetic", test_load);
+	g_test_add_func("/level/atlas", test_atlas);
 	g_test_add_func("/level/climb", test_climb);
 	g_test_add_func("/level/truncated-climb", test_truncated_climb);
 	g_test_add_func("/level/reject-version", test_reject_version);

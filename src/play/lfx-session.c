@@ -1177,9 +1177,70 @@ export_frame(
 	return TRUE;
 }
 
+/* Keep the HUD texture in the owning window's scope. A 4K HUD costs
+ * 32 MiB per upload even when only a few small gauges are visible. */
+typedef struct {
+	guint texture;
+	gint width, height;
+	gint health, armor, ammo, reserve, rockets;
+	gboolean dead, hit, vehicle, apc;
+	gchar *weapon;
+} LfxOverlay;
+
+static void
+overlay_clear(LfxOverlay *overlay)
+{
+	if (overlay->texture) {
+		grl_rlgl_unload_texture(overlay->texture);
+		overlay->texture = 0;
+	}
+	g_clear_pointer(&overlay->weapon, g_free);
+}
+
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(LfxOverlay, overlay_clear)
+
+/* Menu hover changes every frame. Cache only the gameplay overlay,
+ * whose inputs are the displayed numbers, weapon and status flags. */
+static gboolean
+overlay_changed(LfxOverlay *overlay, LfxSession *self)
+{
+	const gchar *weapon = lfx_session_get_weapon(self);
+	gint health = (gint)ceilf(lfx_session_get_health(self));
+	gint armor = (gint)ceilf(self->armor);
+	gint ammo = lfx_session_get_ammo(self);
+
+	if (overlay->width != self->ran_width || overlay->height != self->ran_height) {
+		overlay_clear(overlay);
+		overlay->width = self->ran_width;
+		overlay->height = self->ran_height;
+	}
+	if (!self->level) {
+		g_clear_pointer(&overlay->weapon, g_free);
+		return TRUE;
+	}
+	if (overlay->texture && overlay->health == health && overlay->armor == armor &&
+		overlay->ammo == ammo && overlay->reserve == self->reserve && overlay->rockets == self->rockets &&
+		overlay->dead == self->dead && overlay->hit == (self->hit_time > 0) &&
+		overlay->vehicle == self->in_vehicle && overlay->apc == self->apc &&
+		!g_strcmp0(overlay->weapon, weapon)) {
+		return FALSE;
+	}
+	g_set_str(&overlay->weapon, weapon);
+	overlay->health = health;
+	overlay->armor = armor;
+	overlay->ammo = ammo;
+	overlay->reserve = self->reserve;
+	overlay->rockets = self->rockets;
+	overlay->dead = self->dead;
+	overlay->hit = self->hit_time > 0;
+	overlay->vehicle = self->in_vehicle;
+	overlay->apc = self->apc;
+	return TRUE;
+}
+
 static void
 draw_view(
-	LrgGrlWindow *window,
+	LfxOverlay   *cache,
 	GrlCamera3D  *camera,
 	GrlColor     *sky,
 	GrlColor     *hud,
@@ -1191,7 +1252,6 @@ draw_view(
 	 * clears the window, so a screenshot drawn into a render texture
 	 * would read uncleared depth (a smooth gradient behind the camera).
 	 */
-	(void)window;
 	/*
 	 * A 2.6 m floor under the default far plane of 4000 lands past
 	 * window-z 1.0.  Pull the far plane in so the start room has a
@@ -1213,13 +1273,14 @@ draw_view(
 	}
 	grl_camera3d_begin(camera);
 	grl_rlgl_disable_backface_culling();
-	/*
-	 * Vertices are already in the same frame as the capsule and the
-	 * collision soup.  Immediate triangles of the room around the eye
-	 * draw both sides.  An uploaded model of this level covers the
-	 * view on this GL path.
-	 */
+	/* The level has +X to the right when looking along +Z. Reflect
+	 * the world projection once, leaving UVs, collision and HUD intact.
+	 * The first-person model already uses camera-relative axes. */
 	if (self->level != NULL) {
+		grl_rlgl_matrix_mode(GRL_RLGL_PROJECTION);
+		grl_rlgl_push_matrix();
+		grl_rlgl_scalef(-1.0f, 1.0f, 1.0f);
+		grl_rlgl_matrix_mode(GRL_RLGL_MODELVIEW);
 		lfx_level_draw_nearby(
 			self->level,
 			self->feet[0],
@@ -1227,6 +1288,10 @@ draw_view(
 			self->feet[2],
 			80.0f
 		);
+		rlDrawRenderBatchActive();
+		grl_rlgl_matrix_mode(GRL_RLGL_PROJECTION);
+		grl_rlgl_pop_matrix();
+		grl_rlgl_matrix_mode(GRL_RLGL_MODELVIEW);
 		if (!self->in_vehicle && !self->dead && self->weapon_name) {
 			const gchar *action;
 			gfloat seconds;
@@ -1265,6 +1330,9 @@ draw_view(
 		gsize pixels;
 		guint tex_id;
 
+		if (!overlay_changed(cache, self)) {
+			goto draw_overlay;
+		}
 		pixels = (gsize)self->ran_width * (gsize)self->ran_height;
 		overlay = g_new0(guint8, pixels * 4);
 		composite_menu_art(self, overlay, self->ran_width, self->ran_height);
@@ -1287,14 +1355,16 @@ draw_view(
 				}
 			}
 		}
-		tex_id = grl_rlgl_load_texture(
-			overlay,
-			self->ran_width,
-			self->ran_height,
-			GRL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8,
-			1
-		);
+		if (cache->texture) {
+			grl_rlgl_update_texture(cache->texture, 0, 0, self->ran_width, self->ran_height,
+				GRL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, overlay);
+		} else {
+			cache->texture = grl_rlgl_load_texture(overlay, self->ran_width, self->ran_height,
+				GRL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
+		}
 		g_free(overlay);
+draw_overlay:
+		tex_id = cache->texture;
 		if (tex_id != 0) {
 			gfloat w;
 			gfloat h;
@@ -1327,7 +1397,6 @@ draw_view(
 			grl_rlgl_matrix_mode(GRL_RLGL_PROJECTION);
 			grl_rlgl_pop_matrix();
 			grl_rlgl_matrix_mode(GRL_RLGL_MODELVIEW);
-			grl_rlgl_unload_texture(tex_id);
 		}
 	}
 	if (!self->level) {
@@ -1403,7 +1472,7 @@ step_look(LfxSession *self)
 		self->look_ready = TRUE;
 		return;
 	}
-	self->yaw -= grl_vector2_get_x(delta) * MOUSE_SENS;
+	self->yaw += grl_vector2_get_x(delta) * MOUSE_SENS;
 	self->pitch -= grl_vector2_get_y(delta) * MOUSE_SENS;
 	if (self->pitch > MAX_PITCH) {
 		self->pitch = MAX_PITCH;
@@ -1840,7 +1909,7 @@ swim(
 	}
 	look_vector(self, &dir[0], &dir[1], &dir[2]);
 	forward = !!(move & LFX_MOVE_FORWARD) - !!(move & LFX_MOVE_BACK);
-	side = !!(move & LFX_MOVE_LEFT) - !!(move & LFX_MOVE_RIGHT);
+	side = !!(move & LFX_MOVE_RIGHT) - !!(move & LFX_MOVE_LEFT);
 	motion[0] = dir[0] * forward + cosf(self->yaw) * side;
 	motion[1] = dir[1] * forward + !!(move & LFX_MOVE_JUMP);
 	motion[2] = dir[2] * forward - sinf(self->yaw) * side;
@@ -1897,9 +1966,9 @@ lfx_session_move(
 		return;
 	}
 	look_vector(self, &forward[0], &forward[1], &forward[2]);
-	/* With +Z forward, camera right is forward cross world up. */
-	right_x = -cosf(self->yaw);
-	right_z = sinf(self->yaw);
+	/* Increasing yaw turns toward screen right in level coordinates. */
+	right_x = cosf(self->yaw);
+	right_z = -sinf(self->yaw);
 	wish_x = 0.0f;
 	wish_z = 0.0f;
 	if (move & LFX_MOVE_FORWARD) {
@@ -1961,9 +2030,14 @@ lfx_session_move(
 		gfloat remain_x;
 		gfloat remain_z;
 		gfloat here[3];
+		gfloat stall2;
 		gint hop;
 		gboolean any;
 
+		/* A normal 60 Hz walk covers 7.5 cm, so a fixed 10 cm
+		 * threshold treated every step as a collision. Require a
+		 * loss of at least 20% before trying a lift or auto-jump. */
+		stall2 = MIN(0.01f, 0.64f * (wish_x * wish_x + wish_z * wish_z));
 		remain_x = wish_x;
 		remain_z = wish_z;
 		here[0] = self->feet[0];
@@ -1971,7 +2045,8 @@ lfx_session_move(
 		here[2] = self->feet[2];
 		any = FALSE;
 		memset(&moved, 0, sizeof(moved));
-		for (hop = 0; hop < 6; hop++) {
+		/* Even a 100 ms sprint must cover all 75 cm in short steps. */
+		for (hop = 0; hop < 20; hop++) {
 			gfloat span;
 			gfloat piece;
 			LrgCharacterMove step;
@@ -2010,7 +2085,7 @@ lfx_session_move(
 				 * may have been a scrape against a door the
 				 * use key has not opened yet.
 				 */
-				if (best < 0.01f) {
+				if (best < stall2) {
 					self->step_blocked = TRUE;
 				}
 				break;
@@ -2031,18 +2106,7 @@ lfx_session_move(
 				gained_xz = (moved.position[0] - self->feet[0]) * (moved.position[0] - self->feet[0])
 					+ (moved.position[2] - self->feet[2]) * (moved.position[2] - self->feet[2]);
 			}
-		/*
-		 * A lip scrape of a few centimetres still counts as a
-		 * move.  Treat anything under 10 cm as the stall.
-		 */
-		/*
-		 * A 13 cm scrape is still the lip.  L2S2a's doorway
-		 * floor takes that much per frame until the capsule is
-		 * inside the slab, and a climb from inside the slab
-		 * overlaps it.  A sprint step is 12 cm.  Anything under
-		 * 10 cm is the stall the climb has to catch.
-		 */
-		if (!any || gained_xz < 0.01f) {
+		if (!any || gained_xz < stall2) {
 			/*
 			 * A lip the controller will not climb still has a
 			 * clear step a fraction of a metre up.  L1S3's
@@ -2207,14 +2271,6 @@ lfx_session_move(
 				return;
 			}
 			self->step_blocked = TRUE;
-		} else {
-			gfloat landed;
-
-			landed = (moved.position[0] - self->feet[0]) * (moved.position[0] - self->feet[0])
-				+ (moved.position[2] - self->feet[2]) * (moved.position[2] - self->feet[2]);
-			if (landed < 0.01f) {
-				self->step_blocked = TRUE;
-			}
 		}
 		}
 step_done:
@@ -2225,7 +2281,7 @@ step_done:
 		 * height is clear.  Stand again on the next open step.
 		 */
 		if ((moved.position[0] - self->feet[0]) * (moved.position[0] - self->feet[0])
-			+ (moved.position[2] - self->feet[2]) * (moved.position[2] - self->feet[2]) < 0.01f
+			+ (moved.position[2] - self->feet[2]) * (moved.position[2] - self->feet[2]) < stall2
 			&& self->level != NULL
 			&& self->grounded
 			&& lfx_level_route_above(self->level, self->feet[0], self->feet[1], self->feet[2])) {
@@ -3171,7 +3227,27 @@ apply_keys(
 ){
 	g_autoptr(GError) error = NULL;
 
-	lfx_session_tick(self, move, fire, use, blast, vehicle, dt);
+	/* Divide long presentation frames into small simulation steps.
+	 * Sample input once: an edge must never fire twice or carry
+	 * through a transition into a different map. */
+	if (self->level && dt > 0.025f && dt <= 0.1f && !self->in_vehicle && !vehicle) {
+		LfxLevel *level = self->level;
+		gint steps = (gint)ceilf(dt * 60.0f);
+		gint i;
+
+		for (i = 0; i < steps; i++) {
+			lfx_session_tick(self, move, fire && !i, use && !i, blast && !i, FALSE, dt / steps);
+			if (self->level != level || self->dead || self->credits) {
+				break;
+			}
+			move &= ~LFX_MOVE_RELOAD;
+			if (!lfx_level_liquid_surface(level, self->feet[0], self->feet[1] + 0.8f, self->feet[2], NULL)) {
+				move &= ~LFX_MOVE_JUMP;
+			}
+		}
+	} else {
+		lfx_session_tick(self, move, fire, use, blast, vehicle, dt);
+	}
 	if (save && self->save_path != NULL) {
 		if (!lfx_session_write_save(self, self->save_path, &error)) {
 			g_printerr("Cannot save %s (%s)\n", self->save_path, error->message);
@@ -5115,6 +5191,7 @@ lfx_session_present(
 	g_autoptr(GrlColor) sky = NULL;
 	g_autoptr(GrlColor) hud = NULL;
 	gfloat look[3];
+	g_auto(LfxOverlay) overlay = { 0 };
 
 	g_return_if_fail(LFX_IS_SESSION(self));
 	g_return_if_fail(window != NULL);
@@ -5149,7 +5226,7 @@ lfx_session_present(
 	);
 	sky = grl_color_new(18, 16, 14, 255);
 	hud = grl_color_new(220, 200, 160, 255);
-	draw_view((LrgGrlWindow *)window, camera, sky, hud, self, banner != NULL ? banner : "");
+	draw_view(&overlay, camera, sky, hud, self, banner != NULL ? banner : "");
 }
 
 gboolean
@@ -5158,6 +5235,7 @@ lfx_session_run(
 	GError    **error
 ){
 	g_autoptr(LrgGrlWindow) window = NULL;
+	g_auto(LfxOverlay) overlay = { 0 };
 	g_autoptr(GPtrArray) effects = NULL;
 	g_autoptr(GrlCamera3D) camera = NULL;
 	g_autoptr(GrlColor) sky = NULL;
@@ -5318,9 +5396,7 @@ lfx_session_run(
 			}
 		}
 		dt = lrg_window_get_frame_time(LRG_WINDOW(window));
-		if (dt <= 0.0f || dt > 0.1f) {
-			dt = 1.0f / 60.0f;
-		}
+		dt = dt > 0 ? MIN(dt, 0.1f) : 1.0f / 60.0f;
 		if (self->level == NULL && self->shell != NULL) {
 			/* Only menu sessions own the front-end input loop. */
 			gboolean playing;
@@ -5543,9 +5619,9 @@ lfx_session_run(
 						|| lfx_shell_get_mode(self->shell) == LFX_SHELL_MULTI
 						|| lfx_shell_get_mode(self->shell) == LFX_SHELL_LOAD
 					)) {
-						draw_view(window, camera, sky, hud, self, "LIBREFACTION  New Game");
+						draw_view(&overlay, camera, sky, hud, self, "LIBREFACTION  New Game");
 					} else {
-						draw_view(window, camera, sky, hud, play, banner);
+						draw_view(&overlay, camera, sky, hud, play, banner);
 					}
 					if (!export_frame(
 						play,
@@ -5589,9 +5665,9 @@ lfx_session_run(
 				|| lfx_shell_get_mode(self->shell) == LFX_SHELL_MULTI
 				|| lfx_shell_get_mode(self->shell) == LFX_SHELL_LOAD
 			)) {
-				draw_view(window, camera, sky, hud, self, "menu");
+				draw_view(&overlay, camera, sky, hud, self, "menu");
 			} else {
-				draw_view(window, camera, sky, hud, play, banner);
+				draw_view(&overlay, camera, sky, hud, play, banner);
 			}
 		}
 		lrg_window_end_frame(LRG_WINDOW(window));

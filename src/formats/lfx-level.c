@@ -80,22 +80,8 @@ typedef struct {
 	gfloat uv[6];
 	gint lm;
 	gfloat lmuv[6];
-	/*
-	 * The surface names a rectangle inside the lightmap.  The
-	 * stored UV is that rectangle, not the whole bitmap.  A surface
-	 * that pads four zero bytes before x y w h still names the
-	 * rectangle.  uv_add starts 68 bytes after the fragment word.
-	 */
-	gint frag_x;
-	gint frag_y;
-	gint frag_w;
-	gint frag_h;
-	/*
-	 * Surface lighting coefficients.  uv_scale then uv_add turn a
-	 * stored lightmap UV into the UV the engine samples.
-	 */
-	gfloat uv_add[2];
-	gfloat uv_scale[2];
+	/* Normalized face UVs already address the packed atlas. */
+	guint8 rect[4];
 	/* Index plus one in the level's stable mover array, zero for static faces. */
 	guint mover;
 	/* One-based source polygon shared by every triangle in a pane. */
@@ -139,14 +125,7 @@ sample_lightmap(
 	gint      index,
 	gfloat    u,
 	gfloat    v,
-	gint      frag_x,
-	gint      frag_y,
-	gint      frag_w,
-	gint      frag_h,
-	gfloat    add_u,
-	gfloat    add_v,
-	gfloat    scale_u,
-	gfloat    scale_v,
+	const guint8 *rect,
 	guint8   *r,
 	guint8   *g,
 	guint8   *b
@@ -410,6 +389,9 @@ typedef struct {
 	gfloat death_duration;
 	gfloat attack;
 	gboolean moving;
+	gfloat stride_left;
+	gfloat draw_yaw;
+	gboolean facing_ready;
 	gboolean human;
 	gboolean engaged;
 	gfloat aim_time;
@@ -2640,10 +2622,7 @@ add_triangle(
 	paint.pane = pane;
 	paint.tex = tex;
 	paint.lm = lm;
-	paint.frag_x = 0;
-	paint.frag_y = 0;
-	paint.frag_w = 0;
-	paint.frag_h = 0;
+	memset(paint.rect, 0, sizeof(paint.rect));
 	if (uv != NULL) {
 		memcpy(paint.uv, uv, sizeof(paint.uv));
 	} else {
@@ -3030,119 +3009,35 @@ parse_static(
 	 */
 	{
 		gint32 n_surf;
-		gint32 *surf_lm;
+		const guint8 *surfaces;
 		gint s;
 
 		if (!read_i32(reader, &n_surf) || n_surf < 0 || n_surf > 100000) {
 			g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "bad surface count");
 			goto out;
 		}
-		surf_lm = g_new(gint32, (gsize)n_surf + 1);
-		{
-			guint8 *frag;
-
-			frag = g_new(guint8, ((gsize)n_surf + 1) * 4);
-			{
-				gfloat *coeff;
-
-				/*
-				 * One surface is 96 bytes: the lightmap index,
-				 * then x y w h, two density floats, an AABB, a
-				 * plane, four s4 words, uv_add, uv_scale, and
-				 * the room index.  uv_add starts 68 bytes after
-				 * x.  The next surface's index is the word
-				 * after room_index, so the stride stays 96.
-				 */
-				coeff = g_new(gfloat, ((gsize)n_surf + 1) * 4);
-				for (s = 0; s < n_surf; s++) {
-					gint32 word;
-					gfloat discard;
-
-					if (!read_i32(reader, &surf_lm[s]) || !need(reader, 92)) {
-						g_free(surf_lm);
-						g_free(frag);
-						g_free(coeff);
-						goto out;
-					}
-					/*
-					 * Most surfaces store four zero bytes, then
-					 * x y w h.  Surface 0 stores x y w h in the
-					 * first four bytes.  An empty first rectangle
-					 * is the padding, so the fragment is the next
-					 * four.  A fitting first rectangle is the
-					 * fragment itself.  Using the padding as the
-					 * rectangle makes the sample fall through to
-					 * the whole atlas, and a small stored UV then
-					 * hits the dark corner.
-					 */
-					{
-						const guint8 *tail;
-						gboolean first_fits;
-						guint off;
-
-						tail = reader->bytes + reader->pos;
-						first_fits = tail[2] >= 1 && tail[3] >= 1 &&
-							tail[2] <= 128 && tail[3] <= 128 &&
-							(gint)tail[0] + (gint)tail[2] <= 128 &&
-							(gint)tail[1] + (gint)tail[3] <= 128;
-						off = first_fits ? 0 : 4;
-						frag[s * 4] = tail[off];
-						frag[s * 4 + 1] = tail[off + 1];
-						frag[s * 4 + 2] = tail[off + 2];
-						frag[s * 4 + 3] = tail[off + 3];
-					}
-					/*
-					 * uv_add is the two floats at byte 68 of the
-					 * tail, uv_scale the next two.  Byte 72 is the
-					 * second add component.  Surface 0 starts that
-					 * pair at 58 f3 47 bf.
-					 */
-					memcpy(&coeff[s * 4], reader->bytes + reader->pos + 68, sizeof(gfloat) * 4);
-
-					if (!skip(reader, 68)) {
-						g_free(surf_lm);
-						g_free(frag);
-						g_free(coeff);
-						goto out;
-					}
-					if (!read_f32(reader, &discard) ||
-					    !read_f32(reader, &discard) ||
-					    !read_f32(reader, &discard) ||
-					    !read_f32(reader, &discard) ||
-					    !read_i32(reader, &word)) {
-						g_free(surf_lm);
-						g_free(frag);
-						g_free(coeff);
-						goto out;
-					}
-					(void)word;
-				}
-				for (s = 0; s < (gint)level->paints->len; s++) {
-					LfxFacePaint *paint;
-					gint surf;
-
-					paint = &g_array_index(level->paints, LfxFacePaint, s);
-					surf = paint->lm;
-					if (surf < 0 || surf >= n_surf) {
-						paint->lm = -1;
-						continue;
-					}
-					paint->lm = (gint)surf_lm[surf];
-					paint->frag_x = frag[surf * 4];
-					paint->frag_y = frag[surf * 4 + 1];
-					paint->frag_w = frag[surf * 4 + 2];
-					paint->frag_h = frag[surf * 4 + 3];
-					paint->uv_add[0] = coeff[surf * 4];
-					paint->uv_add[1] = coeff[surf * 4 + 1];
-					paint->uv_scale[0] = coeff[surf * 4 + 2];
-					paint->uv_scale[1] = coeff[surf * 4 + 3];
-
-				}
-				g_free(coeff);
-			}
-			g_free(frag);
+		/* Each PC surface occupies 96 bytes including the final room
+		 * index. Only the atlas index and rectangle are needed here. */
+		if (reader->pos > section_end || (gsize)n_surf > (section_end - reader->pos) / 96) {
+			g_set_error_literal(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "truncated lightmap surfaces");
+			goto out;
 		}
-		g_free(surf_lm);
+		surfaces = reader->bytes + reader->pos;
+		reader->pos += (gsize)n_surf * 96;
+		for (s = 0; level->paints && s < (gint)level->paints->len; s++) {
+			LfxFacePaint *paint = &g_array_index(level->paints, LfxFacePaint, s);
+			const guint8 *record;
+			gint32 atlas;
+
+			if (paint->lm < 0 || paint->lm >= n_surf) {
+				paint->lm = -1;
+				continue;
+			}
+			record = surfaces + (gsize)paint->lm * 96;
+			memcpy(&atlas, record, sizeof(atlas));
+			paint->lm = GINT32_FROM_LE(atlas);
+			memcpy(paint->rect, record + 4, sizeof(paint->rect));
+		}
 	}
 
 	if (reader->pos > section_end) {
@@ -3942,6 +3837,8 @@ lfx_level_place_hostile(
 	actor->x = x;
 	actor->y = y;
 	actor->z = z;
+	actor->facing_ready = FALSE;
+	actor->stride_left = 0;
 }
 
 const gchar *
@@ -5726,9 +5623,11 @@ lfx_level_step_hostiles(
 				if (length > 0.25f) {
 					gfloat fraction = MIN(1.0f, LFX_HOSTILE_SPEED * dt / length);
 
+					gfloat ox = actor->x, oy = actor->y, oz = actor->z;
+
 					actor->yaw = atan2f(dx, dz);
 					slide_hostile(self, actor, dx * fraction, dy * fraction, dz * fraction);
-					actor->moving = TRUE;
+					actor->moving = actor->x != ox || actor->y != oy || actor->z != oz;
 					continue;
 				}
 			}
@@ -5896,6 +5795,22 @@ walk:
 			if (actor->moving) {
 				actor->stalled = 0;
 			}
+		}
+	}
+	/* A waypoint consumes a tick and a wall slide can briefly stop.
+	 * Keep the stride through those gaps. Turn the visible model on
+	 * the shortest arc without delaying the AI or the hit volume. */
+	for (i = 0; i < self->actors->len; i++) {
+		LfxActor *actor = &g_array_index(self->actors, LfxActor, i);
+
+		actor->stride_left = actor->moving ? 0.09f : MAX(0.0f, actor->stride_left - dt);
+		if (!actor->facing_ready || actor->hidden || actor->clip_left > 0) {
+			actor->draw_yaw = actor->yaw;
+			actor->facing_ready = TRUE;
+		} else {
+			gfloat delta = remainderf(actor->yaw - actor->draw_yaw, 2.0f * (gfloat)G_PI);
+
+			actor->draw_yaw += delta * (1.0f - expf(-18.0f * dt));
 		}
 	}
 	if (damage != NULL) {
@@ -8657,8 +8572,7 @@ lfx_level_sample_lightmap(
 	paint = &g_array_index(self->paints, LfxFacePaint, triangle);
 	sample_lightmap(
 		self, paint->lm, u, v,
-		paint->frag_x, paint->frag_y, paint->frag_w, paint->frag_h,
-		paint->uv_add[0], paint->uv_add[1], paint->uv_scale[0], paint->uv_scale[1],
+		paint->rect,
 		&lr, &lg, &lb
 	);
 	if (r != NULL) {
@@ -8783,9 +8697,8 @@ decode_named(LfxLevel *self, const gchar *name)
 }
 
 /*
- * Lamps that can reach a corner of this view.  The pool is 3.5 m,
- * so a lamp more than 8 m from the eye cannot light a face we draw
- * for this camera.  The list is rebuilt when the eye moves.
+ * Include the light radius beyond the fade distance, so moving
+ * across the list boundary cannot switch a visible lamp on or off.
  * add_lamps still runs before the triangle is emitted: the batch
  * copies the colour at emit time.
  */
@@ -8821,7 +8734,7 @@ refresh_near_lamps(LfxLevel *self)
 		dx = lamp->x - self->fog_eye_x;
 		dy = lamp->y - self->fog_eye_y;
 		dz = lamp->z - self->fog_eye_z;
-		if (dx * dx + dy * dy + dz * dz <= 8.0f * 8.0f) {
+		if (dx * dx + dy * dy + dz * dz <= 16.0f * 16.0f) {
 			g_array_append_val(self->near_lamps, i);
 		}
 	}
@@ -8839,6 +8752,7 @@ add_lamps(
 ){
 	guint n;
 	guint i;
+	gfloat fade = 1.0f;
 
 	if (self->lamps == NULL || r == NULL || g == NULL || b == NULL) {
 		return;
@@ -8858,6 +8772,7 @@ add_lamps(
 		if (ex * ex + ey * ey + ez * ez > 12.0f * 12.0f) {
 			return;
 		}
+		fade = MIN(1.0f, (12.0f - sqrtf(ex * ex + ey * ey + ez * ez)) * 0.25f);
 		refresh_near_lamps(self);
 	}
 	n = self->fog_eye_set && self->near_lamps != NULL
@@ -8880,25 +8795,17 @@ add_lamps(
 		dx = x - lamp->x;
 		dy = y - lamp->y;
 		dz = z - lamp->z;
-		dist = sqrtf(dx * dx + dy * dy + dz * dz);
-		/*
-		 * The pool is a few metres around the fixture.  A stored
-		 * range of 13 m covers the alcove and washes the floor.
-		 * Past 5 m the lightmap is the light.
-		 */
-		if (dist >= 3.5f) {
+		dist = dx * dx + dy * dy + dz * dz;
+		if (dist >= 3.5f * 3.5f || dist >= lamp->range * lamp->range) {
 			continue;
 		}
-		atten = 1.0f - dist / 3.5f;
-		gain = atten * atten * lamp->on_intensity;
-		/*
-		 * The rock product is already in *r *g *b.  A short
-		 * warm add is the pool under the fixture.  A longer
-		 * add lifts the whole alcove past the reference.
-		 */
-		*r += (gint)((gfloat)lamp->r * gain * 0.28f);
-		*g += (gint)((gfloat)lamp->g * gain * 0.18f);
-		*b += (gint)((gfloat)lamp->b * gain * 0.04f);
+		/* Preserve the fixture colour. The atlas already supplies
+		 * the indirect light beyond the immediate pool. */
+		atten = 1.0f - sqrtf(dist) / MIN(lamp->range, 3.5f);
+		gain = atten * atten * lamp->on_intensity * fade * 0.18f;
+		*r += (gint)(lamp->r * gain);
+		*g += (gint)(lamp->g * gain);
+		*b += (gint)(lamp->b * gain);
 	}
 }
 
@@ -8908,22 +8815,15 @@ sample_lightmap(
 	gint      index,
 	gfloat    u,
 	gfloat    v,
-	gint      frag_x,
-	gint      frag_y,
-	gint      frag_w,
-	gint      frag_h,
-	gfloat    add_u,
-	gfloat    add_v,
-	gfloat    scale_u,
-	gfloat    scale_v,
+	const guint8 *rect,
 	guint8   *r,
 	guint8   *g,
 	guint8   *b
 ){
 	LfxLightmap *map;
-	gint x;
-	gint y;
-	const guint8 *texel;
+	gint x, y, x1, y1, channel;
+	gfloat sx, sy, fx, fy;
+	guint8 *channels[] = { r, g, b };
 
 	*r = 255;
 	*g = 255;
@@ -8935,70 +8835,31 @@ sample_lightmap(
 	if (map->rgb == NULL || map->width <= 0 || map->height <= 0) {
 		return;
 	}
-	/*
-	 * The engine samples (uv * uv_scale + uv_add), then wraps.
-	 * A zero scale leaves that axis on the stored UV.  Wrapping
-	 * a negative result is what puts a small stored UV onto a
-	 * lit texel instead of the dark corner of the bitmap.
-	 */
-	if (scale_u != 0.0f) {
-		u = u * scale_u + add_u;
+	/* Interpolate around texel centres, clamping at the face's tile
+	 * boundary so adjacent rooms never bleed into one another. */
+	if (!isfinite(u) || !isfinite(v)) {
+		return;
 	}
-	if (scale_v != 0.0f) {
-		v = v * scale_v + add_v;
+	sx = CLAMP(u * map->width - 0.5f, 0, map->width - 1);
+	sy = CLAMP(v * map->height - 0.5f, 0, map->height - 1);
+	if (rect[2] && rect[3] && rect[0] + rect[2] <= map->width && rect[1] + rect[3] <= map->height) {
+		sx = CLAMP(sx, rect[0], rect[0] + rect[2] - 1);
+		sy = CLAMP(sy, rect[1], rect[1] + rect[3] - 1);
 	}
-	u = u - floorf(u);
-	v = v - floorf(v);
-	if (u < 0.0f) {
-		u += 1.0f;
+	x = (gint)sx;
+	y = (gint)sy;
+	x1 = MIN(x + 1, map->width - 1);
+	y1 = MIN(y + 1, map->height - 1);
+	fx = sx - x;
+	fy = sy - y;
+	for (channel = 0; channel < 3; channel++) {
+		const guint8 *top = map->rgb + (gsize)y * map->width * 3 + channel;
+		const guint8 *bottom = map->rgb + (gsize)y1 * map->width * 3 + channel;
+		gfloat a = top[x*3] + fx * (top[x1*3] - top[x*3]);
+		gfloat btm = bottom[x*3] + fx * (bottom[x1*3] - bottom[x*3]);
+
+		*channels[channel] = (guint8)MIN(255, (gint)(2 * (a + fy * (btm - a)) + 0.5f));
 	}
-	if (v < 0.0f) {
-		v += 1.0f;
-	}
-	/*
-	 * The fragment is the rectangle this surface owns inside the
-	 * atlas.  The transformed UV addresses that rectangle.  A
-	 * rectangle that does not fit the bitmap is not a fragment,
-	 * so the sample uses the whole atlas instead of the corner.
-	 */
-	if (frag_w > 1 && frag_h > 1 && frag_x >= 0 && frag_y >= 0 &&
-	    frag_x + frag_w <= map->width && frag_y + frag_h <= map->height) {
-		x = frag_x + (gint)(u * (gfloat)frag_w);
-		y = frag_y + (gint)(v * (gfloat)frag_h);
-		if (x >= frag_x + frag_w) {
-			x = frag_x + frag_w - 1;
-		}
-		if (y >= frag_y + frag_h) {
-			y = frag_y + frag_h - 1;
-		}
-	} else {
-		x = (gint)(u * (gfloat)map->width);
-		y = (gint)(v * (gfloat)map->height);
-	}
-	if (x >= map->width) {
-		x = map->width - 1;
-	}
-	if (y >= map->height) {
-		y = map->height - 1;
-	}
-	if (x < 0) {
-		x = 0;
-	}
-	if (y < 0) {
-		y = 0;
-	}
-	texel = map->rgb + ((gsize)y * (gsize)map->width + (gsize)x) * 3;
-	/*
-	 * The engine multiplies the lightmap sample by 2 before it
-	 * modulates the albedo.  The stored byte is the unscaled map.
-	 * A floor of 210 is a different lift and is not this scale.
-	 * The public sampler returns that product.  The draw path
-	 * adds the lamp after the rock multiply, because the batch
-	 * shader can only multiply.
-	 */
-	*r = (guint8)MIN(255, (gint)texel[0] * 2);
-	*g = (guint8)MIN(255, (gint)texel[1] * 2);
-	*b = (guint8)MIN(255, (gint)texel[2] * 2);
 }
 
 gboolean
@@ -9053,8 +8914,7 @@ lfx_level_sample_face(
 			lv = (paint->lmuv[1] + paint->lmuv[3] + paint->lmuv[5]) / 3.0f;
 			sample_lightmap(
 				self, paint->lm, lu, lv,
-				paint->frag_x, paint->frag_y, paint->frag_w, paint->frag_h,
-				paint->uv_add[0], paint->uv_add[1], paint->uv_scale[0], paint->uv_scale[1],
+				paint->rect,
 				&lr, &lg, &lb
 			);
 		}
@@ -9700,18 +9560,7 @@ emit_textured_tri(
 	grl_rlgl_tex_coord2f(u2, v2);
 	grl_rlgl_vertex3f(cx, cy, cz);
 	grl_rlgl_end();
-	/* the other side, so a wall facing the eye still draws */
-	grl_rlgl_begin(GRL_RLGL_TRIANGLES);
-	grl_rlgl_color4ub(r0, g0, b0, 255);
-	grl_rlgl_tex_coord2f(u0, v0);
-	grl_rlgl_vertex3f(ax, ay, az);
-	grl_rlgl_color4ub(r2, g2, b2, 255);
-	grl_rlgl_tex_coord2f(u2, v2);
-	grl_rlgl_vertex3f(cx, cy, cz);
-	grl_rlgl_color4ub(r1, g1, b1, 255);
-	grl_rlgl_tex_coord2f(u1, v1);
-	grl_rlgl_vertex3f(bx, by, bz);
-	grl_rlgl_end();
+	/* World and model passes draw with backface culling disabled. */
 	rlSetTexture(0);
 }
 
@@ -9749,14 +9598,9 @@ corner_light(
 	if (has_lm) {
 		lfx_level_sample_lightmap(self, triangle, lu, lv, &lr, &lg, &lb);
 	}
-	/*
-	 * The reference near floor is darker and warmer than a raw
-	 * times-2 lightmap.  Cutting blue is that warmth.  The rock
-	 * bitmap supplies the grain on top of this colour.
-	 */
-	out_r = (gint)((gfloat)lr * 0.85f);
-	out_g = (gint)((gfloat)lg * 0.72f);
-	out_b = (gint)((gfloat)lb * 0.48f);
+	out_r = lr;
+	out_g = lg;
+	out_b = lb;
 	add_lamps(self, x, y, z, &out_r, &out_g, &out_b);
 	if (self->fog_set && self->fog_eye_set) {
 		gfloat dx;
@@ -9837,16 +9681,23 @@ draw_textured_face(
 	/*
 	 * The batch shader multiplies the bound member by the vertex
 	 * colour.  Binding the member is what keeps the pack grain.
-	 * The vertex colour is the lightmap, warmed, plus a short lamp.
+	 * The vertex colour is the lightmap plus local light.
 	 * An additive GL pass on this driver clears the colour target.
 	 */
 	has_lm = lfx_level_face_lightmap(self, triangle, &lu0, &lv0, &lu1, &lv1, &lu2, &lv2);
-	/*
-	 * Four steps is enough grain for a wall face of a few metres.
-	 * The lamp still varies across those steps, so a pool is a
-	 * gradient instead of one flat triangle.
-	 */
-	step = 4;
+	/* Subdivide for lighting detail, independent of camera distance.
+	 * Constant topology avoids flicker as a face crosses a threshold.
+	 * The GPU filters the colour texture at full resolution either way. */
+	if (!has_lm) {
+		lu0 = lv0 = lu1 = lv1 = lu2 = lv2 = 0;
+		step = 1;
+	} else {
+		gfloat span_u = MAX(lu0, MAX(lu1, lu2)) - MIN(lu0, MIN(lu1, lu2));
+		gfloat span_v = MAX(lv0, MAX(lv1, lv2)) - MIN(lv0, MIN(lv1, lv2));
+		gfloat span = MAX(span_u, span_v);
+
+		step = span > 6.1f / 128 ? 4 : span > 2.1f / 128 ? 2 : 1;
+	}
 	for (row = 0; row < step; row++) {
 		for (col = 0; col < step - row; col++) {
 			gfloat s0;
@@ -10029,9 +9880,7 @@ lfx_level_draw_nearby(
 		gfloat ny;
 		gfloat nz;
 		gboolean close;
-		g_autoptr(GrlVector3) va = NULL;
-		g_autoptr(GrlVector3) vb = NULL;
-		g_autoptr(GrlVector3) vc = NULL;
+		GrlVector3 va, vb, vc;
 		g_autoptr(GrlColor) color = NULL;
 		guint8 red;
 		guint8 green;
@@ -10061,6 +9910,12 @@ lfx_level_draw_nearby(
 		if (!close) {
 			continue;
 		}
+		va = (GrlVector3){ a[0], a[1], a[2] };
+		vb = (GrlVector3){ b[0], b[1], b[2] };
+		vc = (GrlVector3){ c[0], c[1], c[2] };
+		if (draw_textured_face(self, (guint)(i / 3), &va, &vb, &vc)) {
+			continue;
+		}
 		abx = b[0] - a[0];
 		aby = b[1] - a[1];
 		abz = b[2] - a[2];
@@ -10071,20 +9926,8 @@ lfx_level_draw_nearby(
 		ny = abz * acx - abx * acz;
 		nz = abx * acy - aby * acx;
 		shade_face(nx, ny, nz, &red, &green, &blue);
-		va = grl_vector3_new(a[0], a[1], a[2]);
-		vb = grl_vector3_new(b[0], b[1], b[2]);
-		vc = grl_vector3_new(c[0], c[1], c[2]);
-		/*
-		 * A resolved face is split so more than one texel of the
-		 * install member reaches the framebuffer.  One colour
-		 * per source triangle would still look like a flat
-		 * shade.  A face with no member keeps that shade.
-		 */
-		if (!draw_textured_face(self, (guint)(i / 3), va, vb, vc)) {
-			color = grl_color_new(red, green, blue, 255);
-			grl_draw_triangle_3d(va, vb, vc, color);
-			grl_draw_triangle_3d(va, vc, vb, color);
-		}
+		color = grl_color_new(red, green, blue, 255);
+		grl_draw_triangle_3d(&va, &vb, &vc, color);
 	}
 	draw_placed(self, x, y, z, radius);
 }
@@ -11320,7 +11163,7 @@ draw_placed(
 				} else if (actor->flinch > 0) {
 					action = "flinch_stand";
 					clock = 0.24f - actor->flinch;
-				} else if (actor->moving) {
+				} else if (actor->stride_left > 0) {
 					action = actor->attack > 0 ? "attack_run" : "run";
 				} else if (actor->attack > 0) {
 					action = "fire_stand";
@@ -11339,8 +11182,8 @@ draw_placed(
 				if (actor->dead && !animated) {
 					continue;
 				}
-				rotation[3] = sinf(actor->yaw);
-				rotation[5] = cosf(actor->yaw);
+				rotation[3] = sinf(actor->facing_ready ? actor->draw_yaw : actor->yaw);
+				rotation[5] = cosf(actor->facing_ready ? actor->draw_yaw : actor->yaw);
 				rotation[6] = rotation[5];
 				rotation[8] = -rotation[3];
 				draw_v3m_at(self, animated ? &pose : NULL, bytes, size,

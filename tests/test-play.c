@@ -1782,8 +1782,44 @@ test_rifle_reload(void)
 	g_assert_cmpint(lfx_session_get_ammo(session), ==, 1);
 }
 
-/* Drive the keyboard path with two camera headings. Positive Z is
- * forward at yaw zero, so the left edge of the image is positive X. */
+/* Alternate direction every quarter second on a flat floor. Verify
+ * every step, including those following a long presentation frame. */
+static void
+test_sustained_walk(void)
+{
+	g_autoptr(GByteArray) file = build_room();
+	g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, NULL);
+	g_autoptr(LfxSession) session = lfx_session_new(level);
+	const gint rates[] = { 60, 144, 24, 12 };
+	gfloat y, z, floor_y, previous;
+	guint i;
+
+	g_assert_true(lfx_session_prepare(session, NULL));
+	lfx_session_set_look(session, 0, 0);
+	for (i = 0; i < 120; i++) {
+		lfx_session_frame_loaded(session, 1.0f / 60);
+	}
+	lfx_session_set_feet(session, 3, 0, 3);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	lfx_session_get_feet(session, NULL, &floor_y, &previous);
+	lfx_session_hold_key(GRL_KEY_W, TRUE);
+	for (i = 0; i < 320; i++) {
+		gint rate = rates[i % G_N_ELEMENTS(rates)];
+		gint j;
+
+		lfx_session_set_look(session, i % 2 ? G_PI : 0, 0);
+		for (j = 0; j < rate / 4; j++) {
+			lfx_session_frame_loaded(session, 1.0f / rate);
+			lfx_session_get_feet(session, NULL, &y, &z);
+			g_assert_cmpfloat_with_epsilon(y, floor_y, 0.002f);
+			g_assert_cmpfloat_with_epsilon(z - previous, (i % 2 ? -4.5f : 4.5f) / rate, 0.001f);
+			previous = z;
+		}
+	}
+	lfx_session_hold_key(GRL_KEY_W, FALSE);
+}
+
+/* At yaw zero the right edge of the image is positive X. */
 static void
 test_camera_strafe(void)
 {
@@ -1803,7 +1839,7 @@ test_camera_strafe(void)
 	lfx_session_frame_loaded(session, 1.0f / 60);
 	lfx_session_hold_key(GRL_KEY_A, FALSE);
 	lfx_session_get_feet(session, &x, &y, &z);
-	g_assert_cmpfloat(x, >, start_x);
+	g_assert_cmpfloat(x, <, start_x);
 	g_assert_cmpfloat_with_epsilon(z, start_z, 0.001f);
 
 	lfx_session_set_look(session, G_PI_2, 0);
@@ -1811,7 +1847,7 @@ test_camera_strafe(void)
 	lfx_session_frame_loaded(session, 1.0f / 60);
 	lfx_session_hold_key(GRL_KEY_D, FALSE);
 	lfx_session_get_feet(session, &x, &y, &z);
-	g_assert_cmpfloat(z, >, start_z);
+	g_assert_cmpfloat(z, <, start_z);
 }
 
 int
@@ -1821,6 +1857,7 @@ main(
 ){
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/play/camera-strafe", test_camera_strafe);
+	g_test_add_func("/play/sustained-walk", test_sustained_walk);
 	g_test_add_func("/play/geomod-hole", test_geomod_hole);
 	g_test_add_func("/play/walk-and-hitscan", test_walk_and_hitscan);
 	g_test_add_func("/play/fight-to-death", test_fight_to_death);

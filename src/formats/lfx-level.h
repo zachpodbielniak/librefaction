@@ -1582,7 +1582,7 @@ lfx_level_face_lightmap(
  * @g: (out): lightmap green
  * @b: (out): lightmap blue
  *
- * Nearest lightmap texel at the wrapped coordinate.  The draw path
+ * Bilinear atlas sample clamped to this surface's tile. The draw path
  * multiplies the member texel by this value and divides by 255.
  *
  * Returns: %FALSE when @triangle is past the drawn mesh
