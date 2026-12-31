@@ -76,6 +76,8 @@ The reader treats static polygons with the =gls_= texture prefix as breakable. E
 
 * Ground vehicles and navigation
 
+An optional =vehicle= row in version 1 saves records the vehicle kind, parked flag, ground actor index, current and maximum hull, cannon rounds, cooldown and position. A fighter or a vehicle carried across a map boundary can lack a local actor (=G_MAXUINT=). On file load the reader verifies any local actor against the loaded map and rebuilds the driving collision capsule before resuming. Older saves without this row load on foot.
+
 APC boarding uses the placed hull life and the terrain controller. The minigun has 999 rounds, a 0.08 second fire interval and 150 damage. Vehicle-only boundaries carry the hull and magazine into the next map, where the old actor index is invalid. A carried APC lacks a separate parked model after dismounting.
 
 Jeep hull strength starts at the placed actor life. The mounted gun uses 999 rounds, 100 damage and a 0.12 s interval. The controller approximates the chassis with a wide capsule at 12 m per second. The session keeps one parked jeep state. Vehicle state is not serialized.

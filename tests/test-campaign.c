@@ -16,6 +16,7 @@
 #include <string.h>
 
 extern void SetTraceLogLevel(int log_level);
+#include "jev-campaign.inc"
 
 /* Feed the same key and button state the window samples. Release after
  * each sample to leave the input arrays clean for unrelated tests.
@@ -300,6 +301,7 @@ finish_campaign(
 	gfloat tz;
 	guint frame;
 
+	g_assert_true(pilot_enter(session, "L20S3.rfl"));
 	level = lfx_session_get_level(session);
 	g_assert_cmpstr(lfx_level_get_file_name(level), ==, "L20S3.rfl");
 	lfx_level_trigger_position(level, 0, &tx, NULL, &tz, NULL);
@@ -311,6 +313,13 @@ finish_campaign(
 
 		lfx_session_get_feet(session, &x, &y, &z);
 		use = frame == 0 || lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, NULL);
+		if (pilot && use) {
+			g_autofree gchar *state = g_strdup_printf("Final console distance=%.2fm inside_use_volume=%s",
+				hypotf(tx - x, tz - z), lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, NULL) ? "yes" : "no");
+
+			use = pilot_choice(state, "Finish the campaign. The console works only inside its use volume.",
+				"use_console", "approach");
+		}
 		lfx_session_set_look(session, atan2f(tx - x, tz - z), 0.0f);
 		player_frame(menu, use ? LFX_MOVE_NONE : LFX_MOVE_FORWARD,
 			FALSE, use, FALSE, FALSE);
@@ -775,6 +784,9 @@ walk_from_new_game(void)
 	g_assert_no_error(error);
 	g_assert_true(lfx_shell_choose_sub(lfx_session_get_shell(menu), 1, &error));
 	session = lfx_shell_session(lfx_session_get_shell(menu));
+	if (!pilot_enter(session, "L1S1.rfl")) {
+		return g_steal_pointer(&menu);
+	}
 	level = lfx_session_get_level(session);
 	g_assert_cmpstr(lfx_level_get_file_name(level), ==, "L1S1.rfl");
 	g_assert_cmpstr(lfx_session_get_weapon(session), ==, "");
@@ -978,6 +990,20 @@ aim_at_enemy(LfxSession *session)
 		}
 		if (lfx_level_nearest_hostile(level, x, y, z, hx - x, hy - y, hz - z, 42.0f, &hit)
 			&& hit == i) {
+			/* Draw the heavy gunner onto the path to collect his belt. */
+			if (g_str_equal(lfx_level_get_file_name(level), "L15S1.rfl")
+				&& !lfx_session_in_vehicle(session) && range > 21) {
+				continue;
+			}
+			/* Clear the shaft before climbing. On the exposed road,
+			 * break off an approach once the patrol starts hitting us. */
+			if (pilot && !g_str_equal(lfx_level_get_file_name(level), "L2S3.rfl")
+				&& !(g_str_equal(lfx_level_get_file_name(level), "L11S3.rfl") && i == 0)
+				&& !(g_str_has_prefix(lfx_level_get_file_name(level), "L10S")
+					&& lfx_session_get_health(session) < 99.0f)
+				&& !pilot_attack(session, i, range)) {
+				return FALSE;
+			}
 			lfx_session_set_look(session, atan2f(hx - x, hz - z), atan2f(hy - y, range));
 			return TRUE;
 		}
@@ -1020,10 +1046,11 @@ climb_shaft(
 		control_frame(menu, LFX_MOVE_FORWARD | LFX_MOVE_SPRINT | LFX_MOVE_JUMP, FALSE, FALSE);
 		return TRUE;
 	}
-	if (*corner == 6 && y >= 36.0f) {
+	if (*corner == 6 && y >= 35.4f) {
 		(*corner)++;
 		lfx_session_set_look(session, 0.0f, 0.0f);
-		control_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE);
+		/* Jump clear of the shaft before gravity pulls us back in. */
+		control_frame(menu, LFX_MOVE_FORWARD | LFX_MOVE_JUMP, FALSE, FALSE);
 		return TRUE;
 	}
 	if (lfx_level_climb_axis(lfx_session_get_level(session), x, y + 0.9f, z, NULL, NULL, NULL)
@@ -1072,11 +1099,17 @@ walk_to_exit(
 	gboolean lake;
 	gboolean pool;
 	gboolean catwalk;
+	gboolean exhausted = FALSE;
+	gboolean top_up = FALSE;
 	const gfloat (*dive)[3] = NULL;
 	guint steps = 0;
 	guint point = 0;
 
+	if (!pilot_enter(lfx_shell_session(lfx_session_get_shell(menu)), from)) {
+		return;
+	}
 	catwalk = g_str_equal(from, "L12S2.rfl");
+	top_up = catwalk && lfx_session_get_ammo(lfx_shell_session(lfx_session_get_shell(menu))) >= 15;
 	pool = g_str_equal(from, "L10S2.rfl");
 	lake = g_str_equal(from, "L9S2.rfl");
 	station = g_str_equal(from, "L5S4.rfl");
@@ -1216,6 +1249,9 @@ walk_to_exit(
 		level = lfx_session_get_level(session);
 		g_assert_cmpstr(lfx_level_get_file_name(level), ==, from);
 		lfx_session_get_feet(session, &x, &y, &z);
+		if (pilot && frames && frames % 1000 == 0) {
+			g_print("Progress %s tick=%d corner=%u feet=%.2f,%.2f,%.2f\n", from, frames, corner, x, y, z);
+		}
 		if (g_str_equal(from, "L11S3.rfl") && x > 70.0f) {
 			g_assert_cmpfloat(lfx_level_hostile_life(level, 0), <=, 0.0f);
 			g_assert_cmpfloat(y, >, -78.0f);
@@ -1316,11 +1352,17 @@ walk_to_exit(
 			lfx_level_trigger_position(level, index, &ex, &ey, &ez, &radius);
 			continue;
 		}
-		if (((g_str_has_prefix(from, "L20") || g_str_equal(from, "L18S1.rfl")
+		if (lfx_session_get_ammo(session) > 0) {
+			exhausted = FALSE;
+		}
+		/* Reload before crossing the broken catwalk if the first
+		 * magazine lasted through the approach. */
+		if ((top_up && corner >= 12) || ((g_str_has_prefix(from, "L20") || g_str_equal(from, "L18S1.rfl")
 			|| g_str_has_prefix(from, "L11") || g_str_equal(from, "L6S3.rfl"))
-			&& frames == 0) || (!lfx_session_in_vehicle(session) && lfx_session_get_ammo(session) <= 0)) {
+			&& frames == 0) || (!exhausted && !lfx_session_in_vehicle(session) && lfx_session_get_ammo(session) <= 0)) {
 			guint wait;
 
+			top_up = FALSE;
 			/* Prefer another supplied gun if the last one is exhausted. */
 			lfx_session_hold_key(GRL_KEY_ONE, TRUE);
 			control_frame(menu, LFX_MOVE_RELOAD, FALSE, FALSE);
@@ -1328,7 +1370,8 @@ walk_to_exit(
 			for (wait = 0; wait < 82; wait++) {
 				control_frame(menu, LFX_MOVE_NONE, FALSE, FALSE);
 			}
-			g_assert_cmpint(lfx_session_get_ammo(session), >, 0);
+			/* Keep moving toward pickups when the entire inventory runs dry. */
+			exhausted = lfx_session_get_ammo(session) <= 0;
 			continue;
 		}
 		/* Walk beyond the first of the paired door leaves at the lab. */
@@ -1336,7 +1379,7 @@ walk_to_exit(
 			&& (!g_str_equal(from, "L17S4.rfl") || lfx_level_trigger_armed(level, index))
 			&& lfx_level_train_stop(level) < 0
 			&& (!(catwalk || g_str_equal(from, "L3S4.rfl") || g_str_equal(from, "L8S4.rfl") ||
-				g_str_equal(from, "L9S1.rfl") || g_str_equal(from, "L11S1.rfl"))
+				g_str_equal(from, "L9S1.rfl") || g_str_equal(from, "L10S1.rfl") || g_str_equal(from, "L11S1.rfl"))
 				|| hypotf(x - ex, z - ez) < 1.5f)) {
 			reached = TRUE;
 			break;
@@ -1394,6 +1437,10 @@ walk_to_exit(
 		}
 		while (corner < count && hypotf(route[corner][0] - x, route[corner][1] - z)
 			< (catwalk && z < 73.0f && y < -6.0f ? 0.16f : route == shaft && corner >= 6 ? 0.30f : 1.1f)) {
+			/* Reaching the ladder in XZ is not reaching its landing. */
+			if (route == shaft && corner == 6 && y < 35.4f) {
+				break;
+			}
 			/* Line up with the hatch and descend before turning. */
 			if (station && corner == 5 && (y > -37.0f
 				|| hypotf(route[corner][0] - x, route[corner][1] - z) >= 0.12f)) {
@@ -1483,6 +1530,20 @@ walk_to_exit(
 			if (x > 14) {
 				move |= LFX_MOVE_JUMP;
 			}
+		} else if (route == shaft && (corner == 5 || corner == 6)) {
+			/* Approach the narrow ladder squarely on foot. */
+			move = LFX_MOVE_FORWARD;
+		} else if (catwalk && corner == 29 && z > 126.5f) {
+			/* Step around the end of the railing before turning north. */
+			if (!fire && x < 88.0f) {
+				lfx_session_set_look(session, 1.57f, 0);
+			}
+			move |= LFX_MOVE_JUMP;
+		} else if (catwalk && corner >= 30 && corner <= 35) {
+			/* Stay on the narrow return path instead of jumping off its edge. */
+			move = LFX_MOVE_FORWARD;
+		} else if (catwalk && corner <= 3 && z < 161 && y < -41) {
+			move |= LFX_MOVE_JUMP;
 		} else if (catwalk && frames >= 840 && frames < 1100) {
 			if (z < 136.4f && z > 135.7f && y < -27.9f) {
 				move |= LFX_MOVE_JUMP;
@@ -1925,6 +1986,31 @@ main(
 ){
 	/* Suppress the per-key automation trace, retaining warnings. */
 	SetTraceLogLevel(4);
+	if (argc >= 3 && !strcmp(argv[1], "--jev") && !strcmp(argv[2], "--no-sound")) {
+		g_autoptr(GError) error = NULL;
+		g_autoptr(LrgDecider) judge = lrg_decider_new("jev", &error);
+
+		if (!judge) {
+			g_printerr("%s\n", error->message);
+			return 1;
+		}
+		if (argc == 4) {
+			guint64 slot;
+
+			if (!g_ascii_string_to_unsigned(argv[3], 10, 1, 100, &slot, NULL)) {
+				return 2;
+			}
+			resume_at = slot;
+		} else if (argc != 3) {
+			return 2;
+		}
+		lrg_decider_set_timeout_ms(judge, 10000);
+		pilot = judge;
+		test_campaign_reached();
+		g_print("Complete visits=%u judgments=%u fire=%u advance=%u resumed=%u\n",
+			visit, judgments, fired, advanced, resume_at);
+		return 0;
+	}
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/campaign/every-level", test_every_campaign_level);
 	g_test_add_func("/campaign/exit-advances", test_exit_advances);
@@ -2025,6 +2111,30 @@ test_l1s2_vehicle_drive(void)
 	lfx_session_set_feet(session, vx, vy, vz);
 	player_frame(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, TRUE);
 	g_assert_true(lfx_session_in_vehicle(session));
+	/* Loading a mounted save must rebuild the wider driving capsule
+	 * and retain the vehicle's own position and remaining hull. */
+	{
+		g_autoptr(LfxSession) restored = lfx_session_new_menu(install);
+		g_autoptr(GFileIOStream) stream = NULL;
+		g_autoptr(GFile) slot = g_file_new_tmp("lfx-vehicle-XXXXXX", &stream, &error);
+		g_autofree gchar *path = NULL;
+
+		g_assert_no_error(error);
+		g_assert_true(g_io_stream_close(G_IO_STREAM(stream), NULL, &error));
+		path = g_file_get_path(slot);
+		lfx_session_damage(session, 10);
+		g_assert_true(lfx_session_write_save(session, path, &error));
+		g_assert_true(lfx_session_read_save(restored, path, &error));
+		g_assert_true(g_file_delete(slot, NULL, &error));
+		g_assert_no_error(error);
+		g_assert_true(lfx_session_in_vehicle(restored));
+		g_assert_cmpstr(lfx_session_get_weapon(restored), ==, "Driller");
+		g_assert_cmpint(lfx_session_get_ammo(restored), ==, 0);
+		g_assert_cmpfloat(lfx_session_get_health(restored), ==, lfx_session_get_health(session));
+		lfx_session_get_feet(restored, &x, &y, &z);
+		g_assert_cmpfloat_with_epsilon(x, vx, 0.001f);
+		g_assert_cmpfloat_with_epsilon(z, vz, 0.001f);
+	}
 	lfx_session_get_feet(session, &start_x, &y, &z);
 	/*
 	 * Aim at a wall beside the vehicle.  The sweep must stop the
@@ -2117,7 +2227,7 @@ test_campaign_reached(void)
 	 * L1S2 is left by the stored driller, not by the player start.
 	 * Drive through the yard and tunnel to the actual load boundary.
 	 */
-	{
+	if (pilot_enter(session, "L1S2.rfl")) {
 		guint i;
 		guint n;
 		gboolean found;
@@ -2239,7 +2349,7 @@ test_campaign_reached(void)
 	 * the car.  Use again rides it.  The walk then enters the later
 	 * Load_Level.  No feet are planted after the player start.
 	 */
-	{
+	if (pilot_enter(session, "L1S3.rfl")) {
 		guint mi;
 		gint key;
 		gfloat span;
@@ -2807,7 +2917,7 @@ test_campaign_reached(void)
 			{ 149, 17 }, { 139, 16 }, { 114, 17 }, { 97, 22 }, { 87, 32 },
 			{ 85, 44 }, { 77, 57 }, { 69, 62 }, { 56, 64 }, { -52, 64 },
 			{ -66, 75 }, { -72, 91 }, { -66, 123 }, { -63, 138 }, { -74, 148 },
-			{ -98, 150 }, { -140, 150 }, { -210, 150 }, { -227, 136 }, { -236, 116 },
+			{ -98, 150 }, { -124, 148 }, { -140, 150 }, { -210, 150 }, { -227, 136 }, { -236, 116 },
 			{ -231, 100 }, { -242, 78 }, { -260, 66 }, { -278, 67 }, { -302, 91 },
 			{ -305, 122 }, { -307, 159 }, { -315, 176 }, { -329, 191 }, { -346, 197 },
 			{ -365, 192 }, { -376, 178 }, { -380, 159 }, { -382, 132 }, { -382, 128 },
@@ -2983,10 +3093,12 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L6S3.rfl", "L7S1.rfl", underpass, G_N_ELEMENTS(underpass));
 		walk_to_exit(menu, names, "L7S1.rfl", "L7S2.rfl", bend, G_N_ELEMENTS(bend));
 		walk_to_exit(menu, names, "L7S2.rfl", "L7S3.rfl", hangar, G_N_ELEMENTS(hangar));
-		g_assert_true(lfx_session_in_vehicle(session));
-		lfx_session_get_feet(session, &x, &y, &z);
-		g_assert_cmpfloat(hypotf(x + 195.1f, z - 62.6f), <, 1.0f);
-		fly_canyon(menu, session);
+		if (pilot_enter(session, "L7S3.rfl")) {
+			g_assert_true(lfx_session_in_vehicle(session));
+			lfx_session_get_feet(session, &x, &y, &z);
+			g_assert_cmpfloat(hypotf(x + 195.1f, z - 62.6f), <, 1.0f);
+			fly_canyon(menu, session);
+		}
 		walk_to_exit(menu, names, "L7S4.rfl", "L8S1.rfl", pit, G_N_ELEMENTS(pit));
 		walk_to_exit(menu, names, "L8S1.rfl", "L8S2.rfl", ward, G_N_ELEMENTS(ward));
 		walk_to_exit(menu, names, "L8S2.rfl", "L8S3.rfl", perimeter, G_N_ELEMENTS(perimeter));
@@ -3004,8 +3116,10 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L11S3.rfl", "L12S1.rfl", arena, G_N_ELEMENTS(arena));
 		walk_to_exit(menu, names, "L12S1.rfl", "L12S2.rfl", drive_road, G_N_ELEMENTS(drive_road));
 		walk_to_exit(menu, names, "L12S2.rfl", "L12S1.rfl", upper_tunnel, G_N_ELEMENTS(upper_tunnel));
-		lfx_session_get_feet(session, &x, &y, &z);
-		g_assert_cmpfloat(hypotf(x - 84.0f, z - 49.0f), <, 4.0f);
+		if (visit >= resume_at) {
+			lfx_session_get_feet(session, &x, &y, &z);
+			g_assert_cmpfloat(hypotf(x - 84.0f, z - 49.0f), <, 4.0f);
+		}
 		walk_to_exit(menu, names, "L12S1.rfl", "L13S1.rfl", cable_car, G_N_ELEMENTS(cable_car));
 		walk_to_exit(menu, names, "L13S1.rfl", "L13S3.rfl", west_gallery, G_N_ELEMENTS(west_gallery));
 		walk_to_exit(menu, names, "L13S3.rfl", "L14S1.rfl", tower_lift, G_N_ELEMENTS(tower_lift));
@@ -3031,9 +3145,21 @@ test_campaign_reached(void)
 		walk_to_exit(menu, names, "L20S2.rfl", "L20S3.rfl", final_approach, G_N_ELEMENTS(final_approach));
 		file = lfx_level_get_file_name(lfx_session_get_level(session));
 	}
-	g_test_message("campaign route reached %s", file);
-	g_assert_cmpstr(file, ==, "L20S3.rfl");
+	if (visit >= resume_at) {
+		g_test_message("campaign route reached %s", file);
+		g_assert_cmpstr(file, ==, "L20S3.rfl");
+	}
 	finish_campaign(menu, session);
+	if (pilot) {
+		g_autoptr(LrgGrlWindow) window = lrg_grl_window_new(640, 400, "Campaign finish");
+
+		g_assert_nonnull(window);
+		lrg_window_begin_frame(LRG_WINDOW(window));
+		lfx_session_present(session, window, "", 1.0f / 60);
+		lrg_window_end_frame(LRG_WINDOW(window));
+		g_assert_true(lfx_session_credits_done(session));
+		g_print("Credits displayed\n");
+	}
 	/* The shell owns the last session until the player dismisses it. */
 	lfx_session_hold_key(GRL_KEY_ENTER, TRUE);
 	lfx_shell_input(lfx_session_get_shell(menu));

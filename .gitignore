@@ -5,3 +5,4 @@ librefaction-1.pc
 *.o
 *.d
 trees/
+/jev-runs/

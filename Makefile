@@ -96,6 +96,22 @@ PLAY_RUN := $(CURDIR)/tests/window/run-display.sh headless $(CURDIR)/$(BIN) \
 .PHONY: test-playtest $(addprefix playtest-,$(PLAYTESTS))
 test-playtest: $(addprefix playtest-,$(PLAYTESTS))
 
+# Explicit opt-in only. This contacts the configured decision provider.
+# Run directories live outside the clean target so a rebuild keeps saves.
+JEV_ROOT ?= $(CURDIR)/jev-runs
+JEV_RUNS := jev-1 jev-2 jev-3 jev-4
+.PHONY: test-jev $(JEV_RUNS)
+test-jev: $(JEV_RUNS)
+$(JEV_RUNS): $(OUTDIR)/tests/test-campaign
+	@mkdir -p "$(JEV_ROOT)/$@"
+	@cd "$(JEV_ROOT)/$@" && \
+		if test -f campaign.log; then mv -b --suffix=.old campaign.log campaign.previous; fi && \
+		LIBREFACTION_MUTE=1 "$(CURDIR)/tests/window/run-display.sh" headless \
+		"$(CURDIR)/$<" --jev --no-sound $(RESUME) > campaign.log 2>&1
+	@grep 'Complete visits=' "$(JEV_ROOT)/$@/campaign.log"
+
+$(OUTDIR)/tests/test-campaign: tests/jev-campaign.inc
+
 playtest-pause: bin
 	@mkdir -p $(OUTDIR)/playtest/$@
 	cd $(OUTDIR)/playtest/$@ && \
@@ -142,6 +158,7 @@ help:
 	@echo "make tests      windowless GTest suite"
 	@echo "make test-render  installed weapon and character checks with surfaceless Mesa EGL"
 	@echo "make -j4 test-playtest  four muted games on private headless Mutter displays"
+	@echo "make -j4 test-jev       four route-assisted campaigns (AI=1, live Jev requests)"
 	@echo "make test-window  window and GPU checks on private headless mutter (WINDOW_DISPLAY=headless|host|xvfb; default headless)"
 	@echo "make gir        GObject Introspection"
 	@echo "make print-deps Fedora package names"

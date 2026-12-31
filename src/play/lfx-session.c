@@ -3202,6 +3202,17 @@ lfx_session_save(
 	if (self->suppressed) {
 		g_string_append(secondary, "suppressed 1\n");
 	}
+	/* A vehicle can cross a load boundary without a matching local
+	 * actor. Preserve the sentinel as well as its remaining supplies. */
+	if (self->driving || self->flying || self->parked) {
+		const gchar *kind = self->flying ? "fighter" : self->apc ? "apc" :
+			self->driller ? "driller" : "jeep";
+
+		g_string_append_printf(secondary, "vehicle %s %d %u %.9g %.9g %d %.9g %.9g %.9g %.9g\n",
+			kind, !self->in_vehicle, self->flying ? G_MAXUINT : self->ground_index,
+			self->hull, self->max_hull, self->cannon_ammo, self->cannon_wait,
+			self->vehicle[0], self->vehicle[1], self->vehicle[2]);
+	}
 	for (i = 0; i < self->n_charges; i++) {
 		LfxCharge *c = &self->charges[i];
 
@@ -3242,6 +3253,10 @@ parse_save(
 	LfxCharge charges[G_N_ELEMENTS(self->charges)];
 	guint n_charges = 0;
 	LfxAmmo bank = { { 0 }, { 0 } };
+	gchar kind[16] = { 0 };
+	gint parked = 0, rounds = 0;
+	guint ground = G_MAXUINT;
+	gfloat hull = 0, maximum = 0, cooldown = 0, position[3] = { 0 };
 
 	reserve = 200;
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
@@ -3264,6 +3279,19 @@ parse_save(
 	extension = strstr(blob, "\narmor ");
 	if (extension && (sscanf(extension, "\narmor %f", &armor) != 1 || !isfinite(armor))) {
 		g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Invalid suit value");
+		return FALSE;
+	}
+	extension = strstr(blob, "\nvehicle ");
+	if (extension && (sscanf(extension, "\nvehicle %15s %d %u %f %f %d %f %f %f %f",
+		kind, &parked, &ground, &hull, &maximum, &rounds, &cooldown,
+		position, position + 1, position + 2) != 10 ||
+		(strcmp(kind, "apc") && strcmp(kind, "driller") && strcmp(kind, "jeep") && strcmp(kind, "fighter")) ||
+		(parked != 0 && parked != 1) || (!strcmp(kind, "fighter") && parked) ||
+		!isfinite(hull) || !isfinite(maximum) || hull <= 0 || hull > maximum || maximum > 1000000 ||
+		rounds < 0 || rounds > 1000000 || !isfinite(cooldown) || fabsf(cooldown) > 1 ||
+		!isfinite(position[0]) || !isfinite(position[1]) || !isfinite(position[2]) ||
+		fabsf(position[0]) > 100000 || fabsf(position[1]) > 100000 || fabsf(position[2]) > 100000)) {
+		g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Invalid vehicle state");
 		return FALSE;
 	}
 	/* Bound both the number of objects and their simulation inputs. */
@@ -3341,6 +3369,21 @@ parse_save(
 		}
 	}
 	self->n_charges = n_charges;
+	self->parked = parked;
+	self->in_vehicle = *kind && !parked;
+	self->flying = !strcmp(kind, "fighter");
+	self->apc = !strcmp(kind, "apc");
+	self->driller = !strcmp(kind, "driller");
+	self->driving = self->in_vehicle && !self->flying;
+	self->ground_index = ground;
+	self->hull = hull;
+	self->max_hull = maximum;
+	self->cannon_ammo = rounds;
+	self->cannon_wait = cooldown;
+	memcpy(self->vehicle, position, sizeof(position));
+	if (self->body) {
+		rebind_body(self);
+	}
 	memcpy(self->charges, charges, n_charges * sizeof(LfxCharge));
 	self->suppressed = strstr(blob, "\nsuppressed 1\n") != NULL;
 	self->switch_left = self->charge_wait = self->detonator_left = 0;
@@ -5542,6 +5585,15 @@ lfx_session_read_save(
 		if (!lfx_level_load_encounter(loaded, blob, error)) {
 			return FALSE;
 		}
+		if (saved->ground_index != G_MAXUINT && (saved->driving || saved->parked)) {
+			const gchar *expected = saved->apc ? "APC" : saved->driller ? "Driller01" : "Jeep01";
+
+			if (saved->ground_index >= lfx_level_get_n_entities(loaded) ||
+				g_strcmp0(lfx_level_entity_class(loaded, saved->ground_index), expected)) {
+				g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Vehicle does not match level");
+				return FALSE;
+			}
+		}
 		if (world) {
 			lfx_level_restore_checkpoint(loaded, world);
 		}
@@ -5564,6 +5616,21 @@ lfx_session_read_save(
 		lfx_session_set_look(self, saved->yaw, saved->pitch);
 	}
 	memcpy(self->feet, saved->feet, sizeof(self->feet));
+	self->in_vehicle = saved->in_vehicle;
+	self->parked = saved->parked;
+	self->flying = saved->flying;
+	self->driving = saved->driving;
+	self->apc = saved->apc;
+	self->driller = saved->driller;
+	self->ground_index = saved->ground_index;
+	self->hull = saved->hull;
+	self->max_hull = saved->max_hull;
+	self->cannon_ammo = saved->cannon_ammo;
+	self->cannon_wait = saved->cannon_wait;
+	memcpy(self->vehicle, saved->vehicle, sizeof(self->vehicle));
+	if (self->driving) {
+		rebind_body(self);
+	}
 	lfx_session_set_health(self, saved->health);
 	self->armor = saved->armor;
 	self->ammo = saved->ammo;

@@ -43,6 +43,16 @@ work=$(mktemp -d)
 
 Alternatively use =--brain local --frames 240= for ten autonomous turns. The controller uses nearby doors, turns at obstacles and fires at visible targets. It does not plan a campaign route. =--brain jev= uses the configured =TYPESAFE_API_KEY= and sends the text observations to TypeSafe via libregnum and ai-glib; =--brain ollama= uses the configured Ollama provider. Images and save files stay local. Budget up to one request per 24 ticks; confirmed door hits bypass inference. Provider errors stop the run. The scripted 66-map campaign is a separate test.
 
+** Jev campaign runs
+
+Build with =AI=1= as above, then use =make -j4 test-jev JEV_ROOT=/path/to/new/batch=. This is an explicit network test using the configured TypeSafe account. It can make several hundred requests per game. Ordinary tests and =test-playtest= never request this provider.
+
+The campaign driver runs the real session at 60 simulation ticks per second without audio. The existing campaign route handles steering, switches, vehicles, pickups, scripted encounters and reloads. Jev chooses fire or advance on eligible contacts using map, health, weapon, ammunition, target ID, target health and distance. The controller keeps that choice while engaging or until the distance closes significantly. Jev also chooses between approaching and using the final console. The driver renders the completion frame on a private headless Mutter display, checks the final event and credits, and dismisses the screen to verify return to the menu. It does not render every tick or test unaided route discovery.
+
+Each of =jev-1= through =jev-4= has a separate =campaign.log= and a numbered save on every map entry. The route visits 66 distinct maps in 68 visits. To continue an interrupted run, read the last =Checkpoint= line and run, for example, =make jev-2 JEV_ROOT=/path/to/batch RESUME=44=. The driver loads =visit-044.save= and verifies its map. Restarting moves the last log to =campaign.previous= and writes new saves for subsequent visits. Choose a new batch directory for fresh runs. A complete fresh run reports =Complete visits=68= and =resumed=0=.
+
+The route controller clears the shaft approach and the mandatory boss encounter, returns fire when injured on the exposed road, and draws the heavy gunner closer to collect ammunition for the final maps. These rules constrain which contacts go to Jev. The log counts provider judgments, not individual shots.
+
 * Worktrees
 
 For a worktree with an empty submodule directory, point =LIBREGNUM_DIR= at the matching engine checkout. Run from the main project directory with the engine on =feat/librefaction-changes= and at the revision pinned by the worktree.
