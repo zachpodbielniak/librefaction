@@ -1831,6 +1831,40 @@ test_rifle_reload(void)
 	}
 	lfx_session_hold_mouse(GRL_MOUSE_BUTTON_LEFT, FALSE);
 	g_assert_cmpint(lfx_session_get_ammo(session), ==, 1);
+	/* Drive alternate fire through the same edge latch as the window.
+	 * A held button must not remove the suppressor after the clip. */
+	{
+		g_autofree gchar *saved = NULL;
+		g_autofree gchar *armed = NULL;
+		g_autofree gchar *spent = NULL;
+
+		g_assert_true(lfx_session_load_save(session, "lfx-save 1\nlevel room\nfeet 0 0 0\nhealth 100\nammo 2\nreserve 3\nstate (0.0, 0.0, 1, 1, 0, [b'12mm handgun', b'Remote Charges'], [], ([], [], [], []))", NULL, &error));
+		lfx_session_hold_mouse(GRL_MOUSE_BUTTON_RIGHT, TRUE);
+		for (i = 0; i < 150; i++) {
+			lfx_session_frame_loaded(session, 1.0f / 60);
+		}
+		lfx_session_hold_mouse(GRL_MOUSE_BUTTON_RIGHT, FALSE);
+		saved = lfx_session_save(session, "room");
+		g_assert_nonnull(strstr(saved, "\nsuppressed 1\n"));
+		g_assert_cmpint(lfx_session_get_ammo(session), ==, 2);
+		lfx_session_hold_key(GRL_KEY_Q, TRUE);
+		lfx_session_frame_loaded(session, 1.0f / 60);
+		lfx_session_hold_key(GRL_KEY_Q, FALSE);
+		lfx_session_hold_mouse(GRL_MOUSE_BUTTON_LEFT, TRUE);
+		lfx_session_frame_loaded(session, 1.0f / 60);
+		lfx_session_hold_mouse(GRL_MOUSE_BUTTON_LEFT, FALSE);
+		g_assert_cmpint(lfx_session_get_rockets(session), ==, 0);
+		g_assert_cmpint(lfx_session_get_ammo(session), ==, 2);
+		armed = lfx_session_save(session, "room");
+		g_assert_nonnull(strstr(armed, "\ncharge "));
+		g_assert_true(lfx_session_load_save(session, armed, NULL, &error));
+		lfx_session_hold_mouse(GRL_MOUSE_BUTTON_RIGHT, TRUE);
+		lfx_session_frame_loaded(session, 1.0f / 60);
+		lfx_session_hold_mouse(GRL_MOUSE_BUTTON_RIGHT, FALSE);
+		spent = lfx_session_save(session, "room");
+		g_assert_null(strstr(spent, "\ncharge "));
+		g_assert_cmpfloat(lfx_session_get_health(session), <, 100);
+	}
 }
 
 /* Alternate direction every quarter second on a flat floor. Verify

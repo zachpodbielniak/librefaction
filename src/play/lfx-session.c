@@ -115,10 +115,16 @@ typedef struct {
 	gboolean flying, apc;
 	gfloat hull, max_hull;
 	gint cannon_ammo, rockets;
+	gboolean suppressed;
 	gfloat armor;
 	guint weapons;
 	GHashTable *goals;
 } LfxEntry;
+
+typedef struct {
+	gfloat pos[3], velocity[3];
+	gboolean stuck;
+} LfxCharge;
 
 struct _LfxSession {
 	GObject                 parent_instance;
@@ -202,6 +208,10 @@ struct _LfxSession {
 	gboolean                wish_jump;
 	gboolean                jump_latch;
 	gboolean                fire_latch;
+	gboolean                alt_latch, suppressed;
+	gfloat                  switch_left, charge_wait, detonator_left;
+	LfxCharge               charges[16];
+	guint                   n_charges;
 	gfloat                  vy;
 	gboolean                grounded;
 	gboolean                have_footing;
@@ -289,6 +299,13 @@ lfx_session_class_init(LfxSessionClass *klass)
 
 /* Keep one owned name per pickup class. The HUD, renderer and
  * hitscan all borrow the selected inventory entry. */
+static gboolean
+is_charge(const gchar *name)
+{
+	return name && (!g_ascii_strcasecmp(name, "Remote Charge") ||
+		!g_ascii_strcasecmp(name, "Remote Charges"));
+}
+
 static void
 select_weapon(
 	LfxSession *self,
@@ -304,6 +321,7 @@ select_weapon(
 	}
 	self->weapon = index;
 	self->weapon_name = g_ptr_array_index(self->inventory, index);
+	self->switch_left = self->detonator_left = 0;
 	self->shot_time = 0.0f;
 	self->repeat_wait = 0.0f;
 }
@@ -324,7 +342,7 @@ select_primary(LfxSession *self)
 			break;
 		}
 		if (!found && g_ascii_strcasecmp(name, "Riot Stick") &&
-			g_ascii_strcasecmp(name, "Remote Charges") && g_ascii_strcasecmp(name, "Rocket Launcher")) {
+			!is_charge(name) && g_ascii_strcasecmp(name, "Rocket Launcher")) {
 			primary = i;
 			found = TRUE;
 		}
@@ -339,6 +357,7 @@ entry_loadout(LfxSession *self)
 	if (lfx_level_starts_unarmed(self->level)) {
 		g_ptr_array_set_size(self->inventory, 0);
 		self->ammo = self->reserve = self->rockets = 0;
+		self->suppressed = FALSE;
 	}
 	select_primary(self);
 }
@@ -1019,7 +1038,7 @@ composite_hud_art(
 	scale = MAX(1, MIN(width / 640, height / 480));
 	weapon = lfx_session_get_weapon(self);
 	rocket = !self->in_vehicle && (!g_ascii_strcasecmp(weapon, "Rocket Launcher") ||
-		!g_ascii_strcasecmp(weapon, "Remote Charges"));
+		is_charge(weapon));
 	melee = !self->in_vehicle && (!*weapon || !g_ascii_strcasecmp(weapon, "Riot Stick"));
 	values[0] = (gint)ceilf(lfx_session_get_health(self));
 	values[1] = (gint)ceilf(self->armor);
@@ -1292,6 +1311,13 @@ draw_view(
 			self->feet[2],
 			80.0f
 		);
+		if (self->n_charges) {
+			guint n;
+
+			for (n = 0; n < self->n_charges; n++) {
+				lfx_level_draw_charge(self->level, self->charges[n].pos, self->feet);
+			}
+		}
 		rlDrawRenderBatchActive();
 		grl_rlgl_matrix_mode(GRL_RLGL_PROJECTION);
 		grl_rlgl_pop_matrix();
@@ -1302,7 +1328,16 @@ draw_view(
 
 			action = self->walking ? "run" : "idle";
 			seconds = self->view_time;
-			if (self->reload_wait > 0) {
+			if (self->switch_left > 0) {
+				action = self->suppressed ? "custom_start" : "custom_leave";
+				seconds = (self->suppressed ? 1.83333f : 2.23333f) - self->switch_left;
+			} else if (self->detonator_left > 0) {
+				action = "fire";
+				seconds = 0.5f - self->detonator_left;
+			} else if (is_charge(self->weapon_name) && self->charge_wait > 0.15f) {
+				action = "fire";
+				seconds = 0.75f - self->charge_wait;
+			} else if (self->reload_wait > 0) {
 				action = "reload";
 				seconds = 1.35f - self->reload_wait;
 			} else if (self->shot_time > 0) {
@@ -1313,7 +1348,9 @@ draw_view(
 			 * outside the near depth range used for the hands. */
 			rlDrawRenderBatchActive();
 			glDepthRange(0.0, 0.05);
-			lfx_level_draw_weapon(self->level, self->weapon_name, action, seconds,
+			lfx_level_draw_weapon(self->level, self->detonator_left > 0 ? "Remote Charge Detonator" :
+				self->suppressed && !g_ascii_strcasecmp(self->weapon_name, "12mm handgun") ? "Silenced 12mm Handgun" :
+				self->weapon_name, action, seconds,
 				self->feet[0], self->feet[1] + EYE_HEIGHT, self->feet[2], self->yaw, self->pitch);
 			rlDrawRenderBatchActive();
 			glDepthRange(0.0, 1.0);
@@ -1569,6 +1606,7 @@ remember_entry(LfxSession *self)
 	entry->max_hull = self->max_hull;
 	entry->cannon_ammo = self->cannon_ammo;
 	entry->rockets = self->rockets;
+	entry->suppressed = self->suppressed;
 	entry->armor = self->armor;
 	entry->weapons = self->inventory->len;
 	g_clear_pointer(&entry->goals, g_hash_table_unref);
@@ -2618,6 +2656,8 @@ lfx_session_is_dead(LfxSession *self)
 	return self->dead;
 }
 
+#include "lfx-secondary.inc"
+
 gboolean
 lfx_session_fire(LfxSession *self)
 {
@@ -2626,8 +2666,11 @@ lfx_session_fire(LfxSession *self)
 	gboolean melee;
 
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
-	if (!self->in_vehicle && !self->weapon_name) {
+	if (!self->in_vehicle && (!self->weapon_name || self->switch_left > 0)) {
 		return FALSE;
+	}
+	if (!self->in_vehicle && is_charge(self->weapon_name)) {
+		return throw_charge(self);
 	}
 	melee = !self->in_vehicle && !g_ascii_strcasecmp(self->weapon_name, "Riot Stick");
 	if (self->dead || self->reload_wait > 0.0f || (!melee && lfx_session_get_ammo(self) <= 0) || self->level == NULL) {
@@ -2673,7 +2716,7 @@ lfx_session_fire(LfxSession *self)
 			range = 30.0f;
 			sound = LFX_SHOTGUN;
 		} else if (!g_ascii_strcasecmp(lfx_session_get_weapon(self), "12mm handgun")) {
-			sound = LFX_PISTOL;
+			sound = self->suppressed ? LFX_SILENT : LFX_PISTOL;
 		}
 		lfx_effect_play(self->effects, sound);
 		/* A shot stops at the nearest solid, even with an actor
@@ -3028,6 +3071,7 @@ lfx_session_save(
 	g_autofree gchar *text = NULL;
 	g_autoptr(GVariant) state = NULL;
 	GVariantBuilder inventory, goals;
+	g_autoptr(GString) secondary = g_string_new(NULL);
 	GHashTableIter iter;
 	gpointer key;
 	guint i;
@@ -3050,15 +3094,26 @@ lfx_session_save(
 		self->level ? lfx_level_checkpoint(self->level) :
 			g_variant_new("(auauauau)", NULL, NULL, NULL, NULL)));
 	text = g_variant_print(state, FALSE);
+	/* Optional lines before state preserve the original variant schema. */
+	if (self->suppressed) {
+		g_string_append(secondary, "suppressed 1\n");
+	}
+	for (i = 0; i < self->n_charges; i++) {
+		LfxCharge *c = &self->charges[i];
+
+		g_string_append_printf(secondary, "charge %d %.9g %.9g %.9g %.9g %.9g %.9g\n",
+			c->stuck, c->pos[0], c->pos[1], c->pos[2],
+			c->velocity[0], c->velocity[1], c->velocity[2]);
+	}
 	return g_strdup_printf(
-		"lfx-save 1\nlevel %s\nfeet %.4f %.4f %.4f\nhealth %.1f\nammo %d\nreserve %d\narmor %.2f\nstate %s\n",
+		"lfx-save 1\nlevel %s\nfeet %.4f %.4f %.4f\nhealth %.1f\nammo %d\nreserve %d\narmor %.2f\n%sstate %s\n",
 		level_name != NULL ? level_name : "",
 		self->feet[0],
 		self->feet[1],
 		self->feet[2],
 		self->health,
 		self->ammo,
-		self->reserve, self->armor, text
+		self->reserve, self->armor, secondary->str, text
 	);
 }
 
@@ -3080,6 +3135,8 @@ parse_save(
 	gint reserve;
 	const gchar *extension;
 	gfloat armor = 0;
+	LfxCharge charges[G_N_ELEMENTS(self->charges)];
+	guint n_charges = 0;
 
 	reserve = 200;
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
@@ -3103,6 +3160,29 @@ parse_save(
 	if (extension && (sscanf(extension, "\narmor %f", &armor) != 1 || !isfinite(armor))) {
 		g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Invalid suit value");
 		return FALSE;
+	}
+	/* Bound both the number of objects and their simulation inputs. */
+	extension = blob;
+	while ((extension = strstr(extension, "\ncharge "))) {
+		LfxCharge c;
+		guint axis;
+
+		extension += 8;
+		if (n_charges == G_N_ELEMENTS(charges) ||
+			sscanf(extension, "%d %f %f %f %f %f %f", &c.stuck,
+				c.pos, c.pos + 1, c.pos + 2, c.velocity, c.velocity + 1, c.velocity + 2) != 7 ||
+			(c.stuck != 0 && c.stuck != 1)) {
+			g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Invalid saved charge");
+			return FALSE;
+		}
+		for (axis = 0; axis < 3; axis++) {
+			if (!isfinite(c.pos[axis]) || fabsf(c.pos[axis]) > 100000 ||
+				!isfinite(c.velocity[axis]) || fabsf(c.velocity[axis]) > 1000) {
+				g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Invalid charge trajectory");
+				return FALSE;
+			}
+		}
+		charges[n_charges++] = c;
 	}
 	extension = strstr(blob, "\nstate ");
 	if (extension) {
@@ -3140,6 +3220,10 @@ parse_save(
 			g_hash_table_add(self->goals, g_strdup(goals[i]));
 		}
 	}
+	self->n_charges = n_charges;
+	memcpy(self->charges, charges, n_charges * sizeof(LfxCharge));
+	self->suppressed = strstr(blob, "\nsuppressed 1\n") != NULL;
+	self->switch_left = self->charge_wait = self->detonator_left = 0;
 	self->feet[0] = x;
 	self->feet[1] = y;
 	self->feet[2] = z;
@@ -3191,6 +3275,8 @@ swap_level(
 	self->grounded = TRUE;
 	self->step_blocked = FALSE;
 	g_array_set_size(self->holes, 0);
+	self->n_charges = 0;
+	self->switch_left = self->charge_wait = self->detonator_left = 0;
 	self->dead = FALSE;
 	self->health = 100.0f;
 	/*
@@ -3402,6 +3488,7 @@ retry_entry(LfxSession *self)
 	lfx_session_set_look(self, entry.yaw, entry.pitch);
 	self->grounded = entry.grounded;
 	self->rockets = entry.rockets;
+	self->suppressed = entry.suppressed;
 	self->armor = entry.armor;
 	/* Pickups only append; roll back acquisitions made after entry. */
 	if (entry.weapons < self->inventory->len) {
@@ -3462,6 +3549,9 @@ step_play(
 	 * at a fixed interval independent of the display refresh rate. */
 	fire = edge_down(grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_LEFT) || self->wish_fire,
 		&self->fire_latch);
+	if (edge_down(grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_RIGHT), &self->alt_latch)) {
+		secondary_fire(self);
+	}
 	self->repeat_wait = MAX(0.0f, self->repeat_wait - dt);
 	if (self->fire_latch) {
 		if (self->flying || self->driving) {
@@ -3743,8 +3833,7 @@ static gboolean
 kind_is_rocket(const gchar *kind)
 {
 	return kind != NULL && (
-		g_ascii_strcasecmp(kind, "Remote Charges") == 0
-		|| g_ascii_strcasecmp(kind, "rocket launcher") == 0
+		is_charge(kind)
 		|| g_ascii_strcasecmp(kind, "Rocket Launcher") == 0
 	);
 }
@@ -3794,13 +3883,16 @@ apply_pickup(LfxSession *self)
 	lfx_effect_play(self->effects, LFX_PICKUP);
 	if (kind_is_rocket(kind)) {
 		self->rockets += count;
-		equip_pickup(self, kind);
+		equip_pickup(self, is_charge(kind) ? "Remote Charges" : kind);
 		if (!shot_is_action(self)) {
 			note_shot(self, "pickup");
 		}
 		return;
 	}
 	/* Ammo, keys and equipment do not replace the held model. */
+	if (!g_ascii_strcasecmp(kind, "Silenced 12mm Handgun")) {
+		self->suppressed = TRUE;
+	}
 	kind = lfx_level_item_weapon(self->level, index);
 	if (kind) {
 		/* Walking over another baton must not holster a loaded gun. */
@@ -4871,6 +4963,10 @@ lfx_session_tick(
 		dt = 1.0f / 60.0f;
 	}
 	self->view_time += dt;
+	self->switch_left = MAX(0.0f, self->switch_left - dt);
+	self->detonator_left = MAX(0.0f, self->detonator_left - dt);
+	self->charge_wait = MAX(0.0f, self->charge_wait - dt);
+	step_charges(self, dt);
 	self->walking = (move & (LFX_MOVE_FORWARD | LFX_MOVE_BACK | LFX_MOVE_LEFT | LFX_MOVE_RIGHT)) != 0;
 	self->shot_time = MAX(0.0f, self->shot_time - dt);
 	self->hit_time = MAX(0.0f, self->hit_time - dt);
@@ -4985,7 +5081,11 @@ lfx_session_tick(
 		}
 	}
 	if (fire && (self->in_vehicle || self->weapon_name) && self->reload_wait <= 0.0f) {
-		if (lfx_session_fire(self)) {
+		if (!self->in_vehicle && is_charge(self->weapon_name)) {
+			if (throw_charge(self)) {
+				note_shot(self, "charge thrown");
+			}
+		} else if (lfx_session_fire(self)) {
 			note_shot(self, "hostile hit");
 		} else if (lfx_session_hitscan(self, NULL)) {
 			note_shot(self, "hit");
@@ -5180,13 +5280,13 @@ lfx_session_tick(
 	if (!self->dead && self->level != NULL) {
 		gfloat dealt;
 
-		if (lfx_level_step_hostiles(
+		if (lfx_level_step_combat(
 			self->level,
 			self->feet[0],
 			self->feet[1],
 			self->feet[2],
 			dt,
-			&dealt
+			&dealt, enemy_shot, self->effects
 		)) {
 			lfx_session_damage(self, dealt);
 			if (dealt > 0 && self->pain_wait <= 0) {
@@ -5269,6 +5369,9 @@ lfx_session_read_save(
 	if (world) {
 		self->difficulty = saved->difficulty;
 		self->rockets = saved->rockets;
+		self->suppressed = saved->suppressed;
+		self->n_charges = saved->n_charges;
+		memcpy(self->charges, saved->charges, sizeof(self->charges));
 		g_hash_table_unref(self->goals);
 		self->goals = g_steal_pointer(&saved->goals);
 		g_ptr_array_unref(self->inventory);

@@ -4,6 +4,7 @@ typedef enum {
 	LFX_SCROLL, LFX_SELECT, LFX_RIFLE, LFX_PISTOL, LFX_SHOTGUN,
 	LFX_RAIL, LFX_STICK, LFX_RELOAD, LFX_IMPACT, LFX_HURT,
 	LFX_PICKUP, LFX_HEAL, LFX_BLAST, LFX_STEP, LFX_STEP_ALT,
+	LFX_SILENT, LFX_ATTACH, LFX_REMOVE, LFX_THROW, LFX_DETONATE,
 	LFX_N_EFFECTS
 } LfxEffect;
 
@@ -55,7 +56,9 @@ lfx_effects_open(LfxInstall *install)
 		"HandGun_Fire01.wav", "FP_shotgun_fire_slow.wav", "Rail_Fire_01.wav",
 		"FP_riot_attack.wav", "Fp_asslt_reload.wav", "Impact_Flesh_01.wav",
 		"Player_Smpain_01.wav", "weapon_pickup.wav", "Medic_Heal.wav",
-		"explosion.wav", "Walk_Gravel_01.wav", "Walk_Gravel_02.wav"
+		"explosion.wav", "Walk_Gravel_01.wav", "Walk_Gravel_02.wav",
+		"silencer_01.wav", "fp_glock_silencer_on.wav", "fp_glock_silencer_off.wav",
+		"fp_charge_throw.wav", "fp_detonator_fire.wav"
 	};
 	g_autofree gchar *path = NULL;
 	g_autoptr(LfxVpp) pack = NULL;
@@ -82,7 +85,7 @@ lfx_effects_open(LfxInstall *install)
 		data = index < 0 ? NULL : lfx_vpp_get_member(pack, index, &size);
 		sound = data && size ? grl_sound_new_from_memory(".wav", data, size, NULL) : NULL;
 		if (sound) {
-			grl_sound_set_volume(sound, i >= LFX_STEP ? 0.18f : 0.55f);
+			grl_sound_set_volume(sound, i == LFX_STEP || i == LFX_STEP_ALT ? 0.18f : 0.55f);
 		} else {
 			g_printerr("Missing or invalid effect: %s\n", names[i]);
 		}
@@ -99,4 +102,20 @@ lfx_effect_play(
 	if (bank && bank->pdata[effect]) {
 		grl_sound_play(bank->pdata[effect]);
 	}
+}
+
+/* Use the existing decoded bank even when several guards fire together. */
+static void
+enemy_shot(const gchar *weapon, gpointer bank)
+{
+	LfxEffect effect = LFX_RIFLE;
+
+	if (!g_ascii_strcasecmp(weapon, "12mm handgun")) {
+		effect = LFX_PISTOL;
+	} else if (!g_ascii_strcasecmp(weapon, "Shotgun")) {
+		effect = LFX_SHOTGUN;
+	} else if (!g_ascii_strcasecmp(weapon, "rail_gun")) {
+		effect = LFX_RAIL;
+	}
+	lfx_effect_play(bank, effect);
 }

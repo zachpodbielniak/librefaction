@@ -364,17 +364,8 @@ scene_command(LfxLevel *self, LfxEvent *event, gint32 uid, const gfloat *feet)
 			lfx_level_damage_hostile(self, i, actor->life);
 		} else if (!g_ascii_strcasecmp(kind, "Play_Animation")) {
 			scene_animation(self, actor, event->animation);
-		} else if (!g_ascii_strcasecmp(kind, "Look_At")) {
-			guint j;
-
-			for (j = 0; j < self->actors->len; j++) {
-				LfxActor *target = &g_array_index(self->actors, LfxActor, j);
-
-				if (target->uid == event->argument) {
-					actor->yaw = atan2f(target->x - actor->x, target->z - actor->z);
-					break;
-				}
-			}
+		} else if (!g_ascii_strcasecmp(kind, "Look_At") || !g_ascii_strcasecmp(kind, "Attack")) {
+			actor->look_uid = MAX(0, event->argument);
 		} else if (!g_ascii_strcasecmp(kind, "Follow_Waypoints")) {
 			actor->loop = !g_ascii_strcasecmp(event->animation, "Loop");
 			actor->ping_pong = !g_ascii_strcasecmp(event->animation, "Ping Pong");
@@ -487,6 +478,7 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 		} else if (!g_ascii_strcasecmp(kind, "Delay") || !g_ascii_strcasecmp(kind, "Goto") ||
 			!g_ascii_strcasecmp(kind, "Goto_Player") || !g_ascii_strcasecmp(kind, "Follow_Waypoints") ||
 			!g_ascii_strcasecmp(kind, "Play_Animation") || !g_ascii_strcasecmp(kind, "Look_At") ||
+			!g_ascii_strcasecmp(kind, "Attack") ||
 			!g_ascii_strcasecmp(kind, "Slay_Object") || !g_ascii_strcasecmp(kind, "UnHide") ||
 			!g_ascii_strcasecmp(kind, "Drop_Weapon") || !g_ascii_strcasecmp(kind, "Set_AI_Mode") ||
 			!g_ascii_strcasecmp(kind, "Set_Friendliness")) {

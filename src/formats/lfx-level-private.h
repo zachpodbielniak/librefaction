@@ -2,6 +2,11 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #pragma once
 
+gfloat lfx_level_draw_yaw(LfxLevel *self, guint index);
+gboolean lfx_level_step_combat(LfxLevel *self, gfloat px, gfloat py, gfloat pz,
+	gfloat dt, gfloat *damage, void (*shot)(const gchar *, gpointer), gpointer data);
+void lfx_level_draw_charge(LfxLevel *self, const gfloat *pos, const gfloat *eye);
+
 GVariant *lfx_level_checkpoint(LfxLevel *self);
 gboolean lfx_level_starts_unarmed(LfxLevel *self);
 gboolean lfx_level_actor_is_threat(LfxLevel *self, guint index);

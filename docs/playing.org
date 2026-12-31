@@ -31,7 +31,8 @@ The front menu accepts mouse hover and left click, or W/S and Enter. Escape back
 | 1 | Equip the collected rifle or first available firearm. |
 | Q | Cycle through collected weapons in reverse pickup order. |
 | R | Reload with available reserves. The shared magazine holds 42 rounds. Reloading takes 1.35 seconds and equips the primary weapon. |
-| Left click | Hold to repeat rifle fire. Hitscan with the held weapon.  A riot stick only connects inside 2.5 m.  A character loaded with the level loses life. |
+| Left click | Hold to repeat rifle fire. The riot stick reaches 2.5 m. With remote charges, throw one at 10 m/s. It sticks to the first solid surface it hits. |
+| Right click | Attach or remove the 12 mm pistol suppressor. With remote charges equipped, detonate all thrown charges, including those still in flight. Step back at least 5 m first. |
 | E or F | Use.  Opens a door the capsule is inside.  Finishes an armed exit by loading the file that volume's Load_Level names.  A volume the player has not left does not finish the map, so use in the start room stays on that file.  An armed automatic exit fires when the capsule walks into it.  The window reads this key every frame. |
 | G | Blast.  Subtracts a volume from destructible geometry.  A rocket launcher spends a rocket. |
 | V | Board a vehicle within 3 m. A failed boarding attempt leaves the player on foot. W and S drive it. A vehicle exit refuses on foot. |
@@ -49,6 +50,8 @@ The body is a capsule of radius 0.35 m and height 1.8 m against the solid triang
 The fighter HUD shows remaining hull as a percentage and rounds in the mounted gun. Hull strength comes from the placed actor. Gun capacity, damage and firing intervals use fixed values from the installed weapon table. Saving and restoring an active flight and manual dismount are still unsupported.
 
 * What you should see
+
+The miner and baton guard track each other during the opening exchange. Enemy gunfire plays at a per-shooter cadence while ranged damage remains time-based. The pistol suppressor changes the model and firing sound; visible impacts still provoke bystanders. Remote charges share the launcher ammunition pool. Up to 16 can be active at once. Saves retain their positions and velocities. Changing maps clears deployed charges.
 
 The HUD uses the base PC layout and gauge colors from =hud.tbl=, with the health and suit cluster anchored at top left, ammunition at top right and the reticle centered on the camera ray. Whole-number scaling keeps the artwork sharp. Suit repair restores armor, which absorbs half of incoming damage until depleted. This split and the gauge thresholds are approximations. Reloads, empty magazines, saves and pickups have on-screen notices. The riot stick can be swung with an empty magazine.
 

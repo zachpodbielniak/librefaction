@@ -271,6 +271,13 @@ test_placed_and_hud(void)
 				continue;
 			}
 			g_assert_true(lfx_level_clutter_facing(level, i, &fx, &fy, &fz));
+			/* The post extends 246 mm below the model origin. */
+			{
+				gfloat ground;
+
+				g_assert_true(lfx_level_raycast(level, x, y, z, 0, -1, 0, 1, NULL, &ground, NULL, NULL));
+				g_assert_cmpfloat_with_epsilon(y - ground, 0.246f, 0.002f);
+			}
 			/*
 			 * Column 0 of this lamp is about (0, 0.55, -0.84).
 			 * Identity would be (1, 0, 0).  The nearby draw turns

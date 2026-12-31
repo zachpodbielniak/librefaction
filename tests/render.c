@@ -5,6 +5,16 @@
 #include <EGL/eglext.h>
 #include <GL/gl.h>
 #include <rlgl.h>
+#include <math.h>
+
+static void
+count_shot(const gchar *weapon, gpointer data)
+{
+	guint *count = data;
+
+	g_assert_nonnull(weapon);
+	(*count)++;
+}
 
 /* Check clip resolution without opening an audio device. */
 static void
@@ -30,6 +40,7 @@ test_scene(void)
 	gfloat feet[] = { -117.57f, 0.25f, 58.08f };
 	gfloat x, y, z;
 	guint i, miner, guard, target, lines = 0;
+	guint facing = 0, shots = 0;
 
 	g_assert_nonnull(level);
 	for (miner = 0; miner < lfx_level_get_n_hostiles(level); miner++) {
@@ -58,8 +69,29 @@ test_scene(void)
 			g_assert_cmpfloat(feet[1], <, -5);
 		}
 		lfx_level_step_scripts(level, feet, FALSE, FALSE, 1.0f / 60, count_line, &lines);
-		lfx_level_step_hostiles(level, feet[0], feet[1], feet[2], 1.0f / 60, NULL);
+		/* Stand close enough to trigger incidental bystander tracking
+		 * without advancing the next scripted item trigger. */
+		if (i >= 660) {
+			lfx_level_step_combat(level, -75.54f, -8.76f, 30.94f, 1.0f / 60, NULL, count_shot, &shots);
+		} else {
+			lfx_level_step_hostiles(level, feet[0], feet[1], feet[2], 1.0f / 60, NULL);
+		}
+		if (lfx_level_event_fired(level, lfx_level_event_for_uid(level, 8647)) &&
+			!lfx_level_event_fired(level, lfx_level_event_for_uid(level, 9494)) &&
+			!lfx_level_event_fired(level, lfx_level_event_for_uid(level, 9802)) && ++facing > 120) {
+			gfloat mx, mz, heading;
+
+			lfx_level_hostile_position(level, miner, &mx, NULL, &mz);
+			lfx_level_hostile_position(level, guard, &x, &y, &z);
+			heading = atan2f(x - mx, z - mz);
+			g_assert_cmpfloat(cosf(lfx_level_draw_yaw(level, miner) - heading), >, 0.95f);
+			g_assert_cmpfloat(cosf(lfx_level_draw_yaw(level, guard) - heading), <, -0.95f);
+		}
 	}
+	g_test_message("Facing ticks %u, shots %u", facing, shots);
+	g_assert_cmpuint(facing, >, 120);
+	g_assert_cmpuint(shots, >, 0);
+	g_assert_cmpuint(shots, <, 40);
 	lfx_level_hostile_position(level, miner, &x, &y, &z);
 	g_test_message("Miner at %.2f %.2f %.2f, %u clips", x, y, z, lines);
 	g_assert_cmpfloat(z, <, 29);
@@ -211,6 +243,10 @@ test_models(void)
 	moving = capture(&coverage);
 	g_assert_cmpuint(coverage, >, 1000);
 	g_assert_cmpuint(moving, !=, idle);
+	g_assert_true(lfx_level_draw_weapon(level, "12mm handgun", "idle", 0, 0, 0, 0, 0, 0));
+	idle = capture(&coverage);
+	g_assert_true(lfx_level_draw_weapon(level, "Silenced 12mm Handgun", "idle", 0, 0, 0, 0, 0, 0));
+	g_assert_cmpuint(capture(&coverage), !=, idle);
 
 	/* Include both clip revisions and catch successful lookups that
 	 * nevertheless leave the view empty. */
