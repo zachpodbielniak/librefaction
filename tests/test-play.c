@@ -1077,6 +1077,57 @@ test_jump_clears_ledge(void)
 	g_assert_cmpfloat(fabsf(y - 0.6f), <, 0.2f);
 }
 
+/* Walking out through an unsealed edge must leave a route back.
+ * Include jumps and rates where one step exceeds the capsule radius. */
+static void
+test_open_edge(void)
+{
+	const gint rates[] = { 12, 30, 60, 144 };
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(rates); i++) {
+		g_autoptr(GByteArray) file = build_ledge(0.6f, FALSE);
+		g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, NULL);
+		g_autoptr(LfxSession) session = lfx_session_new(level);
+		gfloat y, z;
+		gint j;
+
+		g_assert_true(lfx_session_prepare(session, NULL));
+		lfx_session_set_feet(session, 3, 0.61f, 6);
+		lfx_session_set_look(session, 0, 0);
+		for (j = 0; j < 4 * rates[i]; j++) {
+			LfxMove move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
+
+			if (j == rates[i]) {
+				move |= LFX_MOVE_JUMP;
+			}
+			lfx_session_move(session, move, 1.0f / rates[i]);
+			lfx_session_get_feet(session, NULL, &y, &z);
+			g_assert_cmpfloat(y, >, 0.5f);
+			g_assert_false(lfx_session_is_dead(session));
+		}
+		g_assert_cmpfloat(z, <=, 8.01f);
+		g_assert_cmpfloat(z, >, 7);
+		for (j = 0; j < rates[i] / 2; j++) {
+			lfx_session_move(session, LFX_MOVE_BACK, 1.0f / rates[i]);
+		}
+		lfx_session_get_feet(session, NULL, &y, &z);
+		g_assert_cmpfloat(z, <, 6);
+	}
+}
+
+/* A blast can cut the wall while leaving the only floor intact. */
+static void
+test_blast_support(void)
+{
+	g_autoptr(GByteArray) file = build_room();
+	g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, NULL);
+
+	g_assert_cmpuint(lfx_level_subtract_sphere(level, 3, 0, 3, 6), >, 0);
+	g_assert_true(lfx_level_raycast(level, 2, 1, 3, 0, -1, 0, 2, NULL, NULL, NULL, NULL));
+	g_assert_true(lfx_level_raycast(level, 4, 1, 3, 0, -1, 0, 2, NULL, NULL, NULL, NULL));
+}
+
 /* The pull-up needs a reachable top and clearance for a standing body. */
 static void
 test_jump_reach(void)
@@ -1870,6 +1921,8 @@ main(
 	g_test_add_func("/play/hostile-ranged-blocked", test_hostile_ranged_blocked);
 	g_test_add_func("/play/jump-reach", test_jump_reach);
 	g_test_add_func("/play/jump-clears-ledge", test_jump_clears_ledge);
+	g_test_add_func("/play/open-edge", test_open_edge);
+	g_test_add_func("/play/blast-support", test_blast_support);
 	g_test_add_func("/play/hostile-routes-around", test_hostile_routes_around);
 	g_test_add_func("/play/frame-wires-keys", test_frame_wires_keys);
 	g_test_add_func("/play/keys-drive-frame", test_keys_drive_frame);

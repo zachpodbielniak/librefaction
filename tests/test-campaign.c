@@ -128,6 +128,34 @@ assert_playable(LfxLevel *level)
 	g_assert_true(x == x && y == y && z == z);
 }
 
+/* Two adjoining wall triangles in the mine tunnel previously vanished
+ * during portal filtering. The outside of this bend has no floor. */
+static void
+test_tunnel_wall(void)
+{
+	g_autoptr(LfxInstall) install = open_install();
+	g_autoptr(LfxLevel) level = lfx_level_load_named(install, "L1S1.rfl", NULL);
+	g_autoptr(LfxSession) session = lfx_session_new(level);
+	gfloat x, y, z, distance;
+	gint i;
+
+	g_assert_true(lfx_session_prepare(session, NULL));
+	for (i = 0; i < 5; i++) {
+		g_assert_true(lfx_level_raycast(level, -34, -4.8f + i * 0.4f, -34,
+			0.5f, 0, 0.866f, 3, NULL, NULL, NULL, &distance));
+		g_assert_cmpfloat_with_epsilon(distance, 1.85f, 0.05f);
+	}
+	lfx_session_set_feet(session, -34, -5.9f, -34);
+	lfx_session_set_look(session, G_PI / 6, 0);
+	for (i = 0; i < 180; i++) {
+		lfx_session_move(session, LFX_MOVE_FORWARD | LFX_MOVE_SPRINT, 1.0f / 60);
+		lfx_session_get_feet(session, &x, &y, &z);
+		g_assert_cmpfloat((x + 34) * 0.5f + (z + 34) * 0.866f, <, 1.85f);
+		g_assert_cmpfloat(y, >, -7);
+		g_assert_false(lfx_session_is_dead(session));
+	}
+}
+
 static void
 test_every_campaign_level(void)
 {
@@ -1117,7 +1145,9 @@ walk_to_exit(
 
 	/* Stagger jumps to clear the lip of each approach. */
 	jump_phase = 0;
-	if (route == shaft || pool) {
+	if (g_str_equal(from, "L14S2.rfl")) {
+		jump_phase = 4;
+	} else if (route == shaft || pool) {
 		jump_phase = 15;
 	} else if (g_str_equal(from, "L3S4.rfl") || g_str_equal(from, "L15S4.rfl") ||
 		g_str_equal(from, "L9S3.rfl")) {
@@ -1500,7 +1530,7 @@ walk_to_exit(
 		g_assert_true(lfx_level_trigger_armed(level, index));
 		/* Release Use after a door switch so the boundary receives
 		 * a fresh press, even when both volumes overlap. */
-		if (g_str_equal(from, "L6S3.rfl")) {
+		if (g_str_equal(from, "L6S3.rfl") || g_str_equal(from, "L5S2.rfl")) {
 			lfx_session_set_look(session, atan2f(ex - x, ez - z), 0);
 			control_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE);
 		}
@@ -1596,7 +1626,7 @@ walk_split_gate(
 ){
 	static const gfloat cave[][2] = {
 		{ -96, -5 }, { -91, 2 }, { -79, 2 }, { -74, -6 }, { -70, -6 },
-		{ -60, -6 }, { -60, 10 }, { -50, 18 }, { -50, 26 }, { -49, 31 },
+		{ -60, -6 }, { -60, 10 }, { -53, 19 }, { -50, 26 }, { -49, 31 },
 		{ -42, 36 }, { -30, 36 }, { -25, 33 }, { -16, 33 }, { -10, 40 },
 		{ -1, 42 }, { 19, 43 }, { 28, 39 }, { 34, 41 }, { 42, 37 },
 		{ 46, 32 }, { 47, 17 }, { 52, 8 }
@@ -1886,6 +1916,7 @@ main(
 	g_test_add_func("/campaign/l7s1-walked-exit", test_l7s1_walked_exit);
 	g_test_add_func("/campaign/l1s2-vehicle-drive", test_l1s2_vehicle_drive);
 	g_test_add_func("/campaign/reached", test_campaign_reached);
+	g_test_add_func("/campaign/tunnel-wall", test_tunnel_wall);
 	g_test_add_func("/campaign/mover-door-walk", test_mover_door_walk);
 	return g_test_run();
 }
@@ -2532,9 +2563,10 @@ test_campaign_reached(void)
 			{ 194, -105 }, { 201, -111 }, { 210, -113 }, { 222, -113 }, { 222, -125 }
 		};
 
-		/* Use each gate along the straight passage. */
+		/* Take the level side of the gate beside the raised divider. */
 		static const gfloat gates[][2] = {
-			{ -4, -7 }, { 17, -7 }, { 17, -68 }, { 14, -72 }, { 14, -87 }
+			{ -4, -7 }, { 17, -7 }, { 17, -62 }, { 13, -64 }, { 13, -70 },
+			{ 14, -72 }, { 14, -87 }
 		};
 
 		/* Follow the switchback down to the lower exit. */
@@ -2553,7 +2585,7 @@ test_campaign_reached(void)
 
 		/* Follow the long corridor past the overlapping door volumes. */
 		static const gfloat corridor[][2] = {
-			{ 11, -4.6 }, { 6, -4.6 }, { 4, 0 }, { 4, 27 }, { 45, 27 },
+			{ 11, -4.6 }, { 6, -4.6 }, { 4, 0 }, { 1, 3 }, { 1, 12 }, { 4, 27 }, { 45, 27 },
 			{ 50, 35 }, { 57, 40 }, { 90, 44 }, { 99, 44 }
 		};
 
@@ -2681,7 +2713,7 @@ test_campaign_reached(void)
 			{ -124, -91 }, { -118, -67 }, { -100, -49 }, { -44, -46 }, { 3, -41 },
 			{ 27, -28 }, { 31, -12 }, { 23, 6 }, { -7, 23 }, { -37, 34 },
 			{ -71, 45 }, { -89, 60 }, { -89, 78 }, { -77, 92 }, { -47, 107 },
-			{ 14, 130 }, { 37, 148 }, { 55, 171 }, { 66, 171 }, { 72, 173 },
+			{ 14, 130 }, { 37, 148 }, { 55, 171 }, { 66, 171 }, { 70, 168 }, { 75, 168 },
 			{ 78, 172 }, { 82, 168 }, { 88, 168 }, { 96, 167 }
 		};
 

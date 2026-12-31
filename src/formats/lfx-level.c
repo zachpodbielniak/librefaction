@@ -2468,102 +2468,6 @@ parse_moving_groups(
 	return TRUE;
 }
 
-/*
- * A portal is stored as its own face, and the wall behind it is a
- * solid polygon that covers the same plane.  Skipping only the portal
- * face leaves the wall sealed.  A triangle of that wall whose centre
- * lies on a portal of the same plane is the hole, and is not a solid.
- */
-static gboolean
-covered_by_portal(
-	const LfxVec3 *a,
-	const LfxVec3 *b,
-	const LfxVec3 *c,
-	const LfxVec3 *portal,
-	gint           n_portal
-){
-	gfloat abx;
-	gfloat aby;
-	gfloat abz;
-	gfloat acx;
-	gfloat acy;
-	gfloat acz;
-	gfloat nx;
-	gfloat ny;
-	gfloat nz;
-	gfloat length;
-	gfloat cx;
-	gfloat cy;
-	gfloat cz;
-	gint i;
-
-	abx = b->x - a->x;
-	aby = b->y - a->y;
-	abz = b->z - a->z;
-	acx = c->x - a->x;
-	acy = c->y - a->y;
-	acz = c->z - a->z;
-	nx = aby * acz - abz * acy;
-	ny = abz * acx - abx * acz;
-	nz = abx * acy - aby * acx;
-	length = sqrtf(nx * nx + ny * ny + nz * nz);
-	if (length < 1e-5f || n_portal < 3) {
-		return FALSE;
-	}
-	nx /= length;
-	ny /= length;
-	nz /= length;
-	cx = (a->x + b->x + c->x) / 3.0f;
-	cy = (a->y + b->y + c->y) / 3.0f;
-	cz = (a->z + b->z + c->z) / 3.0f;
-	for (i = 0; i < n_portal; i++) {
-		const LfxVec3 *p;
-		gfloat ex;
-		gfloat ey;
-		gfloat ez;
-		gfloat cross;
-		gfloat dot;
-		gint next;
-		gboolean inside;
-
-		p = &portal[i];
-		dot = (cx - p->x) * nx + (cy - p->y) * ny + (cz - p->z) * nz;
-		if (fabsf(dot) > 0.08f) {
-			continue;
-		}
-		inside = TRUE;
-		for (next = 0; next < n_portal; next++) {
-			const LfxVec3 *q;
-			gfloat edge_x;
-			gfloat edge_y;
-			gfloat edge_z;
-			gfloat to_x;
-			gfloat to_y;
-			gfloat to_z;
-
-			q = &portal[(next + 1) % n_portal];
-			edge_x = q->x - p->x;
-			edge_y = q->y - p->y;
-			edge_z = q->z - p->z;
-			to_x = cx - p->x;
-			to_y = cy - p->y;
-			to_z = cz - p->z;
-			ex = edge_y * to_z - edge_z * to_y;
-			ey = edge_z * to_x - edge_x * to_z;
-			ez = edge_x * to_y - edge_y * to_x;
-			cross = ex * nx + ey * ny + ez * nz;
-			if (cross < -1e-3f) {
-				inside = FALSE;
-				break;
-			}
-		}
-		if (inside) {
-			return TRUE;
-		}
-	}
-	return FALSE;
-}
-
 static void
 add_triangle(
 	LfxLevel       *level,
@@ -2758,89 +2662,9 @@ parse_static(
 		goto out;
 	}
 
-	/*
-	 * Two passes over the face run.  The first keeps each portal
-	 * polygon once.  The second drops a wall triangle whose centre
-	 * sits on one of those polygons, so the doorway is a hole.  The
-	 * portal face itself is not a solid either.
-	 */
+	/* Portal faces mark openings. Keep every separate solid face, even
+	 * when coplanar with a portal or adjacent to its perimeter. */
 	{
-		LfxVec3 *portal_verts;
-		gint *portal_count;
-		gint *portal_start;
-		gint portal_cursor;
-		gsize faces_at;
-		gint p;
-
-		faces_at = reader->pos;
-		portal_verts = g_new(LfxVec3, (gsize)n_faces * 16);
-		/*
-		 * portal_index_plus_2 is 2 + the portal index.  L1S1 has
-		 * more than 64 portals.  A fixed 64-slot table drops the
-		 * later openings and the walk stops on a wall that is a hole.
-		 */
-		portal_count = g_new0(gint, (gsize)n_portals + 1);
-		portal_start = g_new0(gint, (gsize)n_portals + 1);
-		portal_cursor = 0;
-		for (i = 0; i < n_faces; i++) {
-			gint32 texture;
-			gint32 surface;
-			gint32 portal_plus;
-			gint32 n_face_verts;
-			gint k;
-			gint slot;
-
-			if (!skip(reader, 16) ||
-			    !read_i32(reader, &texture) ||
-			    !read_i32(reader, &surface) ||
-			    !skip(reader, 4 + 8) ||
-			    !read_i32(reader, &portal_plus) ||
-			    !skip(reader, 2 + 2 + 4 + 4) ||
-			    !read_i32(reader, &n_face_verts) ||
-			    n_face_verts < 3 ||
-			    n_face_verts > 64) {
-				g_free(portal_verts);
-				g_free(portal_count);
-				g_free(portal_start);
-				g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "bad face in portal pass");
-				goto out;
-			}
-			/*
-			 * A portal is stored as several faces.  The small ones
-			 * are trim around the frame.  Cutting those out of the
-			 * wall deletes the floor under the doorway.  Only the
-			 * large opening (eight vertices or more) is a hole.
-			 */
-			slot = portal_plus - 2;
-			if (portal_plus > 1 && slot >= 0 && slot < n_portals && portal_count[slot] == 0 &&
-			    n_face_verts >= 8 &&
-			    portal_cursor + n_face_verts < n_faces * 16) {
-				portal_start[slot] = portal_cursor;
-				portal_count[slot] = n_face_verts;
-			} else {
-				slot = -1;
-			}
-			for (k = 0; k < n_face_verts; k++) {
-				gint32 index;
-
-				if (!read_i32(reader, &index) || index < 0 || index >= n_verts) {
-					g_free(portal_verts);
-					g_free(portal_count);
-					g_free(portal_start);
-					goto out;
-				}
-				if (slot >= 0) {
-					portal_verts[portal_cursor++] = verts[index];
-				}
-				if (!skip(reader, 8) || (surface != -1 && !skip(reader, 8))) {
-					g_free(portal_verts);
-					g_free(portal_count);
-					g_free(portal_start);
-					goto out;
-				}
-			}
-		}
-		reader->pos = faces_at;
 		lrg_mesh_data_reserve(level->mesh, (guint)n_faces * 4, (guint)n_faces * 2);
 		for (i = 0; i < n_faces; i++) {
 			gint32 texture;
@@ -2862,9 +2686,6 @@ parse_static(
 			    !read_i32(reader, &n_face_verts) ||
 			    n_face_verts < 3 ||
 			    n_face_verts > 64) {
-				g_free(portal_verts);
-				g_free(portal_count);
-				g_free(portal_start);
 				g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "bad face");
 				goto out;
 			}
@@ -2874,17 +2695,11 @@ parse_static(
 				gfloat v;
 
 				if (!read_i32(reader, &index) || index < 0 || index >= n_verts) {
-					g_free(portal_verts);
-					g_free(portal_count);
-					g_free(portal_start);
 					g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "face indexes a bad vertex");
 					goto out;
 				}
 				indices[k] = index;
 				if (!read_f32(reader, &u) || !read_f32(reader, &v)) {
-					g_free(portal_verts);
-					g_free(portal_count);
-					g_free(portal_start);
 					goto out;
 				}
 				face_uv[k * 2] = u;
@@ -2894,9 +2709,6 @@ parse_static(
 				if (surface != -1) {
 					if (!read_f32(reader, &face_lm[k * 2]) ||
 					    !read_f32(reader, &face_lm[k * 2 + 1])) {
-						g_free(portal_verts);
-						g_free(portal_count);
-						g_free(portal_start);
 						goto out;
 					}
 				}
@@ -2921,14 +2733,8 @@ parse_static(
 				}
 			}
 			for (k = 1; k < n_face_verts - 1; k++) {
-				gboolean hole;
 				LfxVec3 tri[3];
 
-				/*
-				 * A portal can lie on a floor.  Cutting that
-				 * triangle opens a hole the walk falls through.
-				 * Only a wall triangle is the doorway.
-				 */
 				tri[0] = verts[indices[0]];
 				tri[1] = verts[indices[k]];
 				tri[2] = verts[indices[k + 1]];
@@ -2950,56 +2756,11 @@ parse_static(
 					lmuv[4] = face_lm[(k + 1) * 2];
 					lmuv[5] = face_lm[(k + 1) * 2 + 1];
 					tex = (texture >= 0 && texture < n_tex) ? (gint)texture : -1;
-					if (triangle_is_floor(tri)) {
-						add_triangle(
-							level,
-							&tri[0],
-							&tri[1],
-							&tri[2],
-							tex,
-							uv,
-							surface == -1 ? -1 : (gint)surface,
-							surface == -1 ? NULL : lmuv,
-							pane
-						);
-						continue;
-					}
-					hole = FALSE;
-					for (p = 0; p < n_portals; p++) {
-						if (portal_count[p] < 3) {
-							continue;
-						}
-						if (covered_by_portal(
-							&verts[indices[0]],
-							&verts[indices[k]],
-							&verts[indices[k + 1]],
-							&portal_verts[portal_start[p]],
-							portal_count[p]
-						)) {
-							hole = TRUE;
-							break;
-						}
-					}
-					if (hole) {
-						continue;
-					}
-					add_triangle(
-						level,
-						&verts[indices[0]],
-						&verts[indices[k]],
-						&verts[indices[k + 1]],
-						tex,
-						uv,
-						surface == -1 ? -1 : (gint)surface,
-						surface == -1 ? NULL : lmuv,
-						pane
-					);
+					add_triangle(level, &tri[0], &tri[1], &tri[2], tex, uv,
+						surface, surface == -1 ? NULL : lmuv, pane);
 				}
 			}
 		}
-		g_free(portal_verts);
-		g_free(portal_count);
-		g_free(portal_start);
 	}
 
 	/*
@@ -11367,7 +11128,10 @@ lfx_level_subtract_sphere(
 				paint.tex = -1;
 				paint.lm = -1;
 			}
-			if (dx * dx + dy * dy + dz * dz <= r2) {
+			/* A blast can open a drop to a lower storey. Keep the
+			 * last floor if there is no geometry below the cut. */
+			if (dx * dx + dy * dy + dz * dz <= r2 && (!triangle_is_floor(tri) ||
+				lfx_level_raycast(self, cx, y - radius - 0.01f, cz, 0, -1, 0, 10000, NULL, NULL, NULL, NULL))) {
 				removed++;
 				continue;
 			}

@@ -1957,9 +1957,9 @@ lfx_level_mesh(LfxLevel *self);
  * @z: sphere centre Z
  * @radius: sphere radius in metres
  *
- * Removes solid triangles whose centre lies in the sphere and rebuilds
- * the collision mesh from the remaining soup.  Draw reads that same
- * soup, so the hole is the hole that is walked and shot.
+ * Removes triangles centred in the sphere, preserving floor faces
+ * with no hit beneath the cut. Rendering and collision use the same
+ * remaining triangles.
  *
  * Returns: the number of triangles removed
  */

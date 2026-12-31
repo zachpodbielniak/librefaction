@@ -204,6 +204,10 @@ struct _LfxSession {
 	gboolean                fire_latch;
 	gfloat                  vy;
 	gboolean                grounded;
+	gboolean                have_footing;
+	gfloat                  footing[3];
+	gboolean                have_previous;
+	gfloat                  previous_footing[3];
 	gboolean                climbing;
 	gboolean                step_blocked;
 	gboolean                mantle_set;
@@ -1598,6 +1602,8 @@ lfx_session_prepare(
 	lrg_character_controller_set_max_slope(self->body, MAX_SLOPE);
 	lrg_character_controller_set_world(self->body, world);
 	lfx_level_get_player_start(self->level, &start_x, &start_y, &start_z);
+	self->have_footing = FALSE;
+	self->have_previous = FALSE;
 	/*
 	 * The file stores a point just above the floor, not an eye 1.6 m
 	 * up.  Standing the capsule on that point puts the eye in the
@@ -1754,6 +1760,8 @@ lfx_session_set_feet(
 	self->feet[0] = x;
 	self->feet[1] = y;
 	self->feet[2] = z;
+	self->have_footing = FALSE;
+	self->have_previous = FALSE;
 	/*
 	 * A mounted vehicle follows a placed capsule.  Otherwise a
 	 * test that stands on a stored vehicle still drives from
@@ -1931,8 +1939,8 @@ swim(
 	return TRUE;
 }
 
-void
-lfx_session_move(
+static void
+move_capsule(
 	LfxSession *self,
 	LfxMove     move,
 	gfloat      dt
@@ -2369,6 +2377,110 @@ step_done:
 			self->vy = 0.0f;
 		}
 	}
+}
+
+/* A downward ray distinguishes a real drop from an open mesh edge.
+ * Keep the last supported position through jumps. Check it again
+ * before recovery because a moving platform may have left. */
+static gboolean
+has_support(LfxSession *self, const gfloat *feet, gfloat depth)
+{
+	return lfx_level_raycast(self->level, feet[0], feet[1] + 0.25f, feet[2],
+		0, -1, 0, depth + 0.25f, NULL, NULL, NULL, NULL);
+}
+
+static void
+remember_footing(LfxSession *self)
+{
+	if (self->grounded && has_support(self, self->feet, CAPSULE_RADIUS)) {
+		/* Keep a second point outside a typical blast radius in
+		 * case a moving slab or explosion removes the last one. */
+		if (self->have_footing && (!self->have_previous ||
+			hypotf(self->feet[0] - self->previous_footing[0],
+				self->feet[2] - self->previous_footing[2]) > 6.0f)) {
+			memcpy(self->previous_footing, self->footing, sizeof(self->footing));
+			self->have_previous = TRUE;
+		}
+		memcpy(self->footing, self->feet, sizeof(self->footing));
+		self->have_footing = TRUE;
+	}
+}
+
+static void
+check_footing(LfxSession *self)
+{
+	if (!self->have_footing || self->dead || self->climbing ||
+		self->feet[1] > self->footing[1] || self->vy > 0 ||
+		has_support(self, self->feet, 10000.0f) ||
+		lfx_level_liquid_surface(self->level, self->feet[0], self->feet[1], self->feet[2], NULL)) {
+		return;
+	}
+	if (!has_support(self, self->footing, CAPSULE_RADIUS)) {
+		if (!self->have_previous || !has_support(self, self->previous_footing, CAPSULE_RADIUS)) {
+			return;
+		}
+		memcpy(self->footing, self->previous_footing, sizeof(self->footing));
+		self->have_previous = FALSE;
+	} else {
+		gfloat dx = self->feet[0] - self->footing[0];
+		gfloat dz = self->feet[2] - self->footing[2];
+		gfloat distance = hypotf(dx, dz);
+
+		/* A running jump can descend past takeoff height while
+		 * still above a gap. Allow the rest of that arc only when
+		 * there is a lower landing within horizontal reach. */
+		if (distance > 1.1f && self->vy < 0 && !self->driving) {
+			gint i;
+
+			for (i = 1; i <= 6; i++) {
+				gfloat t = i / SPRINT_SPEED;
+				gfloat floor_y;
+
+				if (lfx_level_raycast(self->level, self->feet[0] + dx * i / distance,
+					self->feet[1], self->feet[2] + dz * i / distance, 0, -1, 0, 30,
+					NULL, &floor_y, NULL, NULL) &&
+					floor_y <= self->feet[1] + self->vy * t - 0.5f * GRAVITY * t * t + STEP_HEIGHT) {
+					return;
+				}
+			}
+		}
+
+		/* A removed partition can leave a narrow seam between
+		 * floors. Only bridge it if the far lip exists at the same
+		 * height. Horizontal travel still uses the capsule sweep. */
+		if (distance > 0.001f && distance <= 1.1f) {
+			gfloat far_side[] = {
+				self->footing[0] + dx * 1.1f / distance,
+				self->footing[1],
+				self->footing[2] + dz * 1.1f / distance
+			};
+
+			if (has_support(self, far_side, 0.1f)) {
+				self->feet[1] = self->footing[1];
+				self->vy = 0;
+				return;
+			}
+		}
+	}
+	memcpy(self->feet, self->footing, sizeof(self->feet));
+	self->grounded = TRUE;
+	self->vy = 0;
+	self->step_blocked = TRUE;
+}
+
+void
+lfx_session_move(
+	LfxSession *self,
+	LfxMove     move,
+	gfloat      dt
+){
+	g_return_if_fail(LFX_IS_SESSION(self));
+	if (!self->body || self->dead || self->in_vehicle) {
+		return;
+	}
+	remember_footing(self);
+	move_capsule(self, move, dt);
+	check_footing(self);
 }
 
 gboolean
@@ -3031,6 +3143,7 @@ parse_save(
 	self->feet[0] = x;
 	self->feet[1] = y;
 	self->feet[2] = z;
+	self->have_footing = self->have_previous = FALSE;
 	lfx_session_set_health(self, health);
 	self->ammo = ammo;
 	self->reserve = CLAMP(reserve, 0, 200);
@@ -4802,10 +4915,12 @@ lfx_session_tick(
 		motion[0] = sinf(self->yaw) * distance;
 		motion[1] = self->vy * dt;
 		motion[2] = cosf(self->yaw) * distance;
+		remember_footing(self);
 		if (lrg_character_controller_move(self->body, self->feet, motion, TRUE, &moved)) {
 			memcpy(self->feet, moved.position, sizeof(self->feet));
-			memcpy(self->vehicle, self->feet, sizeof(self->feet));
 			self->grounded = moved.grounded;
+			check_footing(self);
+			memcpy(self->vehicle, self->feet, sizeof(self->feet));
 			if (moved.grounded) {
 				self->vy = 0.0f;
 			}
