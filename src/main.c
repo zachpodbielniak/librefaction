@@ -9,9 +9,11 @@
  */
 
 #include "librefaction.h"
+#include "play/lfx-window-private.h"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static gboolean list_installs = FALSE;
 static gchar *game_path = NULL;
@@ -20,6 +22,9 @@ static gint window_width = 0;
 static gint window_height = 0;
 static gint frame_cap = 0;
 static gchar *screenshot_path = NULL;
+static gboolean no_sound;
+static gchar *control;
+static gchar *brain;
 
 static const gchar *license_text =
 	"librefaction " LFX_VERSION_STRING "\n"
@@ -66,6 +71,9 @@ static GOptionEntry entries[] = {
 		"license", 0, 0, G_OPTION_ARG_NONE, NULL,
 		"Print the AGPLv3 license notice and exit", NULL
 	},
+	{ "no-sound", 0, 0, G_OPTION_ARG_NONE, &no_sound, "Skip audio initialization", NULL },
+	{ "control", 0, 0, G_OPTION_ARG_FILENAME, &control, "Read playtest commands from file, FIFO or -", "PATH" },
+	{ "brain", 0, 0, G_OPTION_ARG_STRING, &brain, "Bounded self-play: local, jev or ollama (requires --frames)", "PROVIDER" },
 	{ NULL, 0, 0, 0, NULL, NULL, NULL }
 };
 
@@ -114,6 +122,8 @@ main(
 		"  librefaction --list-installs\n"
 		"  librefaction\n"
 		"  librefaction --level L1S1.rfl\n"
+		"  librefaction --level L1S1.rfl --no-sound --brain local --frames 240\n"
+		"  librefaction --level L1S1.rfl --no-sound --control - --screenshot frame.png\n"
 		"  librefaction --game \"$HOME/Games/Red Faction\" --width 1920 --height 1080\n"
 		"  LIBREFACTION_GAME=/path/to/Red\\ Faction librefaction --frames 3\n"
 		"\n"
@@ -163,7 +173,13 @@ main(
 	lfx_session_set_size(session, window_width, window_height);
 	lfx_session_set_frames(session, frame_cap);
 	lfx_session_set_screenshot(session, screenshot_path);
-	if (!lfx_session_run(session, &error)) {
+	if ((brain && (control || frame_cap <= 0 || (strcmp(brain, "local") &&
+		strcmp(brain, "jev") && strcmp(brain, "ollama")))) ||
+		((brain || control) && !level && !g_getenv("LIBREFACTION_START"))) {
+		g_printerr("Use --level NAME or LIBREFACTION_START=medium with either --control PATH or --brain PROVIDER --frames N\n");
+		return 2;
+	}
+	if (!lfx_window_run(session, no_sound, control, brain, &error)) {
 		g_printerr("%s\n", error->message);
 		return 1;
 	}

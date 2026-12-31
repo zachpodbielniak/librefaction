@@ -11,6 +11,7 @@
  */
 
 #include "librefaction.h"
+#include "lfx-window-private.h"
 #include "lfx-menu-layout-private.h"
 
 #include <string.h>
@@ -1280,6 +1281,10 @@ lfx_shell_paint(
 static void
 shell_input(LfxShell *self)
 {
+	if (self->mode == LFX_SHELL_LOAD && grl_input_is_key_pressed(GRL_KEY_ESCAPE)) {
+		lfx_shell_leave_game(self);
+		return;
+	}
 	if (self->mode == LFX_SHELL_MENU || self->sub_menu) {
 		LfxMenuLayout box;
 		gint rows, x, y, i;
@@ -1412,15 +1417,19 @@ shell_input(LfxShell *self)
 		set_status(self, "campaign complete");
 		return;
 	}
-	if (grl_input_is_key_pressed(GRL_KEY_ESCAPE)) {
-		self->mode = LFX_SHELL_MENU;
-		g_clear_object(&self->session);
-		set_status(self, "Red Faction");
-		return;
-	}
 	if (self->session != NULL) {
 		lfx_session_set_install(self->session, self->install);
 	}
+}
+
+/* Only an explicit menu exit discards the running game. */
+void
+lfx_shell_leave_game(LfxShell *self)
+{
+	self->mode = LFX_SHELL_MENU;
+	self->sub_menu = FALSE;
+	g_clear_object(&self->session);
+	set_status(self, "Red Faction");
 }
 
 void

@@ -1601,6 +1601,44 @@ test_loaded_fight(void)
 	g_assert_cmpint(lfx_session_get_ammo(session), ==, ammo);
 }
 
+/* Standing short of a shutter, no movement or collision latch. The
+ * first use must clear both the ray and the controller's path. */
+static void
+test_stationary_use(void)
+{
+	g_autoptr(LfxInstallLocator) locator = lfx_install_locator_new(NULL);
+	g_autoptr(LfxInstall) install = NULL;
+	g_autoptr(LfxLevel) level = NULL;
+	g_autoptr(LfxSession) session = NULL;
+	guint i;
+	gfloat x;
+
+	lfx_install_locator_set_autodetect(locator, TRUE);
+	install = lfx_install_locator_resolve(locator, NULL);
+	if (!install) {
+		g_test_skip("no Red Faction install");
+		return;
+	}
+	level = lfx_level_load_named(install, "L1S2.rfl", NULL);
+	session = lfx_session_new(level);
+	g_assert_true(lfx_session_prepare(session, NULL));
+	lfx_session_set_feet(session, 54.1f, -1.99f, 49);
+	g_assert_false(lfx_level_trigger_at(level, 54.1f, -1.09f, 49, FALSE, &i));
+	g_assert_true(lfx_level_door_in_front(level, 54.1f, -0.79f, 49, 1, 0, 0, &i));
+	lfx_session_set_look(session, -G_PI_2, 0);
+	lfx_session_tick(session, 0, FALSE, TRUE, FALSE, FALSE, 1.0f / 60);
+	g_assert_false(lfx_level_door_is_open(level, i));
+	lfx_session_set_look(session, G_PI_2, 0);
+	lfx_session_tick(session, 0, FALSE, TRUE, FALSE, FALSE, 1.0f / 60);
+	g_assert_true(lfx_level_door_is_open(level, i));
+	g_assert_false(lfx_level_raycast(level, 54.1f, -0.79f, 49, 1, 0, 0, 4, NULL, NULL, NULL, NULL));
+	for (i = 0; i < 60; i++) {
+		lfx_session_tick(session, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+	}
+	lfx_session_get_feet(session, &x, NULL, NULL);
+	g_assert_cmpfloat(x, >, 58);
+}
+
 /* Check the installed actors and collect both parts of the opening drop. */
 static void
 test_guard_drops(void)
@@ -2081,6 +2119,7 @@ main(
 	g_test_add_func("/play/keys-drive-frame", test_keys_drive_frame);
 	g_test_add_func("/play/pickup-and-credits", test_pickup_and_credits);
 	g_test_add_func("/play/guard-drops", test_guard_drops);
+	g_test_add_func("/play/stationary-use", test_stationary_use);
 	g_test_add_func("/play/body-and-pickups", test_body_and_pickups);
 	return g_test_run();
 }

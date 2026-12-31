@@ -16,9 +16,11 @@
 
 #include "librefaction.h"
 #include "lfx-menu-layout-private.h"
+#include "lfx-window-private.h"
 #include "formats/lfx-level-private.h"
 #include "lfx-effects.inc"
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -181,6 +183,9 @@ struct _LfxSession {
 	gboolean                left_step;
 	gboolean                walking;
 	gboolean                menu_play;
+	gboolean                paused;
+	gint                    pause_row;
+	gchar                   pause_status[128];
 	gint                    rockets;
 	GPtrArray              *inventory;
 	guint                   weapon;
@@ -1329,6 +1334,8 @@ overlay_changed(LfxOverlay *overlay, LfxSession *self)
 	return TRUE;
 }
 
+#include "lfx-pause.inc"
+
 static void
 draw_view(
 	LfxOverlay   *cache,
@@ -1416,7 +1423,8 @@ draw_view(
 			 * outside the near depth range used for the hands. */
 			rlDrawRenderBatchActive();
 			glDepthRange(0.0, 0.05);
-			lfx_level_draw_weapon(self->level, self->detonator_left > 0 ? "Remote Charge Detonator" :
+			lfx_level_draw_weapon(self->level, self->detonator_left > 0 ||
+				(is_charge(self->weapon_name) && !self->rockets && self->charge_wait <= 0.15f) ? "Remote Charge Detonator" :
 				self->suppressed && !g_ascii_strcasecmp(self->weapon_name, "12mm handgun") ? "Silenced 12mm Handgun" :
 				self->weapon_name, action, seconds,
 				self->feet[0], self->feet[1] + EYE_HEIGHT, self->feet[2], self->yaw, self->pitch);
@@ -1527,6 +1535,9 @@ draw_overlay:
 		y = MAX(16, self->ran_height / 2 - 30);
 		grl_draw_text("You died", x, y, 30, hud);
 		grl_draw_text("Enter to retry    F9 to load", x, y + 40, 20, hud);
+	}
+	if (self->paused) {
+		draw_pause(self);
 	}
 	rlDrawRenderBatchActive();
 	grl_rlgl_enable_depth_test();
@@ -2630,7 +2641,10 @@ gint
 lfx_session_get_ammo(LfxSession *self)
 {
 	g_return_val_if_fail(LFX_IS_SESSION(self), 0);
-	return (self->flying || self->driving) ? self->cannon_ammo : self->ammo;
+	if (self->flying || self->driving) {
+		return self->cannon_ammo;
+	}
+	return is_charge(self->weapon_name) ? self->rockets : self->ammo;
 }
 
 const gchar *
@@ -4727,11 +4741,10 @@ apply_use(LfxSession *self)
 		look_vector(self, &dir[0], &dir[1], &dir[2]);
 		/*
 		 * A ray that hits a closed slab is the door the player
-		 * is standing against.  Both picks wait for a stall.
-		 * An open room can see a slab the walk has not reached,
-		 * and opening that slab skipped L1S1.
+		 * is standing against. A stationary use press can reach a
+		 * visible door, but cannot activate an exit from a distance.
 		 */
-		if (self->step_blocked && lfx_level_door_in_front(
+		if (lfx_level_door_in_front(
 			self->level,
 			x,
 			y + 1.2f,
@@ -4740,7 +4753,8 @@ apply_use(LfxSession *self)
 			dir[1],
 			dir[2],
 			&faced
-		)) {
+		) && (self->step_blocked || (!lfx_level_trigger_is_exit(self->level, faced)
+			&& !link_advances(self, faced) && !switch_calls_lift(self->level, faced)))) {
 			index = faced;
 			goto door_chosen;
 		}
@@ -5334,7 +5348,8 @@ lfx_session_tick(
 
 		lfx_session_get_feet(self, &sx, &sy, &sz);
 		look_vector(self, &dir[0], &dir[1], &dir[2]);
-		if (lfx_level_door_facing(
+		if (lfx_level_door_in_front(self->level, sx, sy + 1.2f, sz,
+			dir[0], dir[1], dir[2], &faced) || lfx_level_door_facing(
 			self->level,
 			sx,
 			sy + 1.2f,
@@ -5619,11 +5634,21 @@ lfx_session_present(
 	draw_view(&overlay, camera, sky, hud, self, banner != NULL ? banner : "");
 }
 
+#include "lfx-control.inc"
+
 gboolean
 lfx_session_run(
 	LfxSession *self,
 	GError    **error
 ){
+	return lfx_window_run(self, FALSE, NULL, NULL, error);
+}
+
+gboolean
+lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gchar *brain, GError **error)
+{
+	g_auto(LfxControl) ctl = { 0 };
+	gboolean controlled = control || brain;
 	g_autoptr(LrgGrlWindow) window = NULL;
 	g_auto(LfxOverlay) overlay = { 0 };
 	g_autoptr(GPtrArray) effects = NULL;
@@ -5635,6 +5660,19 @@ lfx_session_run(
 
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
 
+	if (control) {
+		ctl.input = !strcmp(control, "-") ? stdin : fopen(control, "r");
+		if (!ctl.input) {
+			g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "%s: %s", control, g_strerror(errno));
+			return FALSE;
+		}
+	} else if (brain && strcmp(brain, "local")) {
+		ctl.judge = lrg_decider_new(brain, error);
+		if (!ctl.judge) {
+			return FALSE;
+		}
+		lrg_decider_set_timeout_ms(ctl.judge, 10000);
+	}
 	/*
 	 * Wayland does not honour a later set_size.  When no size was
 	 * requested, a 1x1 window reads the monitor and is closed before
@@ -5665,7 +5703,9 @@ lfx_session_run(
 		return FALSE;
 	}
 	grl = lrg_grl_window_get_grl_window(window);
-	effects = lfx_effects_open(self->install);
+	if (!silent) {
+		effects = lfx_effects_open(self->install);
+	}
 	lrg_window_set_target_fps(LRG_WINDOW(window), 60);
 	/*
 	 * A direct --level launch has a GL context now.  Upload the
@@ -5676,10 +5716,9 @@ lfx_session_run(
 		lfx_level_upload_decoded(self->level);
 	}
 	/* Let the shell consume Escape before the window backend does. */
+	grl_input_set_exit_key(GRL_KEY_NULL);
 	if (self->level) {
 		grl_window_disable_cursor(grl);
-	} else {
-		grl_input_set_exit_key(GRL_KEY_NULL);
 	}
 
 	if (self->shell != NULL) {
@@ -5751,7 +5790,8 @@ lfx_session_run(
 				}
 			}
 		}
-	} else if (!lfx_session_prepare(self, error)) {
+	}
+	if (self->level && !lfx_session_prepare(self, error)) {
 		return FALSE;
 	}
 
@@ -5824,59 +5864,24 @@ lfx_session_run(
 		if (play == NULL) {
 			play = self;
 		}
+		if (controlled && !play->level) {
+			g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "No active playtest level");
+			return FALSE;
+		}
 		if (play->level != NULL) {
+			gboolean was_paused = play->paused;
+
 			/* The window belongs to the menu. Its active level needs
 			 * the same viewport for the HUD and completion screen. */
 			play->menu_play = play != self;
 			play->ran_width = self->ran_width;
 			play->ran_height = self->ran_height;
-			step_look(play);
-			/*
-			 * Same frame a test drives with lfx_session_frame_loaded.
-			 * Use, blast, vehicle, and save are read inside that frame.
-			 * Call it on the menu session so a loaded campaign is the
-			 * one that moves.
-			 */
-			play->effects = effects;
-			(void)lfx_session_frame_loaded(self, dt);
-			play->effects = NULL;
-		}
-		look_vector(play, &look[0], &look[1], &look[2]);
-		/*
-		 * A direct --level launch keeps the shell on the menu, so
-		 * the window session is the one that holds the level.  Its
-		 * feet stay at the origin until the first step.  Stand that
-		 * session at the player start before the shot, or the frame
-		 * is the origin room.  The look stays the stored facing.
-		 */
-		if (play->level != NULL && frame == 0) {
-			const gchar *past;
+			/* Start the observer and renderer at the same proof location. */
+			if (!frame && g_getenv("LIBREFACTION_PROOF_FEET")) {
+				gfloat px, py, pz, yaw, pitch;
+				gint n = sscanf(g_getenv("LIBREFACTION_PROOF_FEET"), "%f %f %f %f %f",
+					&px, &py, &pz, &yaw, &pitch);
 
-			if (play->body == NULL) {
-				lfx_session_prepare(play, NULL);
-			}
-			/*
-			 * The face bitmaps were decoded when the install
-			 * was bound.  Upload them before the first present
-			 * so the window is not stalling on one texture.
-			 */
-			lfx_level_upload_decoded(play->level);
-			/*
-			 * A proof launch can stand past the player start.
-			 * LIBREFACTION_PROOF_FEET is "x y z" in level metres.
-			 * The look stays the stored facing.  A normal launch
-			 * leaves the variable unset and stands at the start.
-			 */
-			past = g_getenv("LIBREFACTION_PROOF_FEET");
-			if (past != NULL && past[0] != '\0') {
-				gfloat px;
-				gfloat py;
-				gfloat pz;
-				gfloat yaw;
-				gfloat pitch;
-				gint n;
-
-				n = sscanf(past, "%f %f %f %f %f", &px, &py, &pz, &yaw, &pitch);
 				if (n >= 3) {
 					lfx_session_set_feet(play, px, py, pz);
 				}
@@ -5884,7 +5889,68 @@ lfx_session_run(
 					lfx_session_set_look(play, yaw, pitch);
 				}
 			}
-			look_vector(play, &look[0], &look[1], &look[2]);
+			if (controlled) {
+				dt = 1.0f / 60;
+				if (!ctl.remaining) {
+					const gchar *scene;
+					g_autofree gchar *state = observe_play(play, frame, &scene);
+					g_autoptr(GError) failure = NULL;
+
+					g_print("%s status=%s\n", state, play->paused ? play->pause_status : play->shot ? play->shot : "");
+					fflush(stdout);
+					if ((brain && play->dead) || !control_turn(&ctl, play, state, scene, &failure)) {
+						if (failure) {
+							g_propagate_error(error, g_steal_pointer(&failure));
+							return FALSE;
+						}
+						break;
+					}
+				}
+				ctl.remaining--;
+			}
+			if (play->credits ? IsKeyPressed(KEY_ESCAPE) : pause_input(play, ctl.first ? ctl.action : "")) {
+				if (play == self || controlled) {
+					break;
+				}
+				lfx_shell_leave_game(self->shell);
+				grl_window_enable_cursor(grl);
+				play = self;
+			}
+			if (play->level && was_paused != play->paused) {
+				if (play->paused) {
+					grl_window_enable_cursor(grl);
+				} else {
+					grl_window_disable_cursor(grl);
+					play->look_ready = FALSE;
+					play->fire_latch = TRUE;
+				}
+			}
+			/*
+			 * Same frame a test drives with lfx_session_frame_loaded.
+			 * Use, blast, vehicle, and save are read inside that frame.
+			 * Call it on the menu session so a loaded campaign is the
+			 * one that moves.
+			 */
+			if (play->level && !play->paused && !was_paused) {
+				if (controlled) {
+					control_input(play, ctl.action, ctl.first);
+				} else {
+					step_look(play);
+				}
+				play->effects = effects;
+				(void)lfx_session_frame_loaded(self, dt);
+				play->effects = NULL;
+			}
+			ctl.first = FALSE;
+		}
+		look_vector(play, &look[0], &look[1], &look[2]);
+		if (play->level != NULL && frame == 0) {
+			/*
+			 * The face bitmaps were decoded when the install
+			 * was bound.  Upload them before the first present
+			 * so the window is not stalling on one texture.
+			 */
+			lfx_level_upload_decoded(play->level);
 		}
 
 		grl_camera3d_set_position_xyz(
@@ -5906,8 +5972,8 @@ lfx_session_run(
 		 * this GL path.  The first smoke frame is drawn into an
 		 * offscreen target and that texture is exported instead.
 		 */
-		if (self->screenshot != NULL && !self->shot_written
-			&& (frame + 1 >= self->frames || (self->frames <= 1 && frame == 0))) {
+		if (self->screenshot && (controlled ? (!ctl.remaining || frame + 1 == self->frames)
+			: (!self->shot_written && frame + 1 >= self->frames))) {
 			g_autoptr(GError) shot_error = NULL;
 			guint color_tex;
 			guint depth_tex;
@@ -6116,6 +6182,12 @@ lfx_session_run(
 			}
 		}
 		frame++;
+		if (controlled && frame == self->frames && play->level) {
+			const gchar *scene;
+			g_autofree gchar *state = observe_play(play, frame, &scene);
+
+			g_print("%s\n", state);
+		}
 	}
 	return TRUE;
 }

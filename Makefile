@@ -82,11 +82,49 @@ test-window: bin $(OUTDIR)/tests/test-actors-hud
 	@mkdir -p $(OUTDIR)/screenshots
 	WINDOW_SIZE=$(WINDOW_SIZE) \
 		$(CURDIR)/tests/window/run-display.sh $(WINDOW_DISPLAY) \
-		$(CURDIR)/$(BIN) --frames 2 --width 1280 --height 720 \
+		$(CURDIR)/$(BIN) --no-sound --frames 2 --width 1280 --height 720 \
 		--screenshot $(CURDIR)/$(OUTDIR)/screenshots/l1s1.png
 	WINDOW_SIZE=$(WINDOW_SIZE) LIBREFACTION_TEST_WINDOW=1 \
 		$(CURDIR)/tests/window/run-display.sh $(WINDOW_DISPLAY) \
 		$(CURDIR)/$(OUTDIR)/tests/test-actors-hud
+
+# Four independent working directories keep saves, logs and sockets apart.
+# Each recipe is one game; make -j4 test-playtest runs the four together.
+PLAYTESTS := pause shutter charge explore
+PLAY_RUN := $(CURDIR)/tests/window/run-display.sh headless $(CURDIR)/$(BIN) \
+	--no-sound -w 640 -H 400 --screenshot frame.png
+.PHONY: test-playtest $(addprefix playtest-,$(PLAYTESTS))
+test-playtest: $(addprefix playtest-,$(PLAYTESTS))
+
+playtest-pause: bin
+	@mkdir -p $(OUTDIR)/playtest/$@
+	cd $(OUTDIR)/playtest/$@ && \
+		printf '%s\n' 'forward 15' pause down enter pause 'forward 24' pause down down enter > commands && \
+		LIBREFACTION_START=medium $(PLAY_RUN) --control commands > run.log && \
+		grep -q 'status=Game saved' run.log && grep -q 'status=loaded' run.log && \
+		test "$$(awk '/status=Game saved/ {print $$3; exit}' run.log)" = "$$(awk '/status=loaded/ {print $$3; exit}' run.log)"
+
+playtest-shutter: bin
+	@mkdir -p $(OUTDIR)/playtest/$@
+	cd $(OUTDIR)/playtest/$@ && \
+		printf '%s\n' 'use 5' 'forward 60' > commands && \
+		LIBREFACTION_PROOF_FEET='54.1 -1.99 49 1.571 0' $(PLAY_RUN) -l L1S2.rfl --control commands > run.log && \
+		grep -q 'door=1 open=0' run.log && grep -q 'feet=58.*open=1' run.log
+
+playtest-charge: bin
+	@mkdir -p $(OUTDIR)/playtest/$@
+	cd $(OUTDIR)/playtest/$@ && \
+		printf '%s\n' 'lfx-save 1' 'level L1S1.rfl' 'feet -119.19 -0.51 59.44' 'health 100' 'ammo 0' 'reserve 0' \
+		"state (1.571, 0.0, 1, 1, 0, [b'Remote Charges'], [], ([], [], [], []))" > librefaction-save.txt && \
+		printf '%s\n' load 'wait 10' 'fire 48' > commands && \
+		$(PLAY_RUN) -l L1S1.rfl --control commands > run.log && \
+		grep -q 'ammo=1 reserve=0 deployed=0' run.log && grep -q 'ammo=0 reserve=0 deployed=1' run.log
+
+playtest-explore: bin
+	@mkdir -p $(OUTDIR)/playtest/$@
+	cd $(OUTDIR)/playtest/$@ && \
+		LIBREFACTION_PROOF_FEET='54.1 -1.99 49 1.571 0' $(PLAY_RUN) -l L1S2.rfl --brain local --frames 144 > run.log && \
+		grep -q 'scene=door action=use' run.log && grep -q 'frame=144 .*open=1' run.log
 
 print-deps:
 	@echo "Fedora packages to build librefaction:"
@@ -103,6 +141,7 @@ help:
 	@echo "make DEBUG=1    debug build"
 	@echo "make tests      windowless GTest suite"
 	@echo "make test-render  installed weapon and character checks with surfaceless Mesa EGL"
+	@echo "make -j4 test-playtest  four muted games on private headless Mutter displays"
 	@echo "make test-window  window and GPU checks on private headless mutter (WINDOW_DISPLAY=headless|host|xvfb; default headless)"
 	@echo "make gir        GObject Introspection"
 	@echo "make print-deps Fedora package names"

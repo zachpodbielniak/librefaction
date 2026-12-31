@@ -11001,6 +11001,35 @@ lfx_level_draw_weapon(
 		y + axes[1]*set->offset[1] + axes[4]*set->offset[2],
 		z + axes[8]*set->offset[0] + axes[2]*set->offset[1] + axes[5]*set->offset[2],
 		1.0f, NULL, 0, 0, axes, x, y, z);
+	/* The charge clip animates only a glove. Seat the world mesh
+	 * against the palm, with its long axis parallel to the fingers'
+	 * spread. The projectile takes over as soon as the throw begins. */
+	if (pose.has_palm && set == g_hash_table_lookup(self->weapons, "remote charge")
+		&& !g_str_equal(action, "fire")) {
+		/* Renderer axis order is up, forward, right. The charge's
+		 * control panel faces the eye along the palm's local X. */
+		static const guint columns[] = { 1, 0, 2 };
+		gfloat grip[9], pos[3];
+		guint i;
+
+		mesh = lfx_level_resolve_member(self, "meshes.vpp", "rmt_explosive.v3m", &size);
+		for (i = 0; mesh && i < 3; i++) {
+			const gfloat *m = pose.palm.m[i];
+			guint j = columns[i];
+			gfloat sign = i == 1 ? -1 : 1;
+
+			pos[i] = set->offset[i] + m[3] - 0.055f*m[0] + 0.065f*m[1] - 0.068f*m[2];
+			place_point(axes, sign, 0, 0, pose.palm.m[0][j], pose.palm.m[1][j], pose.palm.m[2][j],
+				&grip[i*3], &grip[i*3+1], &grip[i*3+2]);
+		}
+		if (mesh) {
+			gfloat dx, dy, dz;
+
+			place_point(axes, 1, 0, 0, pos[0], pos[1], pos[2], &dx, &dy, &dz);
+			draw_v3m_at(self, NULL, mesh, size, x + dx, y + dy, z + dz,
+				1, NULL, 0, 0, grip, x, y, z);
+		}
+	}
 	return TRUE;
 }
 

@@ -15,6 +15,8 @@ typedef struct {
 	guint suppressor;
 	guint muzzle;
 	gboolean parked;
+	gboolean has_palm;
+	LfxTransform palm;
 	LfxTransform skin[LFX_BONE_LIMIT];
 } LfxPose;
 
@@ -181,6 +183,7 @@ pose_build(
 	pose->suppressor = G_MAXUINT;
 	pose->muzzle = G_MAXUINT;
 	pose->parked = FALSE;
+	pose->has_palm = FALSE;
 	/* Placed bodies request the final key, without wrapping to standing. */
 	tick = seconds < 0 ? (gfloat)end : start + fmodf(seconds * 4800.0f, (gfloat)(end - start));
 	for (i = 0; i < count; i++) {
@@ -238,6 +241,12 @@ pose_build(
 			return FALSE;
 		}
 		transform_chain(&pose->skin[i], &joints[i].world, &bind);
+		/* The separate explosive is positioned in palm space, before
+		 * the inverse bind transform used for weighted vertices. */
+		if (!memcmp(bones + i*56, "hand-bdbn-palm-r", sizeof("hand-bdbn-palm-r"))) {
+			pose->palm = joints[i].world;
+			pose->has_palm = TRUE;
+		}
 	}
 	pose->count = count;
 	return TRUE;

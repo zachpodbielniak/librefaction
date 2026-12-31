@@ -21,7 +21,7 @@ PROJECT_ROOT := $(realpath $(CONFIG_MK_PATH))
 
 VERSION_MAJOR := 0
 VERSION_MINOR := 1
-VERSION_MICRO := 15
+VERSION_MICRO := 16
 VERSION := $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 API_VERSION := 1
 SO_VERSION := 0
@@ -114,8 +114,12 @@ CRISPY_DIR := $(LIBREGNUM_DIR)/deps/crispy
 
 # Steam/CAD/MCP stay off.  Gameplay does not need them, and other agents
 # are landing unrelated work on libregnum master.
-LRG_MAKE_FLAGS := DEBUG=$(DEBUG) SANITIZE=$(SANITIZED) STEAM=0 CAD=0 MCP=0 \
+AI ?= 0
+LRG_MAKE_FLAGS := DEBUG=$(DEBUG) SANITIZE=$(SANITIZED) STEAM=0 CAD=0 MCP=0 AI=$(AI) \
 	BUILD_GIR=$(BUILD_GIR) BUILD_EXAMPLES=0 BUILD_TESTS=0
+ifneq ($(AI_GLIB_DIR),)
+LRG_MAKE_FLAGS += AI_GLIB_DIR=$(abspath $(AI_GLIB_DIR))
+endif
 
 # =============================================================================
 # pkg-config dependencies

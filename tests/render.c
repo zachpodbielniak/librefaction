@@ -273,7 +273,7 @@ static void
 test_models(void)
 {
 	static const gchar *weapons[] = {
-		"Remote Charge", "Riot Stick", "12mm handgun", "Shotgun",
+		"Remote Charge", "Remote Charge Detonator", "Riot Stick", "12mm handgun", "Shotgun",
 		"Sniper Rifle", "Rocket Launcher", "Machine Pistol", "Grenade",
 		"flamethrower", "riot shield", "rail_gun", "heavy_machine_gun",
 		"scope_assault_rifle", "shoulder_cannon"
@@ -325,6 +325,11 @@ test_models(void)
 		g_test_message("Drawing %s", weapons[i]);
 		g_assert_true(lfx_level_draw_weapon(level, weapons[i], "idle", 0, 0, 0, 0, 0, 0));
 		capture(&coverage);
+		if (g_str_equal(weapons[i], "Remote Charge")) {
+			/* The glove alone passed the generic weapon coverage test. */
+			g_test_message("Charge coverage %u", coverage);
+			g_assert_cmpuint(coverage, >, 25000);
+		}
 		g_assert_cmpuint(coverage, >, 5000);
 		g_assert_cmpuint(coverage, <, 240000);
 	}

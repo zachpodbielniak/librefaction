@@ -18,7 +18,7 @@ With no =--width= and =--height=, a 1x1 probe reads the current monitor and clos
 
 * Controls
 
-The front menu accepts mouse hover and left click, or W/S and Enter. Escape backs out of a submenu, releases the pointer during play and quits at the front page. Load Game reads the F5 slot (=librefaction-save.txt= in the launch directory). If the slot is missing or invalid, Escape returns to the choices. Direct level launches still exit on Escape.
+The front menu accepts mouse hover and left click, or W/S and Enter. Escape backs out of a submenu and quits at the front page. During play, Escape pauses the game and releases the pointer. Click a row or use the arrow keys and Enter. Save Game and Load Game share the F5/F9 slot (=librefaction-save.txt= in the launch directory). Saving replaces that slot and is disabled after death. A failed load leaves the current game intact. Press Escape again to resume. The last row returns to the main menu, or quits a direct level launch.
 
 | Key | Action |
 |-----+--------|
@@ -33,7 +33,7 @@ The front menu accepts mouse hover and left click, or W/S and Enter. Escape back
 | R | Reload the selected gun from its compatible reserve. Reloading takes 1.35 seconds. |
 | Left click | Hold to repeat rifle fire. The riot stick reaches 2.5 m. With remote charges, throw one at 10 m/s. It sticks to the first solid surface it hits. |
 | Right click | Attach or remove the 12 mm pistol suppressor. With remote charges equipped, detonate all thrown charges, including those still in flight. Step back at least 5 m first. |
-| E or F | Use.  Opens a door the capsule is inside.  Finishes an armed exit by loading the file that volume's Load_Level names.  A volume the player has not left does not finish the map, so use in the start room stays on that file.  An armed automatic exit fires when the capsule walks into it.  The window reads this key every frame. |
+| E or F | Use a nearby switch or open a door. Face a closed slab within 3.5 m; you can stand still. Exits and lift calls still use their own volumes. An armed automatic exit fires on entry. |
 | G | Blast.  Subtracts a volume from destructible geometry.  A rocket launcher spends a rocket. |
 | V | Board a vehicle within 3 m. A failed boarding attempt leaves the player on foot. W and S drive it. A vehicle exit refuses on foot. |
 | Jeep | Press V within 3 m to board. W and S drive along the ground. Hold primary fire for the mounted gun. Press V again to dismount. |
@@ -41,7 +41,7 @@ The front menu accepts mouse hover and left click, or W/S and Enter. Escape back
 | Enter after death | Reload the current map at the entrance used to reach it. |
 | F5 | Write the save while alive. |
 | F9 | Read the save and reload that level. |
-| Escape | Close the window from the menu.  During play, return to the menu. |
+| Escape | Pause or resume during play. Quit from the front page. |
 
 Deathmatch and Capture the Flag on the menu host that map.  Two =LfxClient= objects join the same host.  A kill scores when the shot is within 2 m of the other client.  A flag capture scores when the client has the flag and stands at the base.
 
@@ -114,5 +114,7 @@ New Game starts with empty hands, no ammunition and no explosives. Follow the mi
 Health kits and suit repairs normally add 25 points to their respective meters, up to 100. Placed pickups can specify other amounts. Full meters leave the corresponding kits available. Weapons and ammunition use the weapon pickup cue; kits and armor use the powerup cue. A sound named by the installed item overrides the default.
 
 The precision rifle, sniper rifle, heavy machine gun and rail gun use the installed single-player damage per round. The simulation still uses simplified hitscan, armor and firing behavior. The drop quantities follow the map and item tables; randomization or adjustments for rounds fired by an enemy have not been verified against the original executable.
+
+The charge glove carries the separate explosive mesh on the right palm. The projectile appears when the throw starts. After the last throw the hand holds the detonator. Right click to detonate deployed charges.
 
 F9 and Load Game restore facing, difficulty, inventory, equipped weapon, rockets, goal names and map-local lists of consumed items, kills, fired events and opened doors. New saves also keep NPC positions, health, disarmament, patrol progress, scripted animation clocks, queued commands, trigger activation and dropped items. Map indices assume the same edition of the installed data. Old saves still load with defaults for missing fields. Active vehicle state, moving platforms, damaged terrain and transient combat timers remain outside the checkpoint.

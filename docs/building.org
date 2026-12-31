@@ -19,6 +19,29 @@ Add these to the image build.  A transient =bootc usr-overlay= is only for a pac
 | Wayland mouse lock | =wayland-devel wayland-protocols-devel libxkbcommon-devel= |
 | libregnum extras | =openssl-devel sqlite-devel zlib-ng-compat-devel= |
 | =make test-window= private display | =mutter dbus-daemon= |
+| Optional libregnum decision providers | =libsoup3-devel libxml2-devel libdex-devel gstreamer1-devel gstreamer1-plugins-base-devel= |
+
+* Offscreen playtests
+
+Run =make= first, then =make -j4 test-playtest=. Four muted games run on separate private Mutter displays. Each keeps its own slot, last PNG and log in =build/release/playtest/playtest-*=. The cases save, move and reload; open a shutter from a standstill and cross it; throw the final charge; and use the local controller to explore. These tests use installed data. Never publish their screenshots or saves.
+
+The default build supports local decisions and external control. To enable Jev or Ollama use =make AI=1= with libregnum's bundled ai-glib, or =make AI=1 AI_GLIB_DIR=../ai-glib= with an already built sibling static library. Keep the same settings when rebuilding the engine. No model credentials are needed for the local tests.
+
+#+begin_src bash
+root=$PWD
+work=$(mktemp -d)
+(
+    cd "$work" || exit 1
+    printf '%s\n' 'forward 24' 'wait 1' 'use 5' pause down enter > turns
+    "$root/tests/window/run-display.sh" headless "$root/build/release/librefaction" --no-sound -w 800 -H 450 --level L1S2.rfl --control turns --screenshot last.png
+)
+#+end_src
+
+=--no-sound= skips the audio device and sound bank. Use =--level NAME= or =LIBREFACTION_START=medium= to start a game. Give each game a private working directory: control inputs can save and replace the current slot.
+
+=--control PATH= accepts a text file, FIFO or =-= for stdin. Write one action per line, optionally followed by 1–3600 ticks and then absolute yaw and pitch in radians. One tick is 1/60 second. Actions: =forward back left right jump use fire alt reload cycle save load pause up down enter wait=. Use =wait= between separate trigger presses. The process reports position, health, inventory counters, center-ray contacts, door state and pause selection at turn boundaries. With =--screenshot PATH= the same PNG is replaced after each turn. Keep the FIFO writer open to inspect the latest observation and image before sending the next command. EOF closes the game. Blocking input is intended for private displays.
+
+Alternatively use =--brain local --frames 240= for ten autonomous turns. The controller uses nearby doors, turns at obstacles and fires at visible targets. It does not plan a campaign route. =--brain jev= uses the configured =TYPESAFE_API_KEY= and sends the text observations to TypeSafe via libregnum and ai-glib; =--brain ollama= uses the configured Ollama provider. Images and save files stay local. Budget up to one request per 24 ticks; confirmed door hits bypass inference. Provider errors stop the run. The scripted 66-map campaign is a separate test.
 
 * Worktrees
 
