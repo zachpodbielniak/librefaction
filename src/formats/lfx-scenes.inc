@@ -282,17 +282,30 @@ scene_actor_hit(LfxLevel *self, LfxActor *actor)
 				cinematic = TRUE;
 			}
 			target = lfx_level_event_for_uid(self, uid);
+			if (death && event->link == actor->uid && target < 0) {
+				guint k;
+
+				/* A death monitor can drive the conveyor directly,
+				 * without an intermediate Switch event. */
+				for (k = 0; k < self->movers->len; k++) {
+					LfxMover *part = &g_array_index(self->movers, LfxMover, k);
+
+					if (part->n_keys && part->key_uids[0] == uid) {
+						movement = TRUE;
+					}
+				}
+			}
 			if (target >= 0) {
 				const gchar *kind = lfx_level_event_kind(self, target);
 
 				if (!g_ascii_strcasecmp(kind, "Goto") || !g_ascii_strcasecmp(kind, "Goto_Player") ||
-					!g_ascii_strcasecmp(kind, "Follow_Waypoints")) {
+					!g_ascii_strcasecmp(kind, "Follow_Waypoints") || !g_ascii_strcasecmp(kind, "Switch")) {
 					movement = TRUE;
 				}
 			}
 		}
 		/* Reinforcement and exit monitors have separate handling in
-		 * apply_events(). Only take ownership of movement reactions. */
+		 * apply_events(). Queue movement and switch reactions here. */
 		if (watched && (movement || cinematic)) {
 			event->pending = TRUE;
 			event->remaining = event->delay;
@@ -559,6 +572,16 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 
 				if (lfx_level_event_for_uid(self, uid) >= 0 || (self->cinema && camera_link(self, uid, 0))) {
 					queue_scene_link(self, uid);
+				} else if (!strcmp(kind, "When_Dead")) {
+					guint k;
+
+					for (k = 0; k < self->movers->len; k++) {
+						LfxMover *part = &g_array_index(self->movers, LfxMover, k);
+
+						if (part->n_keys && part->key_uids[0] == uid && !part->open) {
+							moved |= slide_mover(self, part);
+						}
+					}
 				}
 			}
 		} else if (!g_ascii_strcasecmp(kind, "Go_Undercover")) {
@@ -585,8 +608,11 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 					for (k = 0; k < self->movers->len; k++) {
 						LfxMover *part = &g_array_index(self->movers, LfxMover, k);
 
-						if (part->is_door && part->n_keys && part->key_uids[0] == uid &&
-							fabsf(part->travel_dy) < 2 && !part->open) {
+						/* Timed starts can also name a lift's departure key.
+						 * Leave rider detection to the normal physics tick. */
+						if (part->n_keys && part->key_uids[0] == uid && !part->open &&
+							((part->is_door && fabsf(part->travel_dy) < 2) ||
+							(!strcmp(kind, "Delay") && fabsf(part->travel_dy) >= 2))) {
 							moved |= slide_mover(self, part);
 						}
 					}

@@ -188,7 +188,8 @@ lfx_level_load_encounter(LfxLevel *self, const gchar *blob, GError **error)
 		LfxTrigger *trigger = &g_array_index(self->triggers, LfxTrigger, i);
 
 		if (uid == trigger->uid) {
-			trigger->enabled = enabled;
+			/* Old hangar saves predate the missing attendant fallback. */
+			trigger->enabled = enabled || (uid == 3691 && !g_strcmp0(self->file_name, "L7S2.rfl"));
 			trigger->scripted = scripted;
 		}
 	}

@@ -1062,9 +1062,8 @@ lfx_level_slide_linked(
  * @out_y: (out) (optional): feet Y after the ride
  * @out_z: (out) (optional): feet Z after the ride
  *
- * Advances a platform that use already called.  A vertical travel
- * longer than a step is ridden over several frames.  Feet standing
- * on that platform move with it.  A sideways door is unchanged.
+ * Advances a called platform to its destination in one step. Feet
+ * standing on that platform move with it. A sideways door is unchanged.
  *
  * Returns: %TRUE when the feet moved with a platform
  */

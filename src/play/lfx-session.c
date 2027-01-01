@@ -131,7 +131,7 @@ typedef struct {
 	gfloat feet[3];
 	gfloat yaw, pitch;
 	gboolean grounded;
-	gboolean flying, apc;
+	gboolean flying, apc, submarine;
 	gfloat hull, max_hull;
 	gint cannon_ammo, rockets;
 	LfxAmmo bank;
@@ -215,6 +215,8 @@ struct _LfxSession {
 	gboolean                dead;
 	gboolean                in_vehicle;
 	gboolean                flying;
+	gboolean                submarine;
+	gboolean                aircraft;
 	gboolean                driving;
 	gboolean                apc;
 	gboolean                driller;
@@ -1830,6 +1832,7 @@ remember_entry(LfxSession *self)
 	entry->pitch = self->pitch;
 	entry->grounded = self->grounded;
 	entry->flying = self->flying;
+	entry->submarine = self->flying && self->submarine;
 	entry->apc = self->driving && self->apc;
 	entry->hull = self->hull;
 	entry->max_hull = self->max_hull;
@@ -2842,7 +2845,8 @@ lfx_session_get_weapon(LfxSession *self)
 {
 	g_return_val_if_fail(LFX_IS_SESSION(self), NULL);
 	if (self->flying || self->driving) {
-		return self->driller ? "Driller" : self->apc ? "APC Minigun" : self->driving ? "Jeep Gun" : "Fighter Minigun";
+		return self->submarine ? "Submarine Cannon" : self->driller ? "Driller" :
+			self->apc ? "APC Minigun" : self->driving ? "Jeep Gun" : "Fighter Minigun";
 	}
 	return self->weapon_name != NULL ? self->weapon_name : "";
 }
@@ -2911,10 +2915,17 @@ lfx_session_damage(
 	} else if (self->difficulty == LFX_DIFFICULTY_HARD) {
 		scaled *= 1.5f;
 	}
-	/* The hull absorbs hits until the fighter is destroyed. */
+	/* Hull damage stays with the vehicle after the pilot gets out. */
 	if (self->flying || self->driving) {
 		self->hull = MAX(0.0f, self->hull - scaled);
 		self->dead = self->hull <= 0.0f;
+		if (self->level && self->ground_index != G_MAXUINT) {
+			gfloat life = lfx_level_hostile_life(self->level, self->ground_index);
+
+			if (life > self->hull) {
+				lfx_level_damage_hostile(self->level, self->ground_index, life - self->hull);
+			}
+		}
 		return;
 	}
 	/* Split damage while the suit has charge. */
@@ -2959,7 +2970,7 @@ lfx_session_fire(LfxSession *self)
 			return FALSE;
 		}
 		self->cannon_ammo--;
-		self->cannon_wait = self->apc ? 0.08f : self->driving ? 0.12f : 0.05f;
+		self->cannon_wait = self->submarine ? 0.5f : self->apc ? 0.08f : self->driving ? 0.12f : 0.05f;
 	} else {
 		if (!melee) {
 			self->ammo--;
@@ -3201,25 +3212,33 @@ mount_vehicle(
 		gfloat z;
 
 		if (lfx_level_actor_pose(self->level, i, &klass, &x, &y, &z)
+			&& lfx_level_actor_visible(self->level, i)
 			&& (g_strcmp0(klass, "Fighter01") == 0 || g_strcmp0(klass, "Jeep01") == 0
+				|| (g_strcmp0(klass, "sub") == 0 && lfx_level_submerged(self->level, x, y, z))
 				|| g_strcmp0(klass, "APC") == 0 || g_strcmp0(klass, "Driller01") == 0)
 			&& lfx_level_hostile_life(self->level, i) > 0.0f
 			&& hypotf(x - self->feet[0], z - self->feet[2]) < 3.0f
 			&& fabsf(y - self->feet[1]) < 3.0f) {
 			self->apc = g_str_equal(klass, "APC");
+			self->submarine = g_str_equal(klass, "sub");
+			self->aircraft = g_str_equal(klass, "Fighter01");
 			self->driller = g_str_equal(klass, "Driller01");
 			self->driving = self->driller || self->apc || g_str_equal(klass, "Jeep01");
 			self->flying = !self->driving;
 			if (self->driving) {
 				rebind_body(self);
-				if (self->parked && self->ground_index == i) {
-					break;
-				}
-				self->ground_index = i;
+			}
+			if (self->parked && self->ground_index == i) {
+				break;
+			}
+			self->ground_index = i;
+			if (self->submarine) {
+				/* A swimmer boards from above the submerged cockpit. */
+				lfx_session_set_feet(self, x, y, z);
 			}
 			self->max_hull = lfx_level_hostile_life(self->level, i);
 			self->hull = self->max_hull;
-			self->cannon_ammo = self->driller ? 0 : self->driving ? 999 : 900;
+			self->cannon_ammo = self->submarine ? 60 : self->driller ? 0 : self->driving ? 999 : 900;
 			self->cannon_wait = 0.1f;
 			break;
 		}
@@ -3228,6 +3247,10 @@ mount_vehicle(
 		return;
 	}
 	self->in_vehicle = TRUE;
+	self->parked = FALSE;
+	if (self->driving || self->flying) {
+		lfx_level_set_pilot(self->level, self->ground_index);
+	}
 	/*
 	 * Mount where the capsule is now.  A caller that stood the
 	 * player on a stored vehicle first is that vehicle.  Keeping
@@ -3266,6 +3289,16 @@ lfx_session_drive(
 	 * and counted as a finished exit.  A lip the low capsule
 	 * cannot cross is climbed when a raised sweep is clear.
 	 */
+	/* Project onto the surface before sweeping, so the collision test
+	 * follows the actual path even when the pilot pitches upward. */
+	if (self->submarine && !lfx_level_submerged(self->level, self->vehicle[0] + dx,
+		self->vehicle[1] + dy, self->vehicle[2] + dz)) {
+		dy = 0;
+		if (!lfx_level_submerged(self->level, self->vehicle[0] + dx,
+			self->vehicle[1], self->vehicle[2] + dz)) {
+			return;
+		}
+	}
 	motion[0] = dx;
 	motion[1] = dy;
 	motion[2] = dz;
@@ -3337,6 +3370,9 @@ lfx_session_drive(
 	self->feet[0] = self->vehicle[0];
 	self->feet[1] = self->vehicle[1];
 	self->feet[2] = self->vehicle[2];
+	if (self->flying && self->ground_index != G_MAXUINT) {
+		lfx_level_place_hostile(self->level, self->ground_index, self->feet[0], self->feet[1], self->feet[2]);
+	}
 }
 
 gboolean
@@ -3411,11 +3447,11 @@ lfx_session_save(
 	/* A vehicle can cross a load boundary without a matching local
 	 * actor. Preserve the sentinel as well as its remaining supplies. */
 	if (self->driving || self->flying || self->parked) {
-		const gchar *kind = self->flying ? "fighter" : self->apc ? "apc" :
+		const gchar *kind = self->submarine ? "sub" : self->aircraft ? "fighter" : self->apc ? "apc" :
 			self->driller ? "driller" : "jeep";
 
 		g_string_append_printf(secondary, "vehicle %s %d %u %.9g %.9g %d %.9g %.9g %.9g %.9g\n",
-			kind, !self->in_vehicle, self->flying ? G_MAXUINT : self->ground_index,
+			kind, !self->in_vehicle, self->ground_index,
 			self->hull, self->max_hull, self->cannon_ammo, self->cannon_wait,
 			self->vehicle[0], self->vehicle[1], self->vehicle[2]);
 	}
@@ -3526,8 +3562,8 @@ parse_save(
 	if (extension && (sscanf(extension, "\nvehicle %15s %d %u %f %f %d %f %f %f %f",
 		kind, &parked, &ground, &hull, &maximum, &rounds, &cooldown,
 		position, position + 1, position + 2) != 10 ||
-		(strcmp(kind, "apc") && strcmp(kind, "driller") && strcmp(kind, "jeep") && strcmp(kind, "fighter")) ||
-		(parked != 0 && parked != 1) || (!strcmp(kind, "fighter") && parked) ||
+		(strcmp(kind, "apc") && strcmp(kind, "driller") && strcmp(kind, "jeep") && strcmp(kind, "fighter") && strcmp(kind, "sub")) ||
+		(parked != 0 && parked != 1) ||
 		!isfinite(hull) || !isfinite(maximum) || hull <= 0 || hull > maximum || maximum > 1000000 ||
 		rounds < 0 || rounds > 1000000 || !isfinite(cooldown) || fabsf(cooldown) > 1 ||
 		!isfinite(position[0]) || !isfinite(position[1]) || !isfinite(position[2]) ||
@@ -3612,7 +3648,9 @@ parse_save(
 	self->n_charges = n_charges;
 	self->parked = parked;
 	self->in_vehicle = *kind && !parked;
-	self->flying = !strcmp(kind, "fighter");
+	self->aircraft = !strcmp(kind, "fighter");
+	self->submarine = !strcmp(kind, "sub");
+	self->flying = !parked && (self->aircraft || self->submarine);
 	self->apc = !strcmp(kind, "apc");
 	self->driller = !strcmp(kind, "driller");
 	self->driving = self->in_vehicle && !self->flying;
@@ -3664,7 +3702,13 @@ lfx_session_load_save(
 ){
 	g_autoptr(GVariant) world = NULL;
 
-	return parse_save(self, blob, level_name, &world, error);
+	if (!parse_save(self, blob, level_name, &world, error)) {
+		return FALSE;
+	}
+	if (self->level) {
+		lfx_level_set_pilot(self->level, self->in_vehicle ? self->ground_index : G_MAXUINT);
+	}
+	return TRUE;
 }
 
 static gboolean
@@ -3702,6 +3746,7 @@ swap_level(
 	entry_loadout(self);
 	self->in_vehicle = FALSE;
 	self->flying = FALSE;
+	self->submarine = self->aircraft = FALSE;
 	self->driving = FALSE;
 	self->apc = FALSE;
 	self->driller = FALSE;
@@ -3912,6 +3957,8 @@ retry_entry(LfxSession *self)
 	if (entry.flying || entry.apc) {
 		self->in_vehicle = TRUE;
 		self->flying = entry.flying;
+		self->submarine = entry.submarine;
+		self->aircraft = entry.flying && !entry.submarine;
 		self->driving = entry.apc;
 		self->apc = entry.apc;
 		self->ground_index = G_MAXUINT;
@@ -4945,7 +4992,7 @@ fire_exit(
 			{
 				g_autoptr(LfxLevel) named = NULL;
 				gboolean shared;
-				gboolean flying;
+				gboolean flying, submarine;
 				gboolean carry_apc;
 				gfloat feet[3];
 				gfloat yaw;
@@ -4969,6 +5016,7 @@ fire_exit(
 					continue;
 				}
 				flying = self->flying;
+				submarine = self->submarine;
 				carry_apc = self->driving && self->apc
 					&& lfx_level_trigger_needs_vehicle(self->level, index);
 				shared = self->train_event < 0 && shared_entry(self, index,
@@ -4992,6 +5040,9 @@ fire_exit(
 							memcpy(self->vehicle, feet, sizeof(feet));
 							self->in_vehicle = TRUE;
 							self->flying = TRUE;
+							self->submarine = submarine;
+							self->aircraft = !submarine;
+							self->ground_index = G_MAXUINT;
 						}
 						lfx_session_set_look(self, yaw, pitch);
 						self->grounded = FALSE;
@@ -5089,6 +5140,12 @@ apply_use(LfxSession *self)
 	 * An exit the capsule is standing in still finishes the map.
 	 * The slab pick only replaces another door.
 	 */
+	/* A nearby control takes precedence over a different visible slab. */
+	if (lfx_level_trigger_at(self->level, x, y + 0.9f, z, self->in_vehicle, &index)
+		&& lfx_level_trigger_needs_use(self->level, index)
+		&& !lfx_level_trigger_is_exit(self->level, index)) {
+		goto door_chosen;
+	}
 	if (lfx_level_trigger_at(self->level, x, y + 0.9f, z, self->in_vehicle, &index)
 		&& lfx_level_trigger_is_door(self->level, index)) {
 		gfloat dir[3];
@@ -5222,6 +5279,13 @@ apply_use(LfxSession *self)
 		return;
 	}
 door_chosen:
+	if (lfx_level_trigger_needs_use(self->level, index) &&
+		!lfx_level_trigger_is_exit(self->level, index) &&
+		!link_advances(self, index) &&
+		!lfx_level_switch_available(self->level, index, self->in_vehicle)) {
+		note_shot(self, "locked");
+		return;
+	}
 	/* Store switch objectives across loads. A Goal_Check links the
 	 * key of the shutter it controls on the return trip. */
 	{
@@ -5269,6 +5333,10 @@ door_chosen:
 	 * it links.  L1S3's elevator call is that switch.  Opening only
 	 * door-flagged volumes left the platform at the top of the shaft.
 	 */
+	if (lfx_level_trigger_needs_use(self->level, index) && switch_calls_lift(self->level, index)
+		&& lfx_level_open_companion_doors(self->level, index, self->in_vehicle)) {
+		rebind_body(self);
+	}
 	if (!lfx_level_trigger_is_exit(self->level, index)
 		&& (!lfx_level_trigger_is_door(self->level, index) || switch_calls_lift(self->level, index))) {
 		gfloat rise;
@@ -5542,16 +5610,24 @@ lfx_session_tick(
 			return;
 		}
 	}
-	if (vehicle && self->parked && self->apc && !self->in_vehicle
+	if (vehicle && self->parked && !self->in_vehicle
+		&& (self->ground_index == G_MAXUINT || (lfx_level_actor_visible(self->level, self->ground_index)
+			&& lfx_level_hostile_life(self->level, self->ground_index) > 0))
 		&& hypotf(self->feet[0] - self->vehicle[0], self->feet[2] - self->vehicle[2]) < 3.0f
 		&& fabsf(self->feet[1] - self->vehicle[1]) < 3.0f) {
 		self->in_vehicle = TRUE;
-		self->driving = TRUE;
+		self->flying = self->aircraft || self->submarine;
+		self->driving = !self->flying;
+		lfx_level_set_pilot(self->level, self->ground_index);
+		memcpy(self->feet, self->vehicle, sizeof(self->feet));
 		self->parked = FALSE;
 		rebind_body(self);
-	} else if (vehicle && self->driving) {
+	} else if (vehicle && (self->driving || self->flying)) {
+		lfx_level_set_pilot(self->level, G_MAXUINT);
 		self->in_vehicle = FALSE;
 		self->driving = FALSE;
+		self->flying = FALSE;
+		self->vy = 0;
 		self->parked = TRUE;
 		rebind_body(self);
 		note_shot(self, "on foot");
@@ -5595,7 +5671,7 @@ lfx_session_tick(
 		gfloat step;
 
 		look_vector(self, &dir[0], &dir[1], &dir[2]);
-		step = 8.0f * dt;
+		step = (self->submarine ? 5.0f : 8.0f) * dt;
 		/* Pitch steers a fighter. Space lifts it vertically in a shaft. */
 		if (self->flying) {
 			self->cannon_wait = MAX(0.0f, self->cannon_wait - dt);
@@ -5682,14 +5758,13 @@ lfx_session_tick(
 		gfloat oy;
 		gfloat oz;
 
-		/*
-		 * A called elevator moves a few centimetres a frame.
-		 * Feet standing on it follow.  The body still has the
-		 * old world, so it is rebound after the slab moves.
-		 */
+		/* A remote call changes collision even when the operator
+		 * stays at the switch. Rebind after empty trips as well. */
 		lfx_session_get_feet(self, &ox, &oy, &oz);
 		if (lfx_level_ride_movers(self->level, ox, oy, oz, &rx, &ry, &rz)) {
 			lfx_session_set_feet(self, rx, ry, rz);
+		}
+		if (self->body && lrg_character_controller_get_world(self->body) != lfx_level_collision(self->level, NULL)) {
 			rebind_body(self);
 		}
 	}
@@ -5776,7 +5851,8 @@ lfx_session_tick(
 			dir[2],
 			&faced
 		)) {
-			use = TRUE;
+			/* Walking into a manual door cannot press its button. */
+			use = !lfx_level_trigger_needs_use(self->level, faced);
 		}
 	}
 	if (use) {
@@ -6015,8 +6091,9 @@ lfx_session_read_save(
 		if (!lfx_level_load_encounter(loaded, blob, error)) {
 			return FALSE;
 		}
-		if (saved->ground_index != G_MAXUINT && (saved->driving || saved->parked)) {
-			const gchar *expected = saved->apc ? "APC" : saved->driller ? "Driller01" : "Jeep01";
+		if (saved->ground_index != G_MAXUINT && (saved->driving || saved->flying || saved->parked)) {
+			const gchar *expected = saved->submarine ? "sub" : saved->aircraft ? "Fighter01" :
+				saved->apc ? "APC" : saved->driller ? "Driller01" : "Jeep01";
 
 			if (saved->ground_index >= lfx_level_get_n_entities(loaded) ||
 				g_strcmp0(lfx_level_entity_class(loaded, saved->ground_index), expected)) {
@@ -6054,6 +6131,11 @@ lfx_session_read_save(
 	self->in_vehicle = saved->in_vehicle;
 	self->parked = saved->parked;
 	self->flying = saved->flying;
+	self->submarine = saved->submarine;
+	self->aircraft = saved->aircraft;
+	if (self->level) {
+		lfx_level_set_pilot(self->level, self->in_vehicle ? saved->ground_index : G_MAXUINT);
+	}
 	self->driving = saved->driving;
 	self->apc = saved->apc;
 	self->driller = saved->driller;

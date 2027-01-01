@@ -1673,14 +1673,23 @@ walk_to_exit(
 		}
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door)
 			&& lfx_level_trigger_is_door(level, door)
+			&& (lfx_level_switch_available(level, door, lfx_session_in_vehicle(session)) || door == index)
 			&& !lfx_level_door_is_open(level, door)) {
+			use = TRUE;
+		}
+		/* A sensor can be closer than the manual airlock it overlaps.
+		 * Face the closed leaves and press Use, releasing between presses. */
+		if (g_str_equal(from, "L6S2.rfl") && !fire && frames % 15 == 0 &&
+			lfx_level_door_in_front(level, x, y + 1.2f, z, sinf(yaw), 0, cosf(yaw), &door) &&
+			lfx_level_trigger_needs_use(level, door) &&
+			lfx_level_switch_available(level, door, lfx_session_in_vehicle(session))) {
 			use = TRUE;
 		}
 		if (lfx_level_train_stop(level) >= 0 && hypotf(x - ex, z - ez) < 5.0f) {
 			use = FALSE;
 		}
 		if (g_str_equal(from, "L15S4.rfl")
-			&& ((z > 64 && z < 74 && y > -4.5f && x < -159)
+			&& ((z > 65 && z < 74 && y > -4.5f && x < -159)
 				|| (z < 34 && y > 0.0f))) {
 			use = FALSE;
 		}
@@ -1842,6 +1851,11 @@ walk_to_exit(
 			if (corner == 4 && hypotf(x - 35.26f, z - 76.62f) < 2 && frames % 6 == 0) {
 				use = TRUE;
 			}
+		}
+		/* Stand in the hangar car until the departure timer fires. */
+		if (hangar && y > 0 && hypotf(x - 43.62f, z - 14.56f) < 0.7f) {
+			move = LFX_MOVE_NONE;
+			use = FALSE;
 		}
 		/* Walk off the descending lift without recalling it. */
 		if (hangar && x > 40.0f && y < -5.0f) {
@@ -2323,6 +2337,187 @@ test_tram_material(void)
 }
 
 static void
+test_vehicle_controls(void)
+{
+	static const struct {
+		const gchar *map;
+		guint actor;
+		const gchar *weapon;
+	} cases[] = {
+		{ "L1S2.rfl", 0, "Driller" },
+		{ "L7S2.rfl", 2, "Fighter Minigun" },
+		{ "L10S1.rfl", 1, "Jeep Gun" },
+		{ "L15S1.rfl", 0, "APC Minigun" },
+		{ "train02.rfl", 1, "Submarine Cannon" },
+		{ "L10S2.rfl", 3, NULL }
+	};
+	g_autoptr(LfxInstall) install = open_install();
+	guint i;
+
+	/* Isolate the boarding and save paths from navigation. Each class
+	 * also has a walked approach in training or the campaign. */
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(LfxSession) play = lfx_session_new_menu(install);
+		g_autoptr(GFileIOStream) stream = NULL;
+		g_autoptr(GFile) slot = NULL;
+		g_autofree gchar *path = NULL;
+		gfloat x, y, z, hull;
+		gint ammo;
+		guint tick;
+
+		g_test_message("Boarding %s actor %u", cases[i].map, cases[i].actor);
+		g_assert_true(lfx_session_load_level(play, install, cases[i].map, NULL));
+		lfx_level_hostile_position(lfx_session_get_level(play), cases[i].actor, &x, &y, &z);
+		lfx_session_set_feet(play, x, y, z);
+		player_frame(play, 0, FALSE, FALSE, FALSE, TRUE);
+		if (!cases[i].weapon) {
+			g_assert_false(lfx_session_in_vehicle(play));
+			continue;
+		}
+		g_assert_true(lfx_session_in_vehicle(play));
+		g_assert_cmpstr(lfx_session_get_weapon(play), ==, cases[i].weapon);
+		ammo = lfx_session_get_ammo(play);
+		for (tick = 0; tick < 12; tick++) {
+			player_frame(play, LFX_MOVE_FORWARD, TRUE, FALSE, FALSE, FALSE);
+		}
+		if (ammo) {
+			g_assert_cmpint(lfx_session_get_ammo(play), <, ammo);
+		}
+		ammo = lfx_session_get_ammo(play);
+		lfx_session_damage(play, 20);
+		hull = lfx_session_get_health(play);
+		g_assert_cmpfloat(hull, <, 100);
+		player_frame(play, 0, FALSE, FALSE, FALSE, TRUE);
+		g_assert_false(lfx_session_in_vehicle(play));
+		slot = g_file_new_tmp("lfx-parked-XXXXXX", &stream, NULL);
+		g_assert_true(g_io_stream_close(G_IO_STREAM(stream), NULL, NULL));
+		path = g_file_get_path(slot);
+		g_assert_true(lfx_session_write_save(play, path, NULL));
+		g_assert_true(lfx_session_read_save(play, path, NULL));
+		g_assert_true(g_file_delete(slot, NULL, NULL));
+		player_frame(play, 0, FALSE, FALSE, FALSE, FALSE);
+		player_frame(play, 0, FALSE, FALSE, FALSE, TRUE);
+		g_assert_true(lfx_session_in_vehicle(play));
+		g_assert_cmpstr(lfx_session_get_weapon(play), ==, cases[i].weapon);
+		g_assert_cmpint(lfx_session_get_ammo(play), ==, ammo);
+		g_assert_cmpfloat_with_epsilon(lfx_session_get_health(play), hull, 0.01f);
+		lfx_session_damage(play, 10000);
+		g_assert_true(lfx_session_is_dead(play));
+	}
+}
+
+static void
+test_switch_links(void)
+{
+	g_autoptr(LfxInstall) install = open_install();
+	g_autoptr(GPtrArray) maps = lfx_campaign_level_names(install);
+	g_autoptr(GPtrArray) training = lfx_campaign_training_names(install);
+	guint m, checked = 0;
+
+	/* Structural coverage: isolate each button on a fresh map. The
+	 * walked tests separately cover reaching and unlocking controls. */
+	for (m = 0; m < maps->len + training->len; m++) {
+		const gchar *name = m < maps->len ? maps->pdata[m] : training->pdata[m - maps->len];
+		g_autoptr(LfxLevel) map = lfx_level_load_named(install, name, NULL);
+		guint i;
+
+		for (i = 0; i < lfx_level_get_n_triggers(map); i++) {
+			g_autoptr(LfxLevel) level = NULL;
+			g_autoptr(LfxSession) play = NULL;
+			g_autoptr(GString) state = g_string_new(NULL);
+			gint j;
+
+			if (!lfx_level_trigger_needs_use(map, i) || !lfx_level_switch_available(map, i, FALSE)) {
+				continue;
+			}
+			for (j = 0; j < lfx_level_trigger_n_links(map, i); j++) {
+				gint k = lfx_level_switch_part(map, i, j);
+
+				if (k >= 0) {
+					g_autofree gchar *record = NULL;
+
+					if (!play) {
+						gfloat x, y, z;
+						guint tick;
+
+						level = lfx_level_load_named(install, name, NULL);
+						play = lfx_session_new(level);
+						g_assert_true(lfx_session_prepare(play, NULL));
+						lfx_level_trigger_position(level, i, &x, &y, &z, NULL);
+						lfx_session_set_feet(play, x, y - 0.9f, z);
+						for (tick = 0; tick < 4; tick++) {
+							lfx_session_tick(play, 0, FALSE, tick == 0, FALSE, FALSE, 1.0f / 60);
+						}
+						lfx_level_save_platforms(level, state);
+					}
+					record = g_strdup_printf("platform %d ", k);
+					if (!strstr(state->str, record)) {
+						g_error("%s switch %u did not move part %d", name, i, k);
+					}
+					checked++;
+				}
+			}
+		}
+	}
+	g_test_message("Checked %u manual mover links", checked);
+	g_assert_cmpuint(checked, ==, 256);
+}
+
+static void
+test_training_sub(void)
+{
+	g_autoptr(LfxInstall) install = open_install();
+	g_autoptr(LfxSession) menu = lfx_session_new_menu(install);
+	g_autoptr(GFileIOStream) stream = NULL;
+	g_autoptr(GFile) slot = g_file_new_tmp("lfx-sub-XXXXXX", &stream, NULL);
+	g_autofree gchar *path = g_file_get_path(slot);
+	LfxSession *play;
+	gfloat x, y, z, depth;
+	gint ammo;
+	guint tick;
+
+	/* Walk off the dock and board from the surface. */
+	g_assert_true(g_io_stream_close(G_IO_STREAM(stream), NULL, NULL));
+	g_assert_true(lfx_shell_choose_front(lfx_session_get_shell(menu), 3, NULL));
+	g_assert_true(lfx_shell_take_pending_start(lfx_session_get_shell(menu)));
+	g_assert_true(lfx_shell_select(lfx_session_get_shell(menu), 1, NULL));
+	play = lfx_shell_session(lfx_session_get_shell(menu));
+	g_assert_true(lfx_session_load_level(play, install, "train02.rfl", NULL));
+	lfx_session_set_look(play, G_PI_2, 0);
+	for (tick = 0; tick < 320; tick++) {
+		player_frame(menu, LFX_MOVE_FORWARD, FALSE, tick == 125, FALSE, FALSE);
+	}
+	player_frame(menu, 0, FALSE, FALSE, FALSE, TRUE);
+	g_assert_true(lfx_session_in_vehicle(play));
+	g_assert_cmpstr(lfx_session_get_weapon(play), ==, "Submarine Cannon");
+	lfx_session_get_feet(play, &x, &depth, &z);
+	ammo = lfx_session_get_ammo(play);
+	lfx_session_set_look(play, G_PI_2, -1.2f);
+	for (tick = 0; tick < 12; tick++) {
+		player_frame(menu, LFX_MOVE_FORWARD, TRUE, FALSE, FALSE, FALSE);
+	}
+	lfx_session_get_feet(play, &x, &y, &z);
+	g_assert_cmpfloat(y, <, depth - 0.5f);
+	g_assert_cmpint(lfx_session_get_ammo(play), <, ammo);
+	ammo = lfx_session_get_ammo(play);
+	g_assert_true(lfx_session_write_save(play, path, NULL));
+	g_assert_true(lfx_session_read_save(play, path, NULL));
+	g_assert_true(g_file_delete(slot, NULL, NULL));
+	g_assert_cmpstr(lfx_session_get_weapon(play), ==, "Submarine Cannon");
+	for (tick = 0; tick < 12; tick++) {
+		player_frame(menu, LFX_MOVE_JUMP, FALSE, FALSE, FALSE, FALSE);
+	}
+	lfx_session_get_feet(play, &x, &depth, &z);
+	g_assert_cmpfloat(depth, >, y + 0.5f);
+	player_frame(menu, 0, FALSE, FALSE, FALSE, TRUE);
+	g_assert_false(lfx_session_in_vehicle(play));
+	player_frame(menu, 0, FALSE, FALSE, FALSE, FALSE);
+	player_frame(menu, 0, FALSE, FALSE, FALSE, TRUE);
+	g_assert_true(lfx_session_in_vehicle(play));
+	g_assert_cmpint(lfx_session_get_ammo(play), ==, ammo);
+}
+
+static void
 test_training_maps(void)
 {
 	g_autoptr(LfxInstall) install = NULL;
@@ -2339,6 +2534,43 @@ test_training_maps(void)
 		level = lfx_level_load_named(install, g_ptr_array_index(names, i), &error);
 		g_assert_no_error(error);
 		assert_playable(level);
+		if (!g_ascii_strcasecmp(names->pdata[i], "train01.rfl")) {
+			g_autoptr(LfxSession) menu = lfx_session_new_menu(install);
+			LfxSession *play;
+			gfloat x, y, z;
+			guint tick;
+
+			/* Wait at spawn for the delayed car, then walk past the split doors. */
+			g_assert_true(lfx_shell_choose_front(lfx_session_get_shell(menu), 3, NULL));
+			g_assert_true(lfx_shell_take_pending_start(lfx_session_get_shell(menu)));
+			g_assert_true(lfx_shell_select(lfx_session_get_shell(menu), 1, NULL));
+			play = lfx_shell_session(lfx_session_get_shell(menu));
+			for (tick = 0; tick < 120; tick++) {
+				player_frame(menu, 0, FALSE, FALSE, FALSE, FALSE);
+			}
+			lfx_session_get_feet(play, &x, &y, &z);
+			g_assert_cmpfloat_with_epsilon(y, -8.0f, 0.2f);
+			lfx_session_set_look(play, G_PI, 0);
+			for (tick = 0; tick < 120; tick++) {
+				player_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE);
+			}
+			lfx_session_get_feet(play, &x, &y, &z);
+			g_assert_cmpfloat(z, <, -4.0f);
+			g_assert_false(lfx_session_is_dead(play));
+			/* Walk up to the next split gate. Only E should move it. */
+			for (tick = 0; tick < 310; tick++) {
+				player_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE);
+			}
+			lfx_session_get_feet(play, &x, &y, &z);
+			g_assert_cmpfloat(z, <, -25);
+			g_assert_cmpfloat(z, >, -28.2f);
+			player_frame(menu, 0, FALSE, TRUE, FALSE, FALSE);
+			for (tick = 0; tick < 60; tick++) {
+				player_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE);
+			}
+			lfx_session_get_feet(play, &x, &y, &z);
+			g_assert_cmpfloat(z, <, -30);
+		}
 	}
 }
 
@@ -2385,6 +2617,9 @@ main(
 	g_test_add_func("/campaign/loading-zones", test_loading_zones);
 	g_test_add_func("/campaign/vehicle-exit", test_vehicle_exit);
 	g_test_add_func("/campaign/training", test_training_maps);
+	g_test_add_func("/campaign/training-sub", test_training_sub);
+	g_test_add_func("/campaign/switch-links", test_switch_links);
+	g_test_add_func("/campaign/vehicle-controls", test_vehicle_controls);
 	g_test_add_func("/campaign/walked-exit", test_walked_exit);
 	g_test_add_func("/campaign/l1s1-walked-exit", test_l1s1_walked_exit);
 	g_test_add_func("/campaign/mine-boundary-save", test_mine_boundary_save);
@@ -3278,7 +3513,7 @@ test_campaign_reached(void)
 		/* Open the iris and climb the western ladder to the upper hatch. */
 		static const gfloat station_ladder[][2] = {
 			{ 0, 69 }, { 0, 60 }, { 0, 34 }, { 0, 14 }, { 0, 4 },
-			{ 0, 1.3 }, { -5, 1.3 }, { -18, 0 }, { -32, 0 }, { -34, 0 },
+			{ 0, 0 }, { -5, 0 }, { -18, 0 }, { -32, 0 }, { -34, 0 },
 			{ -31, 0 }, { -25, 0 }
 		};
 

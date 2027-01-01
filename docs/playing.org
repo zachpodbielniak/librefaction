@@ -50,7 +50,8 @@ The front menu accepts mouse hover and left click, or W/S and Enter. Escape back
 | G | Blast.  Subtracts a volume from destructible geometry.  A rocket launcher spends a rocket. |
 | V | Board a vehicle within 3 m. A failed boarding attempt leaves the player on foot. W and S drive it. A vehicle exit refuses on foot. |
 | Jeep | Press V within 3 m to board. W and S drive along the ground. Hold primary fire for the mounted gun. Press V again to dismount. |
-| Fighter | Board within 3 m of the aircraft. Hold Space to rise, use W or S with mouse pitch to climb or dive, and hold the primary fire button for the mounted gun. Use the hatch switch on ascent. |
+| Fighter | Press V within 3 m of the aircraft. Hold Space to rise, use W or S with mouse pitch to climb or dive, and hold primary fire for the mounted gun. Use the hatch switch on ascent. Press V again to leave. |
+| Submarine | Swim above the cockpit and press V. Pitch down and hold W to dive. Hold Space to rise. Primary fire operates the cannon. Press V to dismount. The hull stays inside the map's water volumes. |
 | Enter after death | Reload the current map at the entrance used to reach it. |
 | F5 | Write the save while alive. |
 | F9 | Read the save and reload that level. |
@@ -151,7 +152,13 @@ These are basic encounter behaviours. Full patrol scripts, squad tactics, weapon
 
 * Retrying a level
 
-Enter after death rebuilds the current level with fresh enemies and pickups. The retry preserves the entrance, facing, objectives from earlier levels and any fighter or APC carried through the boundary. Falling beyond the bottom of the level now counts as death. F9 remains available after death. F5 cannot overwrite a save while dead.
+Enter after death rebuilds the current level with fresh enemies and pickups. The retry preserves the entrance, facing, objectives from earlier levels and any fighter, submarine or APC carried through the boundary. Falling beyond the bottom of the level now counts as death. F9 remains available after death. F5 cannot overwrite a save while dead.
+
+** Training and vehicle checks
+
+The opening training lift starts automatically. Wait for the lower landing, walk through the proximity doors, then press E at the next split door. =/campaign/training= selects Training in the menu and checks that route without firing or moving the player by hand. =/campaign/training-sub= loads the second training map, walks from spawn into the pool, boards, dives, fires, reloads a save, surfaces and reboards. The submarine uses the existing mounted hitscan weapon with an approximate 60-round magazine, half-second firing interval and 5 m/s speed.
+
+=/campaign/vehicle-controls= isolates boarding, firing, parking, save restoration, reboarding and fatal hull damage at installed vehicle placements. It also checks that an initially hidden jeep cannot be boarded. =/campaign/switch-links= positions the player at individual enabled controls on fresh maps, presses Use once and checks the linked keyframes in the saved mover state. This isolates wiring from navigation. It does not establish that every switch can be reached or that every scripted prerequisite is implemented.
 
 New Game starts with empty hands, no ammunition and no explosives. Follow the miner and walk over the guard's dropped stick to equip it. An enemy can drop both a weapon and a separate supply item. Collecting both from the first pistol guard gives a new pistol with 16 rounds loaded and 32 spare. Additional guns of the same type feed the reserve. The pistol and machine pistol share 12mm reserves but have separate magazines. Remote charges and launcher rockets are separate. Ordinary map changes refresh health and select the primary weapon while keeping ammunition. A scripted inventory reset clears weapons and ammunition before input.
 

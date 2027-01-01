@@ -173,6 +173,7 @@ struct _LfxLevel {
 	GArray           *climbs;
 	GArray           *rooms;
 	gboolean          has_water;
+	guint             piloted_actor;
 	guint            *solid_faces;
 	gchar            *name;
 	gchar            *file_name;
@@ -3558,6 +3559,30 @@ lfx_level_load_named(
 				g_free(loaded->file_name);
 				loaded->file_name = g_strdup(name);
 				loaded->from_install = TRUE;
+				/* The training and hangar cars store forward first.
+				 * Align their side walls with the exits on both landings. */
+				if (!g_ascii_strcasecmp(name, "train01.rfl") || !g_ascii_strcasecmp(name, "L7S2.rfl")) {
+					gint key = !g_ascii_strcasecmp(name, "train01.rfl") ? 75 : 3689;
+					guint i;
+
+					for (i = 0; i < loaded->movers->len; i++) {
+						LfxMover *car = &g_array_index(loaded->movers, LfxMover, i);
+						guint axis;
+
+						if (!car->n_keys || car->key_uids[0] != key) {
+							continue;
+						}
+						for (axis = 0; axis < 3; axis++) {
+							gfloat v = car->rot[axis];
+
+							car->rot[axis] = car->rot[axis + 3];
+							car->rot[axis + 3] = v;
+						}
+						nudge_mover(loaded, car, 0);
+						rebuild_mesh_from_collision(loaded);
+						break;
+					}
+				}
 				/* Names such as "Door" or "Event" do not describe
 				 * activation. Resolve installed load links once, after
 				 * all events are known. Ignore local checkpoint markers. */
@@ -3569,6 +3594,12 @@ lfx_level_load_named(
 						LfxTrigger *t = &g_array_index(loaded->triggers, LfxTrigger, i);
 						gint j;
 
+						/* The hangar attendant is absent from the decoded
+						 * actors. Keep the car's own departure sensor live
+						 * so boarding still dispatches its authored delay. */
+						if (t->uid == 3691 && !g_ascii_strcasecmp(name, "L7S2.rfl")) {
+							t->enabled = TRUE;
+						}
 						if (t->use_key || t->actor_only) {
 							continue;
 						}
@@ -5629,7 +5660,7 @@ lfx_level_step_combat(
 		actor->flinch = MAX(0.0f, actor->flinch - dt);
 		actor->attack = MAX(0.0f, actor->attack - dt);
 		actor->shot_wait = MAX(0.0f, actor->shot_wait - dt);
-		if (actor->dead || actor->hidden || actor->life <= 0.0f
+		if (self->piloted_actor == i + 1 || actor->dead || actor->hidden || actor->life <= 0.0f
 			|| g_strcmp0(actor->klass, "APC") == 0 || g_strcmp0(actor->klass, "Driller01") == 0
 			|| g_strcmp0(actor->klass, "Jeep01") == 0 || g_strcmp0(actor->klass, "fish") == 0) {
 			continue;
@@ -5903,6 +5934,39 @@ walk:
 }
 
 /* An armed neutral can intercept a shot without being an AI threat. */
+/* Dock brushes can define dry subrooms inside the water volume.
+ * The hull still collides with their solid faces during a sweep. */
+gboolean
+lfx_level_submerged(LfxLevel *self, gfloat x, gfloat y, gfloat z)
+{
+	guint i;
+
+	for (i = 0; self->has_water && i < self->rooms->len; i++) {
+		LfxRoom *room = &g_array_index(self->rooms, LfxRoom, i);
+
+		if (x >= room->low[0] && x <= room->high[0] &&
+			z >= room->low[2] && z <= room->high[2] &&
+			y >= room->low[1] && y <= MIN(room->high[1], room->surface)) {
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* Store index plus one so a zero-initialised level has no pilot. */
+void
+lfx_level_set_pilot(LfxLevel *self, guint index)
+{
+	self->piloted_actor = index == G_MAXUINT ? 0 : index + 1;
+}
+
+/* Hidden reinforcements have positions but cannot be boarded. */
+gboolean
+lfx_level_actor_visible(LfxLevel *self, guint index)
+{
+	return index < self->actors->len && !g_array_index(self->actors, LfxActor, index).hidden;
+}
+
 gboolean
 lfx_level_actor_is_threat(LfxLevel *self, guint index)
 {
@@ -5955,7 +6019,7 @@ lfx_level_nearest_hostile(
 		actor = &g_array_index(self->actors, LfxActor, i);
 		/* Neutral security personnel remain hittable during a scene
 		 * and after disarmament. Do not turn friendly miners into targets. */
-		if (actor->dead || actor->hidden || (actor->friendliness > 0 &&
+		if (self->piloted_actor == i + 1 || actor->dead || actor->hidden || (actor->friendliness > 0 &&
 			!(actor->friendliness == 1 && actor->human && (actor->armed || actor->guard)))) {
 			continue;
 		}
@@ -6504,6 +6568,7 @@ lfx_level_add_trigger(
 	trigger.z = z;
 	trigger.radius = radius > 0.0f ? radius : 1.0f;
 	trigger.use_key = use_key;
+	trigger.enabled = TRUE;
 	trigger.in_vehicle = in_vehicle;
 	trigger.is_exit = is_exit;
 	trigger.door = door;
@@ -6614,6 +6679,21 @@ lfx_level_trigger_at(
 	}
 	if (!found) {
 		return FALSE;
+	}
+	/* A lift's call and return buttons can be stacked on the same
+	 * panel. A disabled return button must not mask the live call. */
+	if (!g_array_index(self->triggers, LfxTrigger, best).enabled) {
+		LfxTrigger *off = &g_array_index(self->triggers, LfxTrigger, best);
+
+		for (i = 0; off->use_key && i < self->triggers->len; i++) {
+			LfxTrigger *t = &g_array_index(self->triggers, LfxTrigger, i);
+
+			if (t->use_key && !t->is_exit && t->x == off->x && t->z == off->z &&
+				fabsf(t->y - off->y) < 1 && lfx_level_switch_available(self, i, in_vehicle)) {
+				best = i;
+				break;
+			}
+		}
 	}
 	if (index != NULL) {
 		*index = best;
@@ -6986,7 +7066,10 @@ inject_closed_movers(LfxLevel *level)
 			if (floor && mover->is_door && !mover->hatch && fabsf(mover->open_dy) < 2.0f) {
 				continue;
 			}
-			if (!floor && !mover->is_door) {
+			/* A vertical panel can be a flat brush rotated onto its
+			 * edge. Retain its faces so the switch has geometry to move. */
+			if (!floor && !mover->is_door &&
+				!(fabsf(mover->travel_dy) >= 2 && fabsf(mover->rot[7]) < 0.01f)) {
 				continue;
 			}
 			g_array_append_vals(level->collision, tri, 3);
@@ -7706,14 +7789,13 @@ lfx_level_ride_movers(
 		}
 		if (mover->transit.x != 0.0f || mover->transit.z != 0.0f) {
 			guint j;
+			gboolean aboard;
 
 			mover->riding = FALSE;
 			/* The boarding switch sits at the edge of the platform.
-			 * Accept the player on the apron or inside the cabin. */
-			if (hypotf(start_x - mover->origin[0], start_z - mover->origin[2]) > 3.0f
-				|| y < mover->origin[1] - 2.5f || y > mover->origin[1] + 1.0f) {
-				continue;
-			}
+			 * A remote call also moves an empty cabin. */
+			aboard = hypotf(start_x - mover->origin[0], start_z - mover->origin[2]) <= 3.0f
+				&& y >= mover->origin[1] - 2.5f && y <= mover->origin[1] + 1.0f;
 			for (j = 0; j < self->movers->len; j++) {
 				LfxMover *part;
 
@@ -7727,7 +7809,7 @@ lfx_level_ride_movers(
 				part->open = TRUE;
 				part->riding = FALSE;
 			}
-			if (!rode) {
+			if (aboard && !rode) {
 				x += mover->transit.x;
 				ny += mover->transit.y;
 				z += mover->transit.z;
@@ -7809,7 +7891,7 @@ lfx_level_ride_movers(
 		dx = x - mover->origin[0];
 		dz = z - mover->origin[2];
 		dy = y - old_y;
-		if (dx * dx + dz * dz < 16.0f && dy > -1.0f && dy < 3.0f) {
+		if (dx * dx + dz * dz < 16.0f && dy > -2.5f && dy < 3.0f) {
 			ny += sign * step;
 			rode = TRUE;
 		}
@@ -7917,6 +7999,12 @@ lfx_level_slide_linked(
 			}
 			if (dx * dx + dz * dz > 16.0f * 16.0f
 				|| dy * dy > reach * reach) {
+				/* An explicit remote switch commands the linked machine
+				 * without returning a rise for the distant operator. */
+				if (trigger->use_key && trigger->enabled && slide_mover(self, mover)) {
+					moved = TRUE;
+					self->mover_moved = TRUE;
+				}
 				continue;
 			}
 		}
@@ -8036,7 +8124,7 @@ lfx_level_open_door(
 			 * when the volume covers it on XZ.  A lift whose
 			 * travel is many metres is not that slab.
 			 */
-			if (mover != NULL && short_shutter(mover)) {
+			if (mover != NULL && (short_shutter(mover) || (trigger->use_key && trigger->enabled))) {
 				if (slide_mover(self, mover)) {
 					self->mover_moved = TRUE;
 				}
@@ -8063,6 +8151,66 @@ lfx_level_open_door(
 		}
 	}
 	return TRUE;
+}
+
+/* Resolve brush, group and keyframe links using the gameplay lookup. */
+gint
+lfx_level_switch_part(LfxLevel *self, guint index, gint nth)
+{
+	LfxTrigger *t = trigger_at_index(self, index);
+	LfxMover *part;
+
+	if (!t || nth < 0 || nth >= t->n_links) {
+		return -1;
+	}
+	part = mover_for_link(self, t->links[nth], t->x, t->y, t->z);
+	return part ? (gint)(part - (LfxMover *)self->movers->data) : -1;
+}
+
+/* Script locks and actor-only buttons also apply to a facing pick. */
+gboolean
+lfx_level_switch_available(LfxLevel *self, guint index, gboolean vehicle)
+{
+	LfxTrigger *t = trigger_at_index(self, index);
+
+	if (!t || t->actor_only || (t->in_vehicle && !vehicle)) {
+		return FALSE;
+	}
+	if (!t->enabled && t->door && vehicle) {
+		/* The mine haul gate has no enable event. Preserve its local
+		 * vehicle contact path without unlocking a remote switch. */
+		return !g_strcmp0(self->file_name, "L1S2.rfl") && t->uid == 9537;
+	}
+	return t->enabled;
+}
+
+/* Some car controls have a separate, coincident switch for the
+ * landing leaves. Never dispatch the car twice or follow an exit. */
+gboolean
+lfx_level_open_companion_doors(LfxLevel *self, guint index, gboolean vehicle)
+{
+	LfxTrigger *car = trigger_at_index(self, index);
+	gboolean moved = FALSE;
+	guint i;
+
+	for (i = 0; i < self->triggers->len; i++) {
+		LfxTrigger *t = trigger_at_index(self, i);
+		gint j;
+
+		if (i == index || !t->use_key || t->is_exit ||
+			t->x != car->x || t->y != car->y || t->z != car->z ||
+			!lfx_level_switch_available(self, i, vehicle)) {
+			continue;
+		}
+		for (j = 0; j < t->n_links; j++) {
+			LfxMover *part = mover_for_link(self, t->links[j], t->x, t->y, t->z);
+
+			if (part && part->is_door && fabsf(part->travel_dy) < 2) {
+				moved |= slide_mover(self, part);
+			}
+		}
+	}
+	return moved;
 }
 
 gboolean
@@ -8240,8 +8388,11 @@ lfx_level_open_proximity_doors(LfxLevel *self, const gfloat *feet)
 				pair = TRUE;
 			}
 		}
-		if (!t->door && pair && !exit && t->n_links == 2 && hypotf(first->open_dx, first->open_dz) <= 1) {
-			/* A generic sensor can be wired directly to two leaves. */
+		if (!t->door && pair && !exit &&
+			((t->n_links == 2 && hypotf(first->open_dx, first->open_dz) <= 1) ||
+			(t->n_links > 2 && hypotf(first->open_dx, first->open_dz) <= 1.5f &&
+			hypotf(first->origin[0] - t->x, first->origin[2] - t->z) < 3))) {
+			/* Local airlock sensors also link a timer for the inner leaves. */
 			t->door_open = lfx_level_slide_linked(self, i, NULL, NULL, NULL);
 			changed |= t->door_open;
 		} else if (t->door && pair && !exit) {
@@ -11674,7 +11825,7 @@ draw_placed(
 			LfxMotionSet *set;
 
 			actor = &g_array_index(self->actors, LfxActor, i);
-			if (actor->hidden || (actor->dead && !actor->death_pose && actor->phase >= actor->death_duration)) {
+			if (self->piloted_actor == i + 1 || actor->hidden || (actor->dead && !actor->death_pose && actor->phase >= actor->death_duration)) {
 				continue;
 			}
 			set = motion_set_find(self->characters, actor->klass);
