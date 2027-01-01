@@ -3113,8 +3113,9 @@ lfx_session_blast(LfxSession *self)
 	hole[1] = lfx_session_eye_y(self) + dir[1] * distance;
 	hole[2] = self->feet[2] + dir[2] * distance;
 	hole[3] = 2.5f;
-	g_array_append_vals(self->holes, hole, 1);
-	lfx_level_subtract_sphere(self->level, hole[0], hole[1], hole[2], hole[3]);
+	if (lfx_level_subtract_sphere(self->level, hole[0], hole[1], hole[2], hole[3])) {
+		g_array_append_vals(self->holes, hole, 1);
+	}
 	/*
 	 * The subtraction rebuilds the collision mesh.  Drop the old
 	 * controller and stand a new one on the same feet.  prepare()
@@ -3358,6 +3359,20 @@ lfx_session_save(
 			g_variant_new("(auauauau)", NULL, NULL, NULL, NULL)));
 	text = g_variant_print(state, FALSE);
 	/* Optional lines before state preserve the original variant schema. */
+	g_string_append_printf(secondary, "actions %d %.9g %.9g %.9g %.9g %.9g\n",
+		self->holstered, self->reload_wait, self->repeat_wait, self->switch_left,
+		self->charge_wait, self->detonator_left);
+	if (self->exit_delay > 0) {
+		g_string_append_printf(secondary, "transition %u %d %.9g\n",
+			self->exit_trigger, self->train_event, self->exit_delay);
+	}
+	/* Keep the order: a shallow panel can absorb the first blast. */
+	for (i = 0; i < self->holes->len; i++) {
+		const gfloat *hole = (const gfloat *)self->holes->data + 4 * i;
+
+		g_string_append_printf(secondary, "cut %.9g %.9g %.9g %.9g\n",
+			hole[0], hole[1], hole[2], hole[3]);
+	}
 	store_ammo(self);
 	for (i = 0; i < G_N_ELEMENTS(ammo_slots); i++) {
 		if (self->bank.loaded[i] || self->bank.spare[i]) {
@@ -3403,6 +3418,19 @@ lfx_session_save(
 	);
 }
 
+/* The disk reader stages the player before it opens the destination map.
+ * Resolve the trigger index and train event UID only against that map. */
+static gboolean
+valid_transition(LfxLevel *level, guint trigger, gint event, GError **error)
+{
+	if (trigger >= lfx_level_get_n_triggers(level) ||
+		(event >= 0 && lfx_level_event_for_uid(level, event) < 0)) {
+		g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Saved transition does not match level");
+		return FALSE;
+	}
+	return TRUE;
+}
+
 /* Validate the complete extension before modifying the active player. */
 static gboolean
 parse_save(
@@ -3426,6 +3454,9 @@ parse_save(
 	LfxAmmo bank = { { 0 }, { 0 } };
 	gchar kind[16] = { 0 };
 	gint parked = 0, rounds = 0;
+	gint holstered = 0, train = -1;
+	guint trigger = 0;
+	gfloat delay = 0, reload = 0, repeat = 0, switching = 0, charge = 0, detonator = 0;
 	guint ground = G_MAXUINT;
 	gfloat hull = 0, maximum = 0, cooldown = 0, position[3] = { 0 };
 
@@ -3445,6 +3476,25 @@ parse_save(
 	) < 6 || !isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(health)
 		|| ammo < 0 || ammo > 1000000) {
 		g_set_error(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "save blob is not a librefaction save");
+		return FALSE;
+	}
+	extension = strstr(blob, "\nactions ");
+	if (extension && (sscanf(extension, "\nactions %d %f %f %f %f %f",
+		&holstered, &reload, &repeat, &switching, &charge, &detonator) != 6 ||
+		(holstered != 0 && holstered != 1) ||
+		!(reload >= 0 && reload <= 1.35f && repeat >= 0 && repeat <= 0.1f &&
+		  switching >= 0 && switching <= 2.23333f && charge >= 0 && charge <= 0.75f &&
+		  detonator >= 0 && detonator <= 0.5f))) {
+		g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Invalid saved weapon timers");
+		return FALSE;
+	}
+	extension = strstr(blob, "\ntransition ");
+	if (extension && (sscanf(extension, "\ntransition %u %d %f", &trigger, &train, &delay) != 3 ||
+		train < -1 || !isfinite(delay) || delay <= 0)) {
+		g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Invalid saved transition");
+		return FALSE;
+	}
+	if (delay > 0 && self->level && !valid_transition(self->level, trigger, train, error)) {
 		return FALSE;
 	}
 	extension = strstr(blob, "\narmor ");
@@ -3557,7 +3607,17 @@ parse_save(
 	}
 	memcpy(self->charges, charges, n_charges * sizeof(LfxCharge));
 	self->suppressed = strstr(blob, "\nsuppressed 1\n") != NULL;
-	self->switch_left = self->charge_wait = self->detonator_left = 0;
+	self->holstered = holstered;
+	self->switch_left = switching;
+	self->charge_wait = charge;
+	self->detonator_left = detonator;
+	self->repeat_wait = repeat;
+	self->exit_delay = delay;
+	self->exit_trigger = trigger;
+	self->train_event = train;
+	if (delay > 0 && self->level) {
+		lfx_level_trigger_arm(self->level, trigger);
+	}
 	self->feet[0] = x;
 	self->feet[1] = y;
 	self->feet[2] = z;
@@ -3568,7 +3628,7 @@ parse_save(
 	self->bank = bank;
 	store_ammo(self);
 	self->armor = CLAMP(armor, 0, 100);
-	self->reload_wait = 0.0f;
+	self->reload_wait = reload;
 	if (level_name != NULL) {
 		*level_name = g_strdup(level);
 	}
@@ -4142,6 +4202,10 @@ lfx_session_frame_loaded(
 	if (self->shell != NULL && (g_strcmp0(play->shot, "next level") == 0
 		|| g_strcmp0(play->shot, "loaded") == 0)) {
 		lfx_shell_note_advanced(self->shell);
+		/* The shell releases the campaign when its map list ends. */
+		if (play != self && !loaded_session(self)) {
+			return NULL;
+		}
 	}
 	return play;
 }
@@ -5733,6 +5797,9 @@ lfx_session_tick(
 				lfx_level_mark_event(self->level, (guint)event_index);
 				if (lfx_level_get_hardness(self->level) < 100.0f
 					&& lfx_level_subtract_sphere(self->level, ex, ey, ez, 2.5f) > 0) {
+					gfloat hole[] = { ex, ey, ez, 2.5f };
+
+					g_array_append_vals(self->holes, hole, 1);
 					rebind_body(self);
 				}
 			}
@@ -5811,6 +5878,12 @@ lfx_session_write_save(
 
 	g_return_val_if_fail(LFX_IS_SESSION(self), FALSE);
 	g_return_val_if_fail(path != NULL, FALSE);
+	/* Never replace a usable slot with a checkpoint beyond the replay
+	 * limit enforced by restore_cuts(). */
+	if (self->holes->len > 4096) {
+		g_set_error_literal(error, LFX_ERROR, LFX_ERROR_FAILED, "Too many terrain cuts to save");
+		return FALSE;
+	}
 	name = self->level != NULL ? lfx_level_get_file_name(self->level) : "";
 	blob = lfx_session_save(self, name);
 	if (!g_file_set_contents(path, blob, -1, error)) {
@@ -5818,6 +5891,40 @@ lfx_session_write_save(
 	}
 	g_set_str(&self->save_path, path);
 	note_shot(self, "saved");
+	return TRUE;
+}
+
+/* Validate all cuts before touching collision. A disk load normally has
+ * a fresh map; an embedded caller may already have applied a prefix. */
+static gboolean
+restore_cuts(LfxLevel *level, GArray *prior, GArray *cuts, const gchar *blob, GError **error)
+{
+	const gchar *line = blob;
+	guint i;
+
+	while ((line = strstr(line, "\ncut "))) {
+		gfloat hole[4];
+
+		line += 5;
+		if (!level || cuts->len >= 4096 ||
+			sscanf(line, "%f %f %f %f", hole, hole + 1, hole + 2, hole + 3) != 4 ||
+			!(fabsf(hole[0]) <= 100000 && fabsf(hole[1]) <= 100000 && fabsf(hole[2]) <= 100000) ||
+			(hole[3] != 2.5f && hole[3] != 5.0f)) {
+			g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Invalid terrain cut");
+			return FALSE;
+		}
+		g_array_append_vals(cuts, hole, 1);
+	}
+	if (prior && prior->len && (prior->len > cuts->len ||
+		memcmp(prior->data, cuts->data, prior->len * 4 * sizeof(gfloat)))) {
+		g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Terrain rollback requires a fresh level");
+		return FALSE;
+	}
+	for (i = prior ? prior->len : 0; i < cuts->len; i++) {
+		const gfloat *hole = (const gfloat *)cuts->data + 4 * i;
+
+		lfx_level_subtract_sphere(level, hole[0], hole[1], hole[2], hole[3]);
+	}
 	return TRUE;
 }
 
@@ -5844,10 +5951,20 @@ lfx_session_read_save(
 		return FALSE;
 	}
 	install = self->campaign != NULL ? self->campaign : self->install;
+	if (saved->exit_delay > 0 && !install && (!self->level ||
+		!valid_transition(self->level, saved->exit_trigger, saved->train_event, error))) {
+		if (!self->level) {
+			g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "No level for saved transition");
+		}
+		return FALSE;
+	}
 	if (install) {
 		g_autoptr(LfxLevel) loaded = lfx_level_load_named_file(install, name, error);
 
 		if (!loaded) {
+			return FALSE;
+		}
+		if (saved->exit_delay > 0 && !valid_transition(loaded, saved->exit_trigger, saved->train_event, error)) {
 			return FALSE;
 		}
 		/* Recreate drops before applying the consumed-item indices. */
@@ -5866,10 +5983,14 @@ lfx_session_read_save(
 		if (world) {
 			lfx_level_restore_checkpoint(loaded, world);
 		}
-		if (!swap_level(self, loaded, error)) {
+		if (!restore_cuts(loaded, NULL, saved->holes, blob, error) || !swap_level(self, loaded, error)) {
 			return FALSE;
 		}
+	} else if (!restore_cuts(self->level, self->holes, saved->holes, blob, error)) {
+		return FALSE;
 	}
+	g_array_unref(self->holes);
+	self->holes = g_steal_pointer(&saved->holes);
 	if (world) {
 		self->difficulty = saved->difficulty;
 		self->rockets = saved->rockets;
@@ -5897,7 +6018,7 @@ lfx_session_read_save(
 	self->cannon_ammo = saved->cannon_ammo;
 	self->cannon_wait = saved->cannon_wait;
 	memcpy(self->vehicle, saved->vehicle, sizeof(self->vehicle));
-	if (self->driving) {
+	if (self->driving || (!install && self->holes->len)) {
 		rebind_body(self);
 	}
 	lfx_session_set_health(self, saved->health);
@@ -5905,7 +6026,18 @@ lfx_session_read_save(
 	self->ammo = saved->ammo;
 	self->reserve = saved->reserve;
 	self->bank = saved->bank;
-	self->reload_wait = 0.0f;
+	self->reload_wait = saved->reload_wait;
+	self->repeat_wait = saved->repeat_wait;
+	self->holstered = saved->holstered;
+	self->switch_left = saved->switch_left;
+	self->charge_wait = saved->charge_wait;
+	self->detonator_left = saved->detonator_left;
+	self->exit_delay = saved->exit_delay;
+	self->exit_trigger = saved->exit_trigger;
+	self->train_event = saved->train_event;
+	if (self->exit_delay > 0) {
+		lfx_level_trigger_arm(self->level, self->exit_trigger);
+	}
 	self->have_footing = self->have_previous = FALSE;
 	if (world) {
 		remember_entry(self);
@@ -6031,6 +6163,7 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 {
 	g_auto(LfxControl) ctl = { 0 };
 	gboolean controlled = control || brain;
+	gboolean audio_ready = FALSE;
 	g_autoptr(LrgInput) gamepads = NULL;
 	g_autoptr(LrgControllerMonitor) monitor = NULL;
 	guint monitored = 0;
@@ -6096,9 +6229,11 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 	if (!controlled) {
 		lfx_options_load(&self->options, options_path);
 	}
-	if (!silent) {
+	/* Movie soundtracks are independent of the optional effects pack. */
+	if (!silent && !g_getenv("LIBREFACTION_MUTE") && self->install) {
+		audio_ready = grl_audio_device_is_ready(grl_audio_device_get_default());
 		effects = lfx_effects_open(self->install);
-		if (effects) {
+		if (audio_ready) {
 			SetMasterVolume(self->options.value[LFX_VOLUME] / 100.0f);
 		}
 	}
@@ -6399,7 +6534,10 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 					step_look(play);
 				}
 				play->effects = effects;
-				(void)lfx_session_frame_loaded(self, dt);
+				if (!lfx_session_frame_loaded(self, dt)) {
+					play = self;
+					goto present;
+				}
 				play->effects = NULL;
 				if (play->level && !play->options.value[LFX_CINEMATICS] && lfx_level_camera(play->level, NULL)) {
 					step_cinema(self, play, effects, dt, TRUE);
@@ -6411,7 +6549,7 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 			ctl.first = FALSE;
 			if (play->credits && !controlled && !play->ending_shown && play->options.value[LFX_CINEMATICS]) {
 				play->ending_shown = TRUE;
-				movie_open(&movie, self->install, "end.bik", effects != NULL);
+				movie_open(&movie, self->install, "end.bik", audio_ready);
 			}
 		}
 present:
@@ -6655,7 +6793,7 @@ present:
 					lfx_level_upload_decoded(started_play->level);
 					if (!controlled && self->options.value[LFX_CINEMATICS] &&
 						lfx_shell_get_mode(self->shell) == LFX_SHELL_CAMPAIGN) {
-						movie_open(&movie, self->install, "intro.bik", effects != NULL);
+						movie_open(&movie, self->install, "intro.bik", audio_ready);
 					}
 					g_print(
 						"started %s difficulty %d\n",

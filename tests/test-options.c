@@ -64,7 +64,29 @@ test_movies(void)
 		lrg_video_player_update(player, 0.1);
 		g_assert_nonnull(lrg_video_texture_get_data(lrg_video_player_get_texture(player), &size));
 		g_assert_cmpuint(size, ==, 640 * 480 * 4);
-		g_assert_cmpuint(lrg_video_player_read_audio(player, pcm, 2048), >, 0);
+		g_assert_cmpuint(lrg_video_player_get_audio_channels(player), ==, 2);
+		g_assert_cmpuint(lrg_video_player_get_audio_sample_rate(player), ==, 44100);
+		/* Exercise partial reads and multiple refills without a mixer. */
+		{
+			guint tick, frames = 0;
+			gboolean audible = FALSE;
+
+			for (tick = 0; tick < 300; tick++) {
+				guint j, got;
+
+				lrg_video_player_update(player, 1.0 / 60);
+				got = lrg_video_player_read_audio(player, pcm, 2048);
+				frames += got;
+				for (j = 0; j < got * 2; j++) {
+					if (pcm[j]) {
+						audible = TRUE;
+					}
+				}
+			}
+			g_assert_true(audible);
+			g_assert_cmpuint(frames, >, 4 * 44100);
+			g_assert_cmpuint(frames, <, 6 * 44100);
+		}
 	}
 }
 
@@ -119,6 +141,35 @@ trigger_scene(LfxLevel *level, gint uid)
 	}
 }
 
+/* Save away from the volume with three ticks left on a delayed load.
+ * A fresh level must re-arm the trigger without restarting its timer. */
+static void
+test_pending_load(LfxInstall *install, LfxLevel *level, gint trigger)
+{
+	g_autoptr(LfxSession) session = lfx_session_new(level);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *dir = g_dir_make_tmp("lfx-exit-XXXXXX", &error);
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *blob = g_strdup_printf("lfx-save 1\nlevel L15S4.rfl\nfeet 0 0 0\n"
+		"health 100\nammo 30\ntransition %d -1 0.045\n", trigger);
+	guint i;
+
+	g_assert_no_error(error);
+	path = g_build_filename(dir, "pending.save", NULL);
+	lfx_session_set_install(session, install);
+	g_assert_true(lfx_session_load_save(session, blob, NULL, &error));
+	g_assert_true(lfx_session_write_save(session, path, &error));
+	g_assert_true(lfx_session_read_save(session, path, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(g_remove(path), ==, 0);
+	g_assert_cmpint(g_rmdir(dir), ==, 0);
+	for (i = 0; i < 3; i++) {
+		g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, "L15S4.rfl");
+		lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+	}
+	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, "L17S1.rfl");
+}
+
 /* Resolve every campaign camera table, sample a moving shot and consume
  * each timeline once. The delayed map change must keep its full timer. */
 static void
@@ -159,6 +210,7 @@ test_cameras(void)
 
 			g_assert_cmpint(lfx_level_exit_event(level, 9712, &delay), >=, 0);
 			g_assert_cmpfloat(delay, ==, 12);
+			test_pending_load(install, level, lfx_level_cinema_exit(level));
 		}
 		if (scenes[i].uid == 18248) {
 			gfloat x = pose.eye[0];

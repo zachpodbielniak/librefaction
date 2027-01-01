@@ -22,7 +22,7 @@ Tables for weapons and items, a view model, and the triggers that open the first
 
 * v0.4.0 — single player
 
-The continuous session test follows a route from New Game on Medium through 66 maps to the final console and back to the menu. See [[file:playing.org::*Campaign verification][Campaign verification]] for the input model and assertions. Collected weapons now carry across maps. Remaining work includes the final defusal puzzle, credit sequence, objective fidelity, cutscene cameras, per-weapon ammunition, full vehicle saves, submarine piloting and underwater breathing limits. Swimming currently uses neutral buoyancy.
+The continuous session test follows a route from New Game on Medium through 66 maps to the final console and back to the menu. See [[file:playing.org::*Campaign verification][Campaign verification]] for the input model and assertions. Collected weapons and magazines carry across maps. The player supports installed movies and scripted cameras, and disk saves replay terrain damage. Remaining work includes the final defusal puzzle, credit sequence, objective fidelity, cinematic choreography and effects, moving platform state, submarine piloting and underwater breathing limits. Swimming currently uses neutral buoyancy.
 
 Every campaign level in order, entities, movers, and saves.  Geomod is the hard part of this milestone: subtractive brushes, not a voxel stand-in, unless a later decision says otherwise.
 

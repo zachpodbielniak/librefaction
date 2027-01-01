@@ -158,4 +158,8 @@ The precision rifle, sniper rifle, heavy machine gun and rail gun use the instal
 
 The charge glove carries the separate explosive mesh on the right palm. The projectile appears when the throw starts. After the last throw the hand holds the detonator. Right click to detonate deployed charges.
 
-F9 and Load Game restore facing, difficulty, inventory, equipped weapon, rockets, goal names and map-local lists of consumed items, kills, fired events and opened doors. New saves also keep NPC positions, health, disarmament, patrol progress, scripted animation clocks, queued commands, trigger activation and dropped items. Map indices assume the same edition of the installed data. Old saves still load with defaults for missing fields. Active vehicle state, moving platforms, damaged terrain and transient combat timers remain outside the checkpoint.
+F9 and Load Game restore facing, difficulty, inventory, equipped weapon, rockets, goal names and map-local lists of consumed items, kills, fired events and opened doors. New saves also keep NPC positions, health, disarmament, patrol progress, scripted animation clocks, queued commands, trigger activation and dropped items. Map indices assume the same edition of the installed data. Old saves still load with defaults for missing fields.
+
+Saves preserve the holster, reload and firing delays, suppressor and charge timers, pending level changes, and the vehicle type, position, hull and cannon state for supported vehicles. F9 rebuilds terrain damage from successful blasts in order. The replay limit is 4096 cuts per map; exceeding it leaves the previous save intact. Moving platforms and the complete physics state are still outside the checkpoint.
+
+Movie soundtracks use the audio device independently of =audio.vpp=. A missing effects archive no longer mutes a movie. Both =--no-sound= and =LIBREFACTION_MUTE=1= keep playback silent.

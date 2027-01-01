@@ -441,6 +441,27 @@ test_geomod_hole(void)
 	}
 	g_assert_true(hole_in_draw);
 	g_assert_false(lfx_session_hitscan(session, &distance));
+	/* Rebuild from untouched bytes so the original collision mesh
+	 * cannot make a missing terrain checkpoint look successful. */
+	{
+		g_autoptr(LfxLevel) fresh = lfx_level_load(soft_file->data, soft_file->len, &error);
+		g_autoptr(LfxSession) restored = lfx_session_new(fresh);
+		g_autofree gchar *dir = g_dir_make_tmp("lfx-wall-XXXXXX", &error);
+		g_autofree gchar *path = g_build_filename(dir, "wall.save", NULL);
+
+		g_assert_no_error(error);
+		lfx_level_set_file_name(soft, "wall.rfl");
+		g_assert_true(lfx_session_prepare(restored, &error));
+		g_assert_true(lfx_session_write_save(session, path, &error));
+		g_assert_true(lfx_session_read_save(restored, path, &error));
+		g_assert_no_error(error);
+		g_assert_cmpuint(lfx_level_get_n_triangles(fresh), ==, (guint)after);
+		g_assert_false(lfx_session_hitscan(restored, &distance));
+		lrg_mesh_data_get_positions(lfx_level_mesh(fresh), &n_floats);
+		g_assert_cmpuint(n_floats, ==, (guint)after * 9);
+		g_assert_cmpint(remove(path), ==, 0);
+		g_assert_cmpint(remove(dir), ==, 0);
+	}
 
 	for (i = 0; i < 200; i++) {
 		lfx_session_tick(session, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE, 1.0f / 60.0f);
@@ -1953,7 +1974,26 @@ test_rifle_reload(void)
 	lfx_session_frame_loaded(session, 1.0f / 60.0f);
 	g_assert_false(lfx_session_fire(session));
 	g_assert_cmpint(lfx_session_get_ammo(session), ==, 30);
-	for (i = 0; i < 82; i++) {
+	/* A save halfway through reloading must retain the remaining wait. */
+	for (i = 0; i < 40; i++) {
+		lfx_session_frame_loaded(session, 1.0f / 60);
+	}
+	{
+		g_autofree gchar *pending = lfx_session_save(session, "room");
+
+		g_assert_true(lfx_session_load_save(session, pending, NULL, &error));
+		g_assert_false(lfx_session_fire(session));
+		g_assert_false(lfx_session_load_save(session, "lfx-save 1\nlevel room\nfeet 0 0 0\n"
+			"health 1\nammo 0\nactions 0 nan 0 0 0 0\n", NULL, &error));
+		g_assert_error(error, LFX_ERROR, LFX_ERROR_INVALID_DATA);
+		g_clear_error(&error);
+		g_assert_false(lfx_session_load_save(session, "lfx-save 1\nlevel room\nfeet 0 0 0\n"
+			"health 1\nammo 0\ntransition 99999 -1 1\n", NULL, &error));
+		g_assert_error(error, LFX_ERROR, LFX_ERROR_INVALID_DATA);
+		g_clear_error(&error);
+		g_assert_cmpint(lfx_session_get_ammo(session), ==, 30);
+	}
+	for (i = 0; i < 42; i++) {
 		lfx_session_frame_loaded(session, 1.0f / 60.0f);
 	}
 	g_assert_cmpint(lfx_session_get_ammo(session), ==, 42);
