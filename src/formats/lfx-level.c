@@ -8360,7 +8360,7 @@ lfx_level_gate_exit(LfxLevel *self, const gfloat *feet)
 	return -1;
 }
 
-/* A paired sliding gate is controlled by the full oriented volume, not
+/* A sliding gate is controlled by the full oriented volume, not
  * the nearest interaction centre. Script delivery is independent: old
  * saves can already have delivered the dialogue while both leaves are
  * still closed. Do not treat lifts or level loads as proximity gates. */
@@ -8373,7 +8373,7 @@ lfx_level_open_proximity_doors(LfxLevel *self, const gfloat *feet)
 	for (i = 0; i < self->triggers->len; i++) {
 		LfxTrigger *t = &g_array_index(self->triggers, LfxTrigger, i);
 		LfxMover *first = NULL;
-		gboolean pair = FALSE, exit = FALSE;
+		gboolean pair = FALSE, local_pair = FALSE, exit = FALSE;
 		gint n;
 
 		if (!t->enabled || t->door_open || t->use_key || t->actor_only ||
@@ -8391,6 +8391,18 @@ lfx_level_open_proximity_doors(LfxLevel *self, const gfloat *feet)
 				break;
 			}
 			part = mover_for_link(self, t->links[n], t->x, t->y, t->z);
+			/* An unnamed threshold can operate a single sliding panel.
+			 * Require its departure key and a sensor at the panel so
+			 * remote commands and return keys stay independent. */
+			if (!t->door && t->n_links == 1 && part && part->is_door &&
+				part->n_keys >= 2 && part->key_uids[0] == t->links[n] &&
+				!part->hatch && fabsf(part->travel_dy) < 0.01f &&
+				hypotf(part->open_dx, part->open_dz) > 0 &&
+				hypotf(part->origin[0] - t->x, part->origin[2] - t->z) < 1 &&
+				fabsf(part->origin[1] - t->y) < 1 && slide_mover(self, part)) {
+				changed = TRUE;
+				t->door_open = TRUE;
+			}
 			/* A shutter may be wired to an unnamed threshold switch
 			 * behind it. Match its key and require a local approach. */
 			if (part && t->n_links == 1 && short_shutter(part) &&
@@ -8407,10 +8419,17 @@ lfx_level_open_proximity_doors(LfxLevel *self, const gfloat *feet)
 				first = part;
 			} else if (first->open_dx * part->open_dx + first->open_dz * part->open_dz < 0) {
 				pair = TRUE;
+				/* A cargo gate can travel several metres per leaf.
+				 * Compare the sensor with the seam, independent of travel. */
+				if (hypotf((first->origin[0] + part->origin[0]) * 0.5f - t->x,
+					(first->origin[2] + part->origin[2]) * 0.5f - t->z) < 1 &&
+					fabsf((first->origin[1] + part->origin[1]) * 0.5f - t->y) < 1) {
+					local_pair = TRUE;
+				}
 			}
 		}
 		if (!t->door && pair && !exit &&
-			((t->n_links == 2 && hypotf(first->open_dx, first->open_dz) <= 1) ||
+			(local_pair || (t->n_links == 2 && hypotf(first->open_dx, first->open_dz) <= 1) ||
 			(t->n_links > 2 && hypotf(first->open_dx, first->open_dz) <= 1.5f &&
 			hypotf(first->origin[0] - t->x, first->origin[2] - t->z) < 3))) {
 			/* Local airlock sensors also link a timer for the inner leaves. */

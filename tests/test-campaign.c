@@ -1634,6 +1634,9 @@ walk_to_exit(
 			if (catwalk && corner == 28 && hypotf(route[corner][0] - x, route[corner][1] - z) >= 0.16f) {
 				break;
 			}
+			if (g_str_equal(from, "L2S2a.rfl") && corner == 2 && hypotf(x - 9.24f, z - 1.93f) > 0.45f) {
+				break;
+			}
 			/* Reaching the ladder in XZ is not reaching its landing. */
 			if (g_str_equal(from, "L4S1a.rfl") && corner == 1) {
 				break;
@@ -1783,6 +1786,8 @@ walk_to_exit(
 			(corner == 0 && y > 1.0f))) {
 			/* Finish dropping through the hatch before walking sideways. */
 			move = LFX_MOVE_NONE;
+		} else if (g_str_equal(from, "L2S2a.rfl") && corner <= 4) {
+			move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
 		} else if (ward) {
 			move = LFX_MOVE_FORWARD;
 		} else if (g_str_equal(from, "L20S2.rfl") && x < 380.0f) {
@@ -1843,7 +1848,7 @@ walk_to_exit(
 			frames % 6 == 0 && !lfx_level_door_is_open(level, 1)) {
 			use = TRUE;
 		}
-		if (g_str_equal(from, "L9S4.rfl") && frames % 30 == 0
+		if ((g_str_equal(from, "L9S4.rfl") || g_str_equal(from, "L2S1.rfl")) && frames % 30 == 0
 			&& lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == 1) {
 			use = TRUE;
 		}
@@ -2086,7 +2091,7 @@ test_split_gate(void)
  * opening. Closed leaves now span the entire doorway. */
 static const gfloat mine_gates[][2] = {
 	{ 58, -88 }, { 52, -81 }, { 44, -66 }, { 49, -58 }, { 47.7f, -46.48f },
-	{ 53.5f, -43 }, { 53.5f, -38 }, { 53.5f, -33 }, { 47, -24 },
+	{ 49, -50 }, { 53.5f, -49 }, { 53.5f, -43 }, { 53.5f, -38 }, { 53.5f, -33 }, { 47, -24 },
 	{ 47, -17 }, { 45.5f, -9.5f }
 };
 
@@ -2490,6 +2495,40 @@ test_brush_orientation(void)
 	}
 }
 
+/* Walk across the threshold without a weapon, Use or terrain cuts. */
+static void
+test_threshold_doors(void)
+{
+	static const struct {
+		const gchar *map;
+		guint trigger;
+		gfloat x, y, z, direction;
+	} cases[] = {
+		{ "L2S2a.rfl", 33, 2, -4.99f, 10.25f, 1 },
+		{ "L3S3.rfl", 20, 69, 25.01f, -102.75f, -1 }
+	};
+	g_autoptr(LfxInstall) install = open_install();
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(LfxLevel) level = lfx_level_load_named(install, cases[i].map, NULL);
+		g_autoptr(LfxSession) play = lfx_session_new(level);
+		gfloat z, sign = cases[i].direction;
+		guint tick;
+
+		g_assert_true(lfx_session_prepare(play, NULL));
+		lfx_session_set_feet(play, cases[i].x, cases[i].y, cases[i].z - sign * 3);
+		lfx_session_set_look(play, sign > 0 ? 0 : G_PI, 0);
+		g_assert_false(lfx_level_door_is_open(level, cases[i].trigger));
+		for (tick = 0; tick < 70; tick++) {
+			lfx_session_tick(play, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+		}
+		g_assert_true(lfx_level_door_is_open(level, cases[i].trigger));
+		lfx_session_get_feet(play, NULL, NULL, &z);
+		g_assert_cmpfloat((z - cases[i].z) * sign, >, 1);
+	}
+}
+
 static gboolean
 check_hinge(LfxLevel *map, LfxLevel *level, LfxLevel *restored, gint part)
 {
@@ -2751,6 +2790,7 @@ main(
 	g_test_add_func("/campaign/training-sub", test_training_sub);
 	g_test_add_func("/campaign/switch-links", test_switch_links);
 	g_test_add_func("/campaign/brush-orientation", test_brush_orientation);
+	g_test_add_func("/campaign/threshold-doors", test_threshold_doors);
 	g_test_add_func("/campaign/vehicle-controls", test_vehicle_controls);
 	g_test_add_func("/campaign/walked-exit", test_walked_exit);
 	g_test_add_func("/campaign/l1s1-walked-exit", test_l1s1_walked_exit);
@@ -3333,8 +3373,13 @@ test_campaign_reached(void)
 		g_autoptr(GPtrArray) names = lfx_campaign_level_names(install);
 
 		static const gfloat passage[][2] = {
-			{ -2, 8 }, { -4, 14 }, { 14, 14 }, { 15, 28 }, { 0, 28 },
-			{ 0, 46 }, { 12, 46 }, { 12, 51.5 }, { 3.75, 51.5 }, { 3.75, 56 }, { -3.25, 56 }
+			/* Pick up the handgun through the side airlock. */
+			{ 2, 3.3f }, { 6, 3.3f }, { 9.24f, 1.93f }, { 6, 3.3f }, { 2, 3.3f },
+			{ 2, 8 }, { 2, 14 }, { 14, 14 }, { 27, 18 }, { 27, 28 },
+			/* Follow the corridor through both threshold doors rather
+			 * than relying on ammunition to breach the partition. */
+			{ 50, 28 }, { 50, 38.5f }, { 44, 38.5f }, { 35, 46.5f },
+			{ 12, 46.5f }, { 12, 51.5 }, { 3.75, 51.5 }, { 3.75, 56 }, { -3.25, 56 }
 		};
 
 		/* Circle the pit and take the ramp up to the far doorway. */
