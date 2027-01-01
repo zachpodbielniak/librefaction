@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: librefaction
 #+created: 2026-12-27
-#+updated: 2026-12-30
+#+updated: 2026-12-31
 #+version: 0.1.0
 
 * Packages
@@ -20,6 +20,23 @@ Add these to the image build.  A transient =bootc usr-overlay= is only for a pac
 | libregnum extras | =openssl-devel sqlite-devel zlib-ng-compat-devel= |
 | =make test-window= private display | =mutter dbus-daemon= |
 | Optional libregnum decision providers | =libsoup3-devel libxml2-devel libdex-devel gstreamer1-devel gstreamer1-plugins-base-devel= |
+
+* Distrobox
+
+Run =make distrobox= from a checkout with initialized recursive submodules under your shared home directory. The Fedora host needs =bash make git distrobox podman rsync util-linux coreutils gawk=. The wrapper reuses =games= or creates it from =registry.fedoraproject.org/fedora:45=. It installs build and audio dependencies inside the box, caches the package list there and builds with all available cores. Fedora, recent Debian and Arch images are supported.
+
+#+begin_src bash
+make distrobox DISTROBOX_ARGS=--dry-run
+make distrobox
+make distrobox BOX=dev JOBS=4 DISTROBOX_ARGS="-- AI=1"
+make distrobox BOX=games44 IMAGE=registry.fedoraproject.org/fedora:44
+make distrobox DISTROBOX_ARGS="--force-packages --install"
+distrobox enter games -- build/distrobox/games/build/release/librefaction
+#+end_src
+
+=IMAGE= applies only when creating a box. Pass make settings after =--= in =DISTROBOX_ARGS=. Use =--install= to stage the player, library and engine runtime for installation into the box's =/usr=. The wrapper prints the launch command on success.
+
+Each run syncs tracked and non-ignored untracked sources, including initialized submodules, into =build/distrobox/BOX/= and preserves that box's generated files. Host =make clean= removes these copies too. =make test-distrobox= tests creation, reuse, argument forwarding, incremental copies and failure handling with a fake Distrobox command.
 
 * Offscreen playtests
 

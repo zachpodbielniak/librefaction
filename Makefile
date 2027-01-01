@@ -11,6 +11,14 @@
 #   make DEBUG=1      debug build into build/debug
 #   make help         list every target
 
+# The host only needs the wrapper tools. Probe build dependencies in the box.
+ifneq ($(filter distrobox test-distrobox,$(MAKECMDGOALS)),)
+.PHONY: distrobox test-distrobox
+distrobox:
+	@bash tools/librefaction-distrobox.sh $(if $(BOX),--box "$$BOX") $(if $(IMAGE),--image "$$IMAGE") $(if $(JOBS),--jobs "$$JOBS") $(DISTROBOX_ARGS)
+test-distrobox:
+	@bash tests/test-distrobox.sh
+else
 include config.mk
 
 .DEFAULT_GOAL := all
@@ -154,6 +162,8 @@ print-deps:
 
 help:
 	@echo "make            release build"
+	@echo "make distrobox  build in BOX=games (IMAGE=Fedora 45 by default, JOBS=, DISTROBOX_ARGS=--help)"
+	@echo "make test-distrobox  check the wrapper without starting a container"
 	@echo "make DEBUG=1    debug build"
 	@echo "make tests      windowless GTest suite"
 	@echo "make test-render  installed weapon and character checks with surfaceless Mesa EGL"
@@ -167,7 +177,24 @@ help:
 
 include rules.mk
 
+# Only the wrapper requests these targets, from the isolated source copy.
+ifdef LFX_IN_DISTROBOX
+# Graylib also invokes raylib from its separate audio directory. Give the
+# Wayland scanner absolute paths there. Skip the unused M3D importer whose
+# voxel decoder can read an uninitialized index on malformed input.
+BOX_RAYLIB := $(GRAYLIB_DIR)/deps/raylib/src
+LRG_MAKE_FLAGS += RAYLIB_EXTRA_FLAGS='WL_PROTOCOLS_DIR=$(BOX_RAYLIB)/external/glfw/deps/wayland RAYLIB_SRC_PATH=$(BOX_RAYLIB) CUSTOM_CFLAGS+=-DSUPPORT_FILEFORMAT_M3D=0'
+
+.PHONY: distrobox-build distrobox-install
+distrobox-build: all
+	@echo "$(BIN)" > build/.player
+
+distrobox-install: $(PC_FILE) install
+	cp -a $(LRG_LIBDIR)/liblibregnum.so* $(DESTDIR)$(LIBDIR)/
+endif
+
 .PHONY: test-render
 $(OUTDIR)/tests/render: EXE_LDFLAGS += -lEGL -lGL
 test-render: $(OUTDIR)/tests/render
 	@LD_LIBRARY_PATH=$(PROJECT_ROOT)/$(OUTDIR):$(LRG_LIBDIR) $<
+endif
