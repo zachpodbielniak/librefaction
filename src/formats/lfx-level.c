@@ -191,6 +191,10 @@ struct _LfxLevel {
 	guint             n_items;
 	GArray           *items;
 	GArray           *events;
+	GArray           *playing;
+	guint             shot_index;
+	gfloat            shot_time;
+	gboolean          cinema;
 	GHashTable       *paths;
 	GHashTable       *voices;
 	gchar            *exit_name;
@@ -462,6 +466,8 @@ typedef struct {
 	gchar *animation;
 	gboolean pending;
 	gfloat remaining;
+	GArray *shots;
+	gfloat duration;
 } LfxEvent;
 
 /*
@@ -555,6 +561,7 @@ lfx_level_finalize(GObject *object)
 			event = &g_array_index(self->events, LfxEvent, i);
 			g_free(event->kind);
 			g_free(event->animation);
+			g_clear_pointer(&event->shots, g_array_unref);
 			g_clear_pointer(&event->outputs, g_array_unref);
 			g_free(event->script);
 			g_free(event->text);
@@ -1549,12 +1556,19 @@ parse_events(
 
 /* Camera cuts carry an end event. Bind after the event table is
  * available, and stop at the section boundary on unknown layouts. */
+#include "lfx-cameras.inc"
+
 static void
-bind_camera_exits(LfxLevel *level, Reader reader)
+bind_camera_exits(LfxLevel *level, Reader reader, Reader cameras, Reader nodes, Reader routes)
 {
+	g_autoptr(GHashTable) poses = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+	g_autoptr(GHashTable) paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	gint32 count;
 	gint i;
 
+	read_camera_poses(cameras, poses);
+	read_camera_poses(nodes, poses);
+	read_camera_paths(routes, poses, paths);
 	reader.error = NULL;
 	if (!read_i32(&reader, &count) || count < 0) {
 		return;
@@ -1567,32 +1581,56 @@ bind_camera_exits(LfxLevel *level, Reader reader)
 		gint target;
 		gint k;
 		gfloat duration = 0.0f;
+		gfloat fov;
+		g_autoptr(GArray) cuts = g_array_new(FALSE, FALSE, sizeof(LfxCut));
 
-		if (!read_i32(&reader, &uid) || !skip(&reader, 5)
-			|| !read_i32(&reader, &shots) || shots < 1) {
+		if (!read_i32(&reader, &uid) || !skip(&reader, 1) || !read_f32(&reader, &fov)
+			|| !read_i32(&reader, &shots) || shots < 1 || shots > 1024) {
 			return;
 		}
 		for (k = 0; k < shots; k++) {
 			g_autofree gchar *name = NULL;
-			gfloat seconds;
+			gint32 camera;
+			LfxCameraPose *pose, *path;
+			LfxCut cut = { 0 };
 
-			if (!skip(&reader, 12) || !read_f32(&reader, &seconds)
-				|| !skip(&reader, 4) || !read_i32(&reader, &end_uid)
-				|| !read_vstr(&reader, &name) || !isfinite(seconds) || seconds < 0.0f) {
+			if (!read_i32(&reader, &camera) || !read_f32(&reader, &cut.before)
+				|| !read_f32(&reader, &cut.travel) || !read_f32(&reader, &cut.after)
+				|| !read_i32(&reader, &cut.target) || !read_i32(&reader, &end_uid)
+				|| !read_vstr(&reader, &name) || cut.before < 0 || cut.travel < 0 || cut.after < 0) {
 				return;
 			}
-			duration += seconds;
+			cut.seconds = cut.before + cut.travel + cut.after;
+			duration += cut.seconds;
+			if (!isfinite(duration) || duration > 600) {
+				return;
+			}
+			pose = g_hash_table_lookup(poses, GINT_TO_POINTER(camera));
+			if (!pose || !cut.seconds) {
+				continue;
+			}
+			cut.pose = *pose;
+			cut.pose.fov = isfinite(fov) && fov >= 20 && fov <= 130 ? fov : 75;
+			cut.cue = end_uid;
+			path = g_hash_table_lookup(paths, name);
+			if (path && cut.travel > 0) {
+				memcpy(cut.path, path, sizeof(cut.path));
+				cut.moving = TRUE;
+			}
+			g_array_append_val(cuts, cut);
 		}
 		scene = lfx_level_event_for_uid(level, uid);
 		target = lfx_level_event_for_uid(level, end_uid);
-		if (scene >= 0 && target >= 0 && isfinite(duration)
-			&& g_strcmp0(lfx_level_event_kind(level, scene), "Cutscene") == 0
-			&& g_strcmp0(lfx_level_event_kind(level, target), "Load_Level") == 0) {
-			LfxEvent *event;
+		if (scene >= 0 && !g_strcmp0(lfx_level_event_kind(level, scene), "Cutscene")) {
+			LfxEvent *event = &g_array_index(level->events, LfxEvent, scene);
 
-			event = &g_array_index(level->events, LfxEvent, scene);
-			event->link = end_uid;
-			event->delay = duration;
+			if (cuts->len == (guint)shots && !event->shots) {
+				event->shots = g_steal_pointer(&cuts);
+			}
+			if (target >= 0 && !g_strcmp0(lfx_level_event_kind(level, target), "Load_Level")) {
+				event->link = end_uid;
+				event->duration = duration;
+			}
 		}
 	}
 }
@@ -3225,6 +3263,7 @@ lfx_level_load(
 	gboolean saw_static;
 	gboolean saw_player;
 	Reader camera = { 0 };
+	Reader cameras = { 0 }, nodes = { 0 }, routes = { 0 };
 	Reader paths = { 0 }, points = { 0 };
 
 	g_return_val_if_fail(bytes != NULL, NULL);
@@ -3344,6 +3383,12 @@ lfx_level_load(
 			if (!parse_climbs(level, &reader, section_end)) {
 				return NULL;
 			}
+		} else if (type == 0x400 || type == 0x5000 || type == 0x6000) {
+			Reader *part = type == 0x400 ? &cameras : type == 0x5000 ? &nodes : &routes;
+
+			*part = reader;
+			part->length = section_end;
+			part->error = NULL;
 		} else if (type == LFX_SECTION_CUTSCENES) {
 			camera = reader;
 			camera.length = section_end;
@@ -3388,7 +3433,7 @@ lfx_level_load(
 	}
 
 	if (camera.bytes != NULL) {
-		bind_camera_exits(level, camera);
+		bind_camera_exits(level, camera, cameras, nodes, routes);
 	}
 	if (!saw_static || !saw_player) {
 		g_set_error(
@@ -5478,6 +5523,11 @@ lfx_level_step_combat(
 			next_point(actor);
 			continue;
 		}
+		/* Keep scripted movement and animation running without combat
+		 * against a player who has no control during a cut. */
+		if (self->playing) {
+			continue;
+		}
 		if (actor->flee_time > 0) {
 			actor->flee_time = MAX(0.0f, actor->flee_time - dt);
 			dx = -dx;
@@ -6555,7 +6605,7 @@ lfx_level_exit_event(
 		scene = &g_array_index(self->events, LfxEvent, target);
 		target = lfx_level_event_for_uid(self, scene->link);
 		if (target >= 0 && delay != NULL && g_strcmp0(lfx_level_event_kind(self, target), "Load_Level") == 0) {
-			*delay = scene->delay;
+			*delay = scene->delay + scene->duration;
 		}
 	}
 	if (target < 0 || g_strcmp0(lfx_level_event_kind(self, target), "Load_Level") != 0) {
@@ -6563,6 +6613,9 @@ lfx_level_exit_event(
 	}
 	if (delay != NULL && isfinite(event->delay) && event->delay > 0.0f) {
 		*delay += event->delay;
+	}
+	if (delay) {
+		*delay += event->duration;
 	}
 	return target;
 }
@@ -11079,6 +11132,8 @@ lfx_level_draw_charge(LfxLevel *self, const gfloat *pos, const gfloat *eye)
 	}
 }
 
+#include "lfx-cinema-mesh.inc"
+
 static void
 draw_placed(
 	LfxLevel *self,
@@ -11226,6 +11281,12 @@ draw_placed(
 			gsize size;
 
 			clutter = &g_array_index(self->clutter, LfxClutter, i);
+			if (g_str_has_prefix(clutter->klass, "Cutscene") && g_str_has_suffix(clutter->klass, "_fx")) {
+				if (self->playing) {
+					draw_cinema_mesh(self, clutter);
+				}
+				continue;
+			}
 			dx = clutter->x - eye_x;
 			dy = clutter->y - eye_y;
 			dz = clutter->z - eye_z;

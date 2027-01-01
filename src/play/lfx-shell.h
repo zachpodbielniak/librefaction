@@ -114,7 +114,7 @@ lfx_shell_get_cursor(LfxShell *self);
  * @self: an #LfxShell
  * @delta: rows to move; negative moves up
  *
- * Moves the highlight.  The play loop calls this for Up and Down.
+ * Moves the highlight through the legacy five-entry mode selector.
  */
 void
 lfx_shell_move_cursor(
@@ -127,7 +127,7 @@ lfx_shell_move_cursor(
  * @self: an #LfxShell
  * @error: (nullable): return location for a #GError
  *
- * Starts the highlighted row.  Enter in the play loop calls this.
+ * Starts the highlighted mode in the legacy selector.
  *
  * Returns: %TRUE when a map loaded, or when Quit was chosen
  */
@@ -302,10 +302,10 @@ lfx_shell_pump(
 /**
  * lfx_shell_choose_front:
  * @self: an #LfxShell
- * @index: 0 New, 1 Load, 2 Multi, 3 Quit
+ * @index: 0 New, 1 Load, 2 Multi, 3 Training, 4 Quit
  * @error: (nullable): return location for a #GError
  *
- * The painted front page.  New opens Easy, Medium, and Hard, then
+ * The window handles Options separately. New opens Easy, Medium, and Hard, then
  * loads L1S1.  Training is its own row and loads train01.  Multi
  * opens Deathmatch and Capture the Flag.  Load stays on the menu
  * with the Load status.  Quit returns to the front page.

@@ -20,6 +20,8 @@ lfx_menu_layout(
 	box.height = box.width * 61 / 204;
 	box.x = width * 53 / 100;
 	box.gap = height / 36;
+	/* Keep the original pointer targets when appending the sixth row. */
+	rows = MIN(rows, 5);
 	box.y = (height - rows * box.height - (rows - 1) * box.gap) / 2;
 	return box;
 }

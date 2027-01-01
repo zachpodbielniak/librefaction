@@ -148,7 +148,8 @@ install_packages () {
 			libX11-devel libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel \
 			wayland-devel wayland-protocols-devel harfbuzz-devel libxkbcommon-devel \
 			alsa-lib-devel pulseaudio-libs openxr-devel glib-networking libxml2-devel \
-			gstreamer1-devel gstreamer1-plugins-base-devel
+			gstreamer1-devel gstreamer1-plugins-base-devel cairo-devel google-noto-sans-vf-fonts \
+			libavformat-free-devel libavcodec-free-devel libavutil-free-devel libswscale-free-devel libswresample-free-devel
 	elif command -v apt-get >/dev/null
 	then
 		sudo apt-get update
@@ -158,14 +159,15 @@ install_packages () {
 			libffi-dev gobject-introspection libgirepository-2.0-dev libgl-dev libegl-dev \
 			libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libwayland-dev \
 			wayland-protocols libharfbuzz-dev libxkbcommon-dev libasound2-dev libpulse0 \
-			glib-networking libxml2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+			glib-networking libxml2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+			libcairo2-dev fonts-dejavu-core libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
 	elif command -v pacman >/dev/null
 	then
 		sudo pacman -Syu --needed --noconfirm base-devel pkgconf git glib2 libdex json-glib \
 			libyaml libarchive zlib openssl postgresql-libs sqlite readline libsoup3 fribidi \
 			luajit libffi gobject-introspection mesa libx11 libxrandr libxinerama libxcursor \
 			libxi wayland wayland-protocols harfbuzz libxkbcommon alsa-lib libpulse \
-			glib-networking libxml2 gstreamer gst-plugins-base-libs
+			glib-networking libxml2 gstreamer gst-plugins-base-libs cairo ttf-dejavu ffmpeg
 	else
 		die "expected a Fedora, Debian or Arch box"
 	fi

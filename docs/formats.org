@@ -104,7 +104,9 @@ The keyframe event after the five movement parameters can point to a Delay that 
 
 * Timed camera transitions
 
-Section =0x4000= links a Cutscene event to one or more camera shots. Each shot supplies a duration and a completion UID. When the final UID names a Load_Level, the timer combines the shot durations and the triggering Delay. L15S4 uses this chain from the control room. The player retains the gameplay view until the timer expires. Camera animation and dialogue playback remain open.
+Section =0x4000= links a Cutscene event to camera shots. Cameras (=0x400=) and path nodes (=0x5000=) store position and an orientation basis. Named paths (=0x6000=) supply four control points. The player interprets the timing fields as initial hold, cubic travel and final hold. The final Load_Level in L15S4 combines with its triggering Delay to give a twelve-second transition. Skipping advances the scene clock and the pending exit together.
+
+The player dispatches shot cues through the existing event interpreter and resolves the scene mix from the installed audio pack. VSFX objects use material indices, quantized vertex frames or rigid transforms, and face UVs. The renderer currently omits particle emitters and some animated material effects. Camera interpolation and scripted actor choreography are approximate.
 
 A short vertical door can be operated from a remote switch. A short platform without the door flag instead uses its lowest member as the deck. The two platforms in L15S4 rise 5 and 4.5 metres.
 

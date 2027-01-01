@@ -11,7 +11,7 @@ pause_button(LfxSession *play, gint row)
 
 /* Pair each action with the active device's printed button name. */
 static void
-draw_pad_help(LfxSession *play)
+draw_pad_help(LfxSession *play, GHashTable *labels)
 {
 	static const struct {
 		GrlGamepadButton button;
@@ -41,16 +41,16 @@ draw_pad_help(LfxSession *play)
 	gint top = play->ran_height / 2 - 5 * line;
 	guint i;
 
-	DrawText(lrg_controller_family_get_display_name(play->family), left, top, font, WHITE);
+	ui_text(labels, lrg_controller_family_get_display_name(play->family), left, top, font, WHITE);
 	for (i = 0; i < G_N_ELEMENTS(bindings); i++) {
 		gint x = left + (i / 8) * column;
 		gint y = top + (i % 8 + 1) * line;
 		const gchar *label = lrg_controller_get_button_glyph(play->family, bindings[i].button);
 
-		DrawText(label, x, y, font, ORANGE);
-		DrawText(bindings[i].action, x + column * 43 / 100, y, font, WHITE);
+		ui_text(labels, label, x, y, font, ORANGE);
+		ui_text(labels, bindings[i].action, x + column * 43 / 100, y, font, WHITE);
 	}
-	DrawText(TextFormat("%s: Move    %s: Look    %s: Back",
+	ui_text(labels, TextFormat("%s: Move    %s: Look    %s: Back",
 		lrg_controller_get_axis_glyph(play->family, GRL_GAMEPAD_AXIS_LEFT_X),
 		lrg_controller_get_axis_glyph(play->family, GRL_GAMEPAD_AXIS_RIGHT_X),
 		lrg_controller_get_button_glyph(play->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_RIGHT)),
@@ -58,28 +58,32 @@ draw_pad_help(LfxSession *play)
 }
 
 static void
-draw_pause(LfxSession *play)
+draw_pause(LfxSession *play, GHashTable *labels)
 {
-	const gchar *rows[] = { "Resume", "Save Game", "Load Game", play->menu_play ? "Main Menu" : "Quit" };
+	const gchar *rows[] = { "Resume", "Save Game", "Load Game", "Options", play->menu_play ? "Main Menu" : "Quit" };
 	gint i;
 	Rectangle box = pause_button(play, 0);
 	gint font = MIN(24, (gint)box.height - 6);
 
-	DrawRectangle(0, 0, play->ran_width, play->ran_height, (Color){ 0, 0, 0, play->pad_help ? 235 : 170 });
-	if (play->pad_help && play->family) {
-		draw_pad_help(play);
+	if (play->editing_options) {
+		draw_options(play, labels);
 		return;
 	}
-	DrawText("PAUSED", box.x, box.y - font - 10, font, WHITE);
-	for (i = 0; i < 4; i++) {
+	DrawRectangle(0, 0, play->ran_width, play->ran_height, (Color){ 0, 0, 0, play->pad_help ? 235 : 170 });
+	if (play->pad_help && play->family) {
+		draw_pad_help(play, labels);
+		return;
+	}
+	ui_text(labels, "PAUSED", box.x, box.y - font - 10, font, WHITE);
+	for (i = 0; i < (play->interactive ? 5 : 4); i++) {
 		box = pause_button(play, i);
 		DrawRectangleRec(box, i == play->pause_row ? (Color){ 154, 42, 24, 255 } : (Color){ 40, 36, 34, 255 });
-		DrawText(rows[i], box.x + 14, box.y + (box.height - font) / 2, font,
+		ui_text(labels, rows[!play->interactive && i == 3 ? 4 : i], box.x + 14, box.y + (box.height - font) / 2, font,
 			i == 1 && play->dead ? GRAY : WHITE);
 	}
-	DrawText(play->pause_status, box.x, box.y + box.height + 8, 16, WHITE);
+	ui_text(labels, play->pause_status, box.x, box.y + box.height + 8, 16, WHITE);
 	if (play->family) {
-		DrawText(TextFormat("%s: Controller layout",
+		ui_text(labels, TextFormat("%s: Controller layout",
 			lrg_controller_get_button_glyph(play->family, GRL_GAMEPAD_BUTTON_MIDDLE_LEFT)),
 			box.x, box.y + box.height + 30, 16, WHITE);
 	}
@@ -91,6 +95,9 @@ pause_input(LfxSession *play, const gchar *command)
 {
 	g_autoptr(GError) error = NULL;
 	gboolean activate = IsKeyPressed(KEY_ENTER) || LFX_PAD_PRESS(&play->pad, RIGHT_FACE_DOWN);
+	/* Preserve the four-row command protocol. Automated sessions do
+	 * not load or write the player's preferences. */
+	gint rows = play->interactive ? 5 : 4;
 	gint i;
 
 	if (play->paused && LFX_PAD_PRESS(&play->pad, MIDDLE_LEFT)) {
@@ -117,12 +124,12 @@ pause_input(LfxSession *play, const gchar *command)
 		return FALSE;
 	}
 	if (play->pad.navigation > 0 || IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S) || !strcmp(command, "down")) {
-		play->pause_row = (play->pause_row + 1) % 4;
+		play->pause_row = (play->pause_row + 1) % rows;
 	} else if (play->pad.navigation < 0 || IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W) || !strcmp(command, "up")) {
-		play->pause_row = (play->pause_row + 3) % 4;
+		play->pause_row = (play->pause_row + rows - 1) % rows;
 	}
 	if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || GetMouseDelta().x || GetMouseDelta().y) {
-		for (i = 0; i < 4; i++) {
+		for (i = 0; i < rows; i++) {
 			if (CheckCollisionPointRec(GetMousePosition(), pause_button(play, i))) {
 				play->pause_row = i;
 				activate = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
@@ -147,6 +154,13 @@ pause_input(LfxSession *play, const gchar *command)
 		if (play->save_path && lfx_session_read_save(play, play->save_path, &error)) {
 			play->paused = FALSE;
 		}
+		break;
+	case 3:
+		if (!play->interactive) {
+			return TRUE;
+		}
+		play->editing_options = TRUE;
+		play->option_row = 0;
 		break;
 	default:
 		return TRUE;

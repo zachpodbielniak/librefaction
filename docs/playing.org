@@ -6,7 +6,19 @@
 #+updated: 2026-12-31
 #+version: 0.1.0
 
-=librefaction= with no arguments opens the front menu.  The background is =mars_background.tga=.  The logo is =main_title.vbm=.  Its 1555 high bit is clear on the metal, so the plate is painted opaque and Mars stays around it.  The plate sits on the left and covers the left end of the button column, which is the 1.20 overlap.  Each row is =button.tga=; the highlight is =button_selected.tga=.  Both keep the 204x61 ratio.  The words are stamped from =rfpc-medium.vf= into the well that stays visible past the plate and before the lamp.  The front page is New Game, Load Game, Multiplayer, Training, and Quit Red Faction.  Labels that the install names come from =strings.tbl= (#42, #986, #845, #48, #791).  New Game opens Easy, Medium, and Hard (#85, #86, #87).  Medium is the highlighted row.  Enter on a difficulty loads =L1S1.rfl=, the mine.  Training is its own row and loads =train01.rfl=.  Multi opens Deathmatch and Capture the Flag.  Enter presents the frame, then loads the map, so the window is not frozen on the key.  Easy halves incoming hits.  Hard adds half again.  Medium leaves the stored amount.  =LIBREFACTION_START= set to =campaign=, =training=, =deathmatch=, or =ctf= loads that mode before the window loop, which is the same start Enter uses.  =LIBREFACTION_KEYS= is a comma-separated script (=enter,down,enter=) applied one token per frame for a headless proof.  A normal launch leaves both unset.  A caller that selects the old New Game row still loads =L1S1.rfl=.  Training loads =train01.rfl=.  Deathmatch and Capture the Flag host the first map of that mode from the install.
+=librefaction= with no arguments opens the front menu. The background is =mars_background.tga= and the logo is =main_title.vbm=. The plate overlaps the left end of the button column. Each row uses =button.tga= or =button_selected.tga= at the original 204x61 ratio. The front page offers New Game, Load Game, Multiplayer, Training, Options and Quit. Installed labels come from =strings.tbl= (#42, #986, #845, #48, #791).
+
+New Game opens Easy, Medium and Hard (#85, #86, #87). Medium is highlighted. Enter starts the campaign in =L1S1.rfl=. Easy halves incoming damage, Medium uses the stored amount and Hard adds half again. Training loads =train01.rfl=. Multiplayer opens Deathmatch and Capture the Flag.
+
+Set =LIBREFACTION_START= to =campaign=, =training=, =deathmatch= or =ctf= to load that mode before the window loop, bypassing the intro. =LIBREFACTION_KEYS= is a comma-separated menu script (=enter,down,enter=) applied one token per frame for a headless proof. A normal launch leaves both unset.
+
+* Options and cutscenes
+
+Open Options from the main menu or pause screen. Use Up and Down to select a row, Left and Right to adjust it, or click the arrows. The controller D-pad works too. Escape or the east face button goes back. Changes are saved immediately in =$XDG_CONFIG_HOME/librefaction/options.ini= (normally =~/.config/librefaction/options.ini=). Restore defaults resets every row.
+
+Brightness adjusts gamma and contrast changes the range around middle gray. Both preview behind the panel. Field of view is vertical. Mouse and stick sensitivity are independent; invert vertical look applies to both. Master volume applies to effects and movies. Menu and HUD text use the system bold sans-serif face rasterized at display size.
+
+New Game plays =data/movies/intro.bik= after difficulty selection. Campaign completion plays =data/movies/end.bik=. Missing movies do not block play. In-level sequences use camera positions, paths and events in the installed maps. Press Escape, Enter, Space, left click, Start, or the south or east face button to skip. Switch Cutscenes off to skip automatically. Loading a save or launching a level directly bypasses the opening movie. Automated control sessions retain their simulation timing and ignore personal settings.
 
 * Effects
 
@@ -111,7 +123,7 @@ The separate =/campaign/stored-exits-chain= test places the player near stored e
 
 * Finishing the campaign
 
-In the final collision-only room, the warhead control display shows the distance and direction to the console. Turn until it says to move forward, walk into range and press E or F. The linked event ends play and displays a completion message. Enter returns to the menu after New Game. Esc closes a direct level launch. The original final puzzle and credit sequence are not implemented.
+In the final collision-only room, the warhead control display shows the distance and direction to the console. Turn until it says to move forward, walk into range and press E or F. The linked event ends play, plays the ending movie when enabled and displays a completion message. Enter returns to the menu after New Game. Esc closes a direct level launch. The original final puzzle and credit sequence are not implemented.
 
 * Running the checks
 

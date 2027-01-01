@@ -205,6 +205,50 @@ read_voices(LfxLevel *self, LfxVpp *pack, const gchar *name)
 
 /* A monitor mixes actor and command IDs in arbitrary order. Only a
  * fresh hit can activate it; loaded corpses never start an encounter. */
+/* A death monitor can lead through a delay or enable a previously
+ * disabled scene volume. Limit traversal to avoid cyclic event graphs. */
+static gboolean
+camera_link(LfxLevel *self, gint uid, gint depth)
+{
+	gint index;
+	guint i;
+
+	if (depth > 2 || uid < 0) {
+		return FALSE;
+	}
+	index = lfx_level_event_for_uid(self, uid);
+	if (index >= 0) {
+		LfxEvent *event = &g_array_index(self->events, LfxEvent, index);
+
+		if (event->shots) {
+			return TRUE;
+		}
+		if (strcmp(event->kind, "Delay")) {
+			return FALSE;
+		}
+		if (camera_link(self, event->link, depth + 1)) {
+			return TRUE;
+		}
+		for (i = 0; event->outputs && i < event->outputs->len; i++) {
+			if (camera_link(self, g_array_index(event->outputs, gint32, i), depth + 1)) {
+				return TRUE;
+			}
+		}
+		return FALSE;
+	}
+	for (i = 0; i < self->triggers->len; i++) {
+		LfxTrigger *trigger = &g_array_index(self->triggers, LfxTrigger, i);
+		gint j;
+
+		for (j = 0; uid == trigger->uid && j < trigger->n_links; j++) {
+			if (camera_link(self, trigger->links[j], depth + 1)) {
+				return TRUE;
+			}
+		}
+	}
+	return FALSE;
+}
+
 static void
 scene_actor_hit(LfxLevel *self, LfxActor *actor)
 {
@@ -215,8 +259,10 @@ scene_actor_hit(LfxLevel *self, LfxActor *actor)
 	}
 	for (i = 0; i < self->events->len; i++) {
 		LfxEvent *event = &g_array_index(self->events, LfxEvent, i);
-		gboolean death = !g_ascii_strcasecmp(event->kind, "When_Dead");
+		gboolean death = !g_ascii_strcasecmp(event->kind, "When_Dead") ||
+			(self->cinema && !g_ascii_strcasecmp(event->kind, "When_Life_Reaches"));
 		gboolean watched = FALSE;
+		gboolean cinematic = FALSE;
 		gboolean movement = FALSE;
 		guint j;
 
@@ -231,6 +277,9 @@ scene_actor_hit(LfxLevel *self, LfxActor *actor)
 			if (uid == actor->uid) {
 				watched = TRUE;
 			}
+			if (self->cinema && camera_link(self, uid, 0)) {
+				cinematic = TRUE;
+			}
 			target = lfx_level_event_for_uid(self, uid);
 			if (target >= 0) {
 				const gchar *kind = lfx_level_event_kind(self, target);
@@ -243,7 +292,7 @@ scene_actor_hit(LfxLevel *self, LfxActor *actor)
 		}
 		/* Reinforcement and exit monitors have separate handling in
 		 * apply_events(). Only take ownership of movement reactions. */
-		if (watched && movement) {
+		if (watched && (movement || cinematic)) {
 			event->pending = TRUE;
 			event->remaining = event->delay;
 		}
@@ -261,7 +310,7 @@ queue_scene_link(LfxLevel *self, gint32 uid)
 		LfxEvent *event = &g_array_index(self->events, LfxEvent, index);
 
 		if (!event->pending && !event->fired && g_ascii_strcasecmp(event->kind, "When_Dead") &&
-			g_ascii_strcasecmp(event->kind, "When_Hit")) {
+			g_ascii_strcasecmp(event->kind, "When_Hit") && g_ascii_strcasecmp(event->kind, "When_Life_Reaches")) {
 			event->pending = TRUE;
 			event->remaining = event->delay;
 		}
@@ -446,7 +495,13 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 			continue;
 		}
 		event->pending = FALSE;
-		if (!g_ascii_strcasecmp(kind, "Message") || !g_ascii_strcasecmp(kind, "Play_Sound")) {
+		if (event->shots) {
+			lfx_level_cinema_start(self, event->uid);
+			continue;
+		}
+		if (!g_ascii_strcasecmp(kind, "Message") || !g_ascii_strcasecmp(kind, "Play_Sound") ||
+			(self->playing && !g_ascii_strcasecmp(kind, "Music_Start") && event->text &&
+			!g_ascii_strncasecmp(event->text, "RFCS_", 5))) {
 			const gchar *name = event->text;
 
 			if (!g_ascii_strcasecmp(kind, "Message") && self->voices) {
@@ -475,11 +530,12 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 				lfx_level_add_item(self, event->text, feet[0], feet[1] + 0.9f, feet[2],
 					grant ? grant->count : 1);
 			}
-		} else if (!g_ascii_strcasecmp(kind, "When_Dead") || !g_ascii_strcasecmp(kind, "When_Hit")) {
+		} else if (!g_ascii_strcasecmp(kind, "When_Dead") || !g_ascii_strcasecmp(kind, "When_Hit") ||
+			!g_ascii_strcasecmp(kind, "When_Life_Reaches")) {
 			for (j = 0; j <= event->outputs->len; j++) {
 				gint32 uid = j ? g_array_index(event->outputs, gint32, j - 1) : event->link;
 
-				if (lfx_level_event_for_uid(self, uid) >= 0) {
+				if (lfx_level_event_for_uid(self, uid) >= 0 || (self->cinema && camera_link(self, uid, 0))) {
 					queue_scene_link(self, uid);
 				}
 			}

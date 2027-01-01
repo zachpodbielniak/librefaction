@@ -71,6 +71,9 @@ extern void glDeleteTextures(int n, const unsigned int *textures);
 extern void glBindFramebuffer(LfxGlEnum target, unsigned int framebuffer);
 extern void glFramebufferTexture2D(LfxGlEnum target, LfxGlEnum attachment, LfxGlEnum textarget, unsigned int texture, int level);
 extern LfxGlEnum glCheckFramebufferStatus(LfxGlEnum target);
+#include "lfx-text.inc"
+#include "lfx-options-private.h"
+#include "lfx-movie.inc"
 
 #define LFX_GL_TEXTURE_2D ((LfxGlEnum)0x0DE1)
 #define LFX_GL_DEPTH_ATTACHMENT ((LfxGlEnum)0x8D00)
@@ -146,6 +149,13 @@ typedef struct {
 struct _LfxSession {
 	GObject                 parent_instance;
 	LfxPad                  pad;
+	LfxOptions              options;
+	gboolean                editing_options;
+	gint                    option_row;
+	gboolean                save_failed;
+	gboolean                ending_shown;
+	gboolean                interactive;
+	gboolean                skip_click;
 	LrgControllerFamily     family;
 	gboolean                pad_help;
 	gboolean                pad_staged;
@@ -462,7 +472,7 @@ equip_pickup(
 static void
 lfx_session_init(LfxSession *self)
 {
-
+	lfx_options_reset(&self->options);
 	self->train_event = -1;
 	self->goals = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	self->install = NULL;
@@ -776,12 +786,10 @@ composite_menu_art(
 	 * part of each bar the plate does not cover.
 	 */
 	{
-		const gchar *labels[5];
-		gchar *owned[5];
+		const gchar *labels[6];
+		gchar *owned[6];
 		gint n_rows;
 		gint selected;
-		const guint8 *font;
-		gsize font_size;
 		guint i;
 		gint row_y0;
 		gint row_y;
@@ -792,7 +800,7 @@ composite_menu_art(
 		gint row_step;
 
 		memset(owned, 0, sizeof(owned));
-		n_rows = 5;
+		n_rows = 6;
 		selected = lfx_shell_get_cursor(self->shell);
 		if (selected < 0) {
 			selected = 0;
@@ -823,12 +831,12 @@ composite_menu_art(
 			labels[1] = owned[1] != NULL ? owned[1] : "Load Game";
 			labels[2] = owned[2] != NULL ? owned[2] : "Multiplayer";
 			labels[3] = owned[3] != NULL ? owned[3] : "TRAINING";
-			labels[4] = owned[4] != NULL ? owned[4] : "Quit Red Faction";
+			labels[4] = "Options";
+			labels[5] = owned[4] != NULL ? owned[4] : "Quit Red Faction";
 		}
 		if (selected >= n_rows) {
 			selected = 0;
 		}
-		font = lfx_shell_menu_art(self->shell, "rfpc-medium.vf", &font_size);
 		/*
 		 * button.tga is 204x61.  Keep that ratio.  The column
 		 * starts under the plate's right edge. The well and the lamp
@@ -949,60 +957,12 @@ composite_menu_art(
 		 */
 		row_y = row_y0;
 		for (i = 0; i < (guint)n_rows; i++) {
-			gint well;
-			gint text_w;
-			gint text_x;
-			gint text_h_row;
-			gint text_y;
-			guint8 ink_r;
-			guint8 ink_g;
-			guint8 ink_b;
-
-			if ((gint)i == selected) {
-				ink_r = 255;
-				ink_g = 230;
-				ink_b = 180;
-			} else {
-				ink_r = 255;
-				ink_g = 255;
-				ink_b = 255;
-			}
-			/*
-			 * Keep labels inside the recessed well, clear of the
-			 * brushed metal strip to the left of the indicator.
-			 */
-			well = row_w * 56 / 100;
-			text_h_row = row_h * 10 / 20;
-			if (text_h_row < 10) {
-				text_h_row = 10;
-			}
-			text_w = lfx_image_font_width(font, font_size, labels[i], text_h_row);
-			while (text_w > well && text_h_row > 8) {
-				text_h_row--;
-				text_w = lfx_image_font_width(font, font_size, labels[i], text_h_row);
-			}
-			text_x = row_x + row_w * 21 / 100;
-			if (text_w < well) {
-				text_x += (well - text_w) / 2;
-			}
-			text_y = row_y + (row_h - text_h_row) / 2;
-			lfx_image_blit_font(
-				rgba,
-				width,
-				height,
-				font,
-				font_size,
-				labels[i],
-				text_x,
-				text_y,
-				text_h_row,
-				ink_r,
-				ink_g,
-				ink_b
-			);
+			canvas_label(rgba, width, height, labels[i], row_x + row_w * 21 / 100,
+				row_y + row_h / 4, row_w * 56 / 100, row_h / 2,
+				(gint)i == selected ? (Color){ 255, 230, 180, 255 } : WHITE);
 			row_y += row_h + row_step;
 		}
-		for (i = 0; i < 5; i++) {
+		for (i = 0; i < G_N_ELEMENTS(owned); i++) {
 			g_free(owned[i]);
 		}
 	}
@@ -1112,9 +1072,7 @@ composite_hud_art(
 	gint        width,
 	gint        height
 ){
-	const guint8 *font;
 	const gchar *icon, *weapon;
-	gsize size;
 	gchar name[64];
 	gint values[4], scale, i;
 	gint slots[] = { 1, 4, 9, 11 };
@@ -1155,21 +1113,16 @@ composite_hud_art(
 	if (rocket) {
 		slots[2] = 17;
 	}
-	font = lfx_shell_menu_art(self->shell, "rfpc-medium.vf", &size);
-	for (i = 0; font && i < (melee ? 2 : rocket || self->in_vehicle ? 3 : 4); i++) {
+	for (i = 0; i < (melee ? 2 : rocket || self->in_vehicle ? 3 : 4); i++) {
 		gint id = slots[i];
 		gint h = self->hud_xy[id + 1][1] * scale;
 		gint x, y;
 
 		g_snprintf(name, sizeof(name), "%d", values[i]);
-		while (h > 1 && lfx_image_font_width(font, size, name, h) > (self->hud_xy[id + 1][0] - 6) * scale) {
-			h--;
-		}
 		x = (i < 2 ? 0 : width - 640 * scale) + self->hud_xy[id][0] * scale;
-		x += (self->hud_xy[id + 1][0] * scale - lfx_image_font_width(font, size, name, h)) / 2;
-		y = self->hud_xy[id][1] * scale + (self->hud_xy[id + 1][1] * scale - h) / 2;
-		lfx_image_blit_font(rgba, width, height, font, size, name, x + 1, y + 1, h, 0, 0, 0);
-		lfx_image_blit_font(rgba, width, height, font, size, name, x, y, h, 255, 255, 200);
+		y = self->hud_xy[id][1] * scale;
+		canvas_label(rgba, width, height, name, x, y, self->hud_xy[id + 1][0] * scale, h,
+			(Color){ 255, 255, 200, 255 });
 	}
 }
 
@@ -1295,6 +1248,10 @@ export_frame(
  * 32 MiB per upload even when only a few small gauges are visible. */
 typedef struct {
 	guint texture;
+	GHashTable *labels;
+	LfxMovie *movie;
+	Texture2D screen;
+	Shader grade;
 	gint width, height;
 	gint health, armor, ammo, reserve, rockets;
 	gboolean dead, hit, vehicle, apc;
@@ -1304,11 +1261,20 @@ typedef struct {
 static void
 overlay_clear(LfxOverlay *overlay)
 {
+	if (overlay->screen.id) {
+		UnloadTexture(overlay->screen);
+		overlay->screen.id = 0;
+	}
+	if (overlay->grade.id) {
+		UnloadShader(overlay->grade);
+		overlay->grade.id = 0;
+	}
 	if (overlay->texture) {
 		grl_rlgl_unload_texture(overlay->texture);
 		overlay->texture = 0;
 	}
 	g_clear_pointer(&overlay->weapon, g_free);
+	g_clear_pointer(&overlay->labels, g_hash_table_unref);
 }
 
 G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(LfxOverlay, overlay_clear)
@@ -1323,11 +1289,6 @@ overlay_changed(LfxOverlay *overlay, LfxSession *self)
 	gint armor = (gint)ceilf(self->armor);
 	gint ammo = lfx_session_get_ammo(self);
 
-	if (overlay->width != self->ran_width || overlay->height != self->ran_height) {
-		overlay_clear(overlay);
-		overlay->width = self->ran_width;
-		overlay->height = self->ran_height;
-	}
 	if (!self->level) {
 		g_clear_pointer(&overlay->weapon, g_free);
 		return TRUE;
@@ -1352,6 +1313,7 @@ overlay_changed(LfxOverlay *overlay, LfxSession *self)
 	return TRUE;
 }
 
+#include "lfx-options.inc"
 #include "lfx-pause.inc"
 
 /* A short duct can put the standing eye through its roof. Older saves
@@ -1401,7 +1363,7 @@ lfx_session_eye_y(LfxSession *self)
  * terminal with the actual trigger distance, keeping movement and use
  * under player control. */
 static gboolean
-draw_terminal(LfxSession *self)
+draw_terminal(LfxSession *self, GHashTable *labels)
 {
 	g_autoptr(GrlColor) panel = NULL;
 	g_autoptr(GrlColor) accent = NULL;
@@ -1433,13 +1395,13 @@ draw_terminal(LfxSession *self)
 	grl_rlgl_disable_depth_test();
 	grl_draw_rectangle(left, top, width, 184, panel);
 	grl_draw_rectangle(left, top, width, 4, accent);
-	grl_draw_text("WARHEAD CONTROL", left + 16, top + 22, 24, accent);
-	grl_draw_text(status, left + 16, top + 68, 18, text);
-	grl_draw_text(ready ? TextFormat("Press %s to disarm", self->family ?
+	hud_text(labels, "WARHEAD CONTROL", left + 16, top + 22, 24, accent);
+	hud_text(labels, status, left + 16, top + 68, 18, text);
+	hud_text(labels, ready ? TextFormat("Press %s to disarm", self->family ?
 		lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_DOWN) : "E") : fabsf(angle) < 0.16f ?
 		"Move forward" : angle > 0 ? "Turn right" : "Turn left", left + 16, top + 116, 22, text);
 	if (self->paused) {
-		draw_pause(self);
+		draw_pause(self, labels);
 	}
 	rlDrawRenderBatchActive();
 	grl_rlgl_enable_depth_test();
@@ -1455,6 +1417,9 @@ draw_view(
 	LfxSession   *self,
 	const gchar  *banner
 ){
+	LfxCameraPose pose;
+	gboolean cinematic = self->level && lfx_level_camera(self->level, &pose);
+
 	/*
 	 * Clear whatever framebuffer is bound.  lrg_window_clear() always
 	 * clears the window, so a screenshot drawn into a render texture
@@ -1466,16 +1431,41 @@ draw_view(
 	 * depth range in front of the camera.
 	 */
 	grl_rlgl_set_clip_planes(0.05, 200.0);
+	if (cache->width != self->ran_width || cache->height != self->ran_height) {
+		overlay_clear(cache);
+		cache->width = self->ran_width;
+		cache->height = self->ran_height;
+	}
+	if (!cache->labels) {
+		cache->labels = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, free_label);
+	}
 	grl_draw_clear_background(sky);
+	if (cache->movie && cache->movie->player) {
+		Texture2D tex = cache->movie->picture;
+		gfloat scale = MIN((gfloat)cache->width / tex.width, (gfloat)cache->height / tex.height);
+		gfloat w = tex.width * scale, h = tex.height * scale;
+
+		grl_rlgl_disable_depth_test();
+		ClearBackground(BLACK);
+		DrawTexturePro(tex, (Rectangle){ 0, 0, tex.width, tex.height },
+			(Rectangle){ (cache->width - w) / 2, (cache->height - h) / 2, w, h }, (Vector2){ 0, 0 }, 0, WHITE);
+		if (lrg_video_player_get_position(cache->movie->player) < 4) {
+			ui_text(cache->labels, self->family ? TextFormat("%s: Skip",
+				lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_DOWN)) :
+				"Esc: Skip", 18, cache->height - 42, 20, WHITE);
+		}
+		rlDrawRenderBatchActive();
+		return;
+	}
 	if (self->credits) {
 		gint x;
 		gint y;
 
 		x = MAX(16, self->ran_width / 2 - 160);
 		y = MAX(16, self->ran_height / 2 - 48);
-		grl_draw_text("Campaign complete", x, y, 30, hud);
-		grl_draw_text("librefaction", x, y + 46, 20, hud);
-		grl_draw_text(self->menu_play ? TextFormat("%s: Menu", self->family ?
+		hud_text(cache->labels, "Campaign complete", x, y, 30, hud);
+		hud_text(cache->labels, "librefaction", x, y + 46, 20, hud);
+		hud_text(cache->labels, self->menu_play ? TextFormat("%s: Menu", self->family ?
 			lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_DOWN) : "Enter") :
 			TextFormat("%s: Exit", self->family ?
 			lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_MIDDLE_RIGHT) : "Esc"),
@@ -1483,7 +1473,7 @@ draw_view(
 		rlDrawRenderBatchActive();
 		return;
 	}
-	if (draw_terminal(self)) {
+	if (draw_terminal(self, cache->labels)) {
 		return;
 	}
 	grl_camera3d_begin(camera);
@@ -1498,9 +1488,9 @@ draw_view(
 		grl_rlgl_matrix_mode(GRL_RLGL_MODELVIEW);
 		lfx_level_draw_nearby(
 			self->level,
-			self->feet[0],
-			lfx_session_eye_y(self),
-			self->feet[2],
+			cinematic ? pose.eye[0] : self->feet[0],
+			cinematic ? pose.eye[1] : lfx_session_eye_y(self),
+			cinematic ? pose.eye[2] : self->feet[2],
 			/* The cable span is longer than the indoor draw radius. */
 			g_strcmp0(lfx_level_get_file_name(self->level), "L12S1.rfl") == 0 ? 220.0f : 80.0f
 		);
@@ -1515,7 +1505,7 @@ draw_view(
 		grl_rlgl_matrix_mode(GRL_RLGL_PROJECTION);
 		grl_rlgl_pop_matrix();
 		grl_rlgl_matrix_mode(GRL_RLGL_MODELVIEW);
-		if (!self->in_vehicle && !self->dead && !self->holstered && self->weapon_name) {
+		if (!cinematic && !self->in_vehicle && !self->dead && !self->holstered && self->weapon_name) {
 			const gchar *action;
 			gfloat seconds;
 
@@ -1551,9 +1541,20 @@ draw_view(
 		}
 	}
 	grl_camera3d_end(camera);
+	if (self->level) {
+		grade_view(cache, self);
+	}
+	if (cinematic) {
+		grl_rlgl_disable_depth_test();
+		ui_text(cache->labels, self->family ? TextFormat("%s: Skip",
+			lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_DOWN)) :
+			"Esc: Skip", 18, cache->height - 42, 20, WHITE);
+		rlDrawRenderBatchActive();
+		return;
+	}
 	/*
 	 * The PNG is this same buffer.  The menu is the install plate
-	 * and the four bars.  The HUD is the install health, ammo, and
+	 * and the menu buttons. The HUD is the install health, ammo, and
 	 * weapon members.  A 3D texel grid and a 16-step stamp are not
 	 * that paint.  DrawTexture writes the window, which the owned
 	 * FBO does not see.  This quad is the same batch the room uses,
@@ -1635,31 +1636,36 @@ draw_overlay:
 		}
 	}
 	if (!self->level) {
-		if (lfx_shell_has_pending_start(self->shell)) {
-			grl_draw_text("Loading...", 16, self->ran_height - 40, 20, hud);
+		grl_rlgl_disable_depth_test();
+		grade_view(cache, self);
+		if (self->editing_options) {
+			draw_options(self, cache->labels);
+		} else if (lfx_shell_has_pending_start(self->shell)) {
+			hud_text(cache->labels, "Loading...", 16, self->ran_height - 40, 20, hud);
 		} else if (lfx_shell_get_mode(self->shell) == LFX_SHELL_LOAD) {
-			grl_draw_text(TextFormat("Load failed. %s: Back", self->family ?
+			hud_text(cache->labels, TextFormat("Load failed. %s: Back", self->family ?
 				lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) : "Esc"),
 				16, self->ran_height - 40, 20, hud);
 		} else if (self->family) {
-			grl_draw_text(TextFormat("%s: Select    %s: Back",
+			hud_text(cache->labels, TextFormat("%s: Select    %s: Back",
 				lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_DOWN),
 				lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_RIGHT)),
 				16, self->ran_height - 32, 18, hud);
 		}
+		rlDrawRenderBatchActive();
 		return;
 	}
 	grl_rlgl_disable_depth_test();
 	if (banner && *banner) {
-		grl_draw_text(banner, 16, self->ran_height - 48, 20, hud);
+		hud_text(cache->labels, banner, 16, self->ran_height - 48, 20, hud);
 	}
 	if (self->dead) {
 		gint x, y;
 
 		x = MAX(16, self->ran_width / 2 - 150);
 		y = MAX(16, self->ran_height / 2 - 30);
-		grl_draw_text("You died", x, y, 30, hud);
-		grl_draw_text(self->family ? TextFormat("%s: Retry    %s: Pause",
+		hud_text(cache->labels, "You died", x, y, 30, hud);
+		hud_text(cache->labels, self->family ? TextFormat("%s: Retry    %s: Pause",
 			lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_DOWN),
 			lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_MIDDLE_RIGHT)) :
 			"Enter to retry    F9 to load", x, y + 40, 20, hud);
@@ -1667,13 +1673,13 @@ draw_overlay:
 		guint row;
 
 		DrawRectangle(10, 80, MIN(440, self->ran_width - 20), 152, (Color){ 0, 0, 0, 190 });
-		grl_draw_text("Recent messages", 18, 88, 20, hud);
+		hud_text(cache->labels, "Recent messages", 18, 88, 20, hud);
 		for (row = 0; row < G_N_ELEMENTS(self->messages); row++) {
-			grl_draw_text(self->messages[row], 18, 116 + row * 22, 17, hud);
+			hud_text(cache->labels, self->messages[row], 18, 116 + row * 22, 17, hud);
 		}
 	}
 	if (self->paused) {
-		draw_pause(self);
+		draw_pause(self, cache->labels);
 	}
 	rlDrawRenderBatchActive();
 	grl_rlgl_enable_depth_test();
@@ -1728,8 +1734,9 @@ step_look(LfxSession *self)
 		self->look_ready = TRUE;
 		return;
 	}
-	self->yaw += grl_vector2_get_x(delta) * MOUSE_SENS;
-	self->pitch -= grl_vector2_get_y(delta) * MOUSE_SENS;
+	self->yaw += grl_vector2_get_x(delta) * MOUSE_SENS * self->options.value[LFX_MOUSE] / 100;
+	self->pitch -= grl_vector2_get_y(delta) * MOUSE_SENS * self->options.value[LFX_MOUSE] / 100 *
+		(self->options.value[LFX_INVERT] ? -1 : 1);
 	if (self->pitch > MAX_PITCH) {
 		self->pitch = MAX_PITCH;
 	}
@@ -3866,8 +3873,10 @@ pad_motion(LfxSession *self, LfxMove move, gfloat dt)
 	const LfxPad *pad = &self->pad;
 	gfloat scale = CLAMP(dt, 0.0f, 0.1f) * (LFX_PAD_HELD(pad, LEFT_FACE_UP) ? 0.3f : 1.0f);
 
+	scale *= self->options.value[LFX_STICK_SPEED] / 100.0f;
 	self->yaw += pad->turn * scale * 3.6f;
-	self->pitch = CLAMP(self->pitch + pad->pitch * scale * 2.7f, -MAX_PITCH, MAX_PITCH);
+	self->pitch = CLAMP(self->pitch + pad->pitch * scale *
+		(self->options.value[LFX_INVERT] ? -2.7f : 2.7f), -MAX_PITCH, MAX_PITCH);
 	if (LFX_PAD_PRESS(pad, LEFT_FACE_DOWN)) {
 		self->pitch = 0;
 	}
@@ -3942,7 +3951,8 @@ step_play(
 	}
 	/* Each new press fires immediately. Holding the rifle repeats
 	 * at a fixed interval independent of the display refresh rate. */
-	fire = edge_down(grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_LEFT) || self->wish_fire ||
+	self->skip_click &= grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_LEFT);
+	fire = edge_down((!self->skip_click && grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_LEFT)) || self->wish_fire ||
 		LFX_PAD_HELD(pad, RIGHT_TRIGGER_2),
 		&self->fire_latch);
 	if (edge_down(grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_RIGHT) ||
@@ -5734,6 +5744,7 @@ lfx_session_tick(
 	 * does not skip the map.  Heal and a granted item still run.
 	 */
 	if (self->level) {
+		lfx_level_cinema_enable(self->level, self->interactive);
 		lfx_level_step_scripts(self->level, self->feet, use, self->in_vehicle, dt,
 			play_scene_sound, self->effects);
 	}
@@ -5961,6 +5972,52 @@ lfx_session_present(
 
 #include "lfx-control.inc"
 
+/* Keep the body parked. A skip advances the same sequence of cues in
+ * bounded steps, without playing the remaining speech all at once. */
+static void
+step_cinema(LfxSession *owner, LfxSession *play, GPtrArray *effects, gfloat dt, gboolean skip)
+{
+	guint i;
+	gint exit_index = lfx_level_cinema_exit(play->level);
+
+	if (skip && effects) {
+		for (i = LFX_N_EFFECTS; i < effects->len; i++) {
+			grl_sound_stop(effects->pdata[i]);
+		}
+	}
+	do {
+		gfloat step = lfx_level_cinema_step(play->level, skip ? 1.0f / 15 : dt);
+
+		lfx_level_step_scripts(play->level, play->feet, FALSE, play->in_vehicle, step,
+			play_scene_sound, skip ? NULL : effects);
+		if (lfx_level_camera(play->level, NULL)) {
+			lfx_level_step_combat(play->level, play->feet[0], play->feet[1], play->feet[2],
+				step, NULL, NULL, NULL);
+		}
+		if (exit_index >= 0 && !lfx_level_camera(play->level, NULL)) {
+			/* Automatic cinematic loads may start inside the spawn volume. */
+			lfx_level_trigger_arm(play->level, (guint)exit_index);
+			play->exit_delay = 0;
+			fire_exit(play, (guint)exit_index, TRUE);
+			break;
+		}
+		if (exit_index < 0 && play->exit_delay > 0) {
+			play->exit_delay -= step;
+			if (play->exit_delay <= 0.001f) {
+				play->exit_delay = 0;
+				fire_exit(play, play->exit_trigger, TRUE);
+				break;
+			}
+		}
+	} while (skip && lfx_level_camera(play->level, NULL));
+	play->look_ready = FALSE;
+	play->skip_click = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+	play->jump_latch = IsKeyDown(KEY_SPACE);
+	if (owner != play && !lfx_level_camera(play->level, NULL) && !g_strcmp0(play->shot, "next level")) {
+		lfx_shell_note_advanced(owner->shell);
+	}
+}
+
 gboolean
 lfx_session_run(
 	LfxSession *self,
@@ -5982,6 +6039,8 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 	g_autoptr(LrgGrlWindow) window = NULL;
 	g_auto(LfxOverlay) overlay = { 0 };
 	g_autoptr(GPtrArray) effects = NULL;
+	g_auto(LfxMovie) movie = { 0 };
+	g_autofree gchar *options_path = g_build_filename(g_get_user_config_dir(), "librefaction", "options.ini", NULL);
 	g_autoptr(GrlCamera3D) camera = NULL;
 	g_autoptr(GrlColor) sky = NULL;
 	g_autoptr(GrlColor) hud = NULL;
@@ -6033,8 +6092,15 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 		return FALSE;
 	}
 	grl = lrg_grl_window_get_grl_window(window);
+	overlay.movie = &movie;
+	if (!controlled) {
+		lfx_options_load(&self->options, options_path);
+	}
 	if (!silent) {
 		effects = lfx_effects_open(self->install);
+		if (effects) {
+			SetMasterVolume(self->options.value[LFX_VOLUME] / 100.0f);
+		}
 	}
 	lrg_window_set_target_fps(LRG_WINDOW(window), 60);
 	/*
@@ -6180,7 +6246,7 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 				self->family = lrg_controller_monitor_get_family(monitor);
 			}
 		}
-		if (self->level == NULL && self->shell != NULL) {
+		if (self->level == NULL && self->shell != NULL && !movie.player) {
 			/* Only menu sessions own the front-end input loop. */
 			gboolean playing;
 			LfxShellMode mode;
@@ -6190,8 +6256,16 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 			mode = lfx_shell_get_mode(self->shell);
 			row = lfx_shell_get_cursor(self->shell);
 			sub = lfx_shell_get_sub_cursor(self->shell);
-			lfx_shell_apply_script(self->shell, frame);
-			lfx_shell_input_pad(self->shell, &pad);
+			if (self->editing_options) {
+				options_input(self, &pad, options_path);
+			} else {
+				lfx_shell_apply_script(self->shell, frame);
+				lfx_shell_input_pad(self->shell, &pad);
+				if (lfx_shell_take_options(self->shell)) {
+					self->editing_options = TRUE;
+					self->option_row = 0;
+				}
+			}
 			if (!playing) {
 				blocked = pad.held;
 			}
@@ -6220,6 +6294,18 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 		if (play == NULL) {
 			play = self;
 		}
+		play->options = self->options;
+		if (movie.player) {
+			play->ran_width = self->ran_width;
+			play->ran_height = self->ran_height;
+			play->family = self->family;
+			movie_step(&movie, dt, skip_pressed(&pad));
+			blocked = pad.held;
+			play->look_ready = FALSE;
+			play->skip_click = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+			play->jump_latch = IsKeyDown(KEY_SPACE);
+			goto present;
+		}
 		if (controlled && !play->level) {
 			g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "No active playtest level");
 			return FALSE;
@@ -6227,6 +6313,7 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 		if (play->level != NULL) {
 			gboolean was_paused = play->paused;
 
+			play->interactive = !controlled;
 			play->pad = pad;
 			play->family = self->family;
 			play->pad.held &= ~blocked;
@@ -6237,6 +6324,14 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 			play->menu_play = play != self;
 			play->ran_width = self->ran_width;
 			play->ran_height = self->ran_height;
+			if (!controlled && lfx_level_camera(play->level, NULL)) {
+				step_cinema(self, play, effects, dt, !play->options.value[LFX_CINEMATICS] || skip_pressed(&pad));
+				if (play != self && !loaded_session(self)) {
+					play = self;
+				}
+				blocked = pad.held;
+				goto present;
+			}
 			/* Start the observer and renderer at the same proof location. */
 			if (!frame && g_getenv("LIBREFACTION_PROOF_FEET")) {
 				gfloat px, py, pz, yaw, pitch;
@@ -6269,7 +6364,10 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 				}
 				ctl.remaining--;
 			}
-			if (play->credits ? (IsKeyPressed(KEY_ESCAPE) || LFX_PAD_PRESS(&pad, MIDDLE_RIGHT) ||
+			if (play->editing_options) {
+				options_input(play, &pad, options_path);
+				self->options = play->options;
+			} else if (play->credits ? (IsKeyPressed(KEY_ESCAPE) || LFX_PAD_PRESS(&pad, MIDDLE_RIGHT) ||
 				LFX_PAD_PRESS(&pad, RIGHT_FACE_DOWN)) : pause_input(play, ctl.first ? ctl.action : "")) {
 				if (play == self || controlled) {
 					break;
@@ -6303,10 +6401,20 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 				play->effects = effects;
 				(void)lfx_session_frame_loaded(self, dt);
 				play->effects = NULL;
+				if (play->level && !play->options.value[LFX_CINEMATICS] && lfx_level_camera(play->level, NULL)) {
+					step_cinema(self, play, effects, dt, TRUE);
+					if (play != self && !loaded_session(self)) {
+						play = self;
+					}
+				}
 			}
 			ctl.first = FALSE;
+			if (play->credits && !controlled && !play->ending_shown && play->options.value[LFX_CINEMATICS]) {
+				play->ending_shown = TRUE;
+				movie_open(&movie, self->install, "end.bik", effects != NULL);
+			}
 		}
-		look_vector(play, &look[0], &look[1], &look[2]);
+present:
 		if (play->level != NULL && frame == 0) {
 			/*
 			 * The face bitmaps were decoded when the install
@@ -6316,18 +6424,27 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 			lfx_level_upload_decoded(play->level);
 		}
 
-		grl_camera3d_set_position_xyz(
-			camera,
-			play->feet[0],
-			lfx_session_eye_y(play),
-			play->feet[2]
-		);
-		grl_camera3d_set_target_xyz(
-			camera,
-			play->feet[0] + look[0],
-			lfx_session_eye_y(play) + look[1],
-			play->feet[2] + look[2]
-		);
+		{
+			LfxCameraPose pose;
+			g_autoptr(GrlVector3) up = NULL;
+
+			if (!play->level || !lfx_level_camera(play->level, &pose)) {
+				pose.eye[0] = play->feet[0];
+				pose.eye[1] = lfx_session_eye_y(play);
+				pose.eye[2] = play->feet[2];
+				look_vector(play, &look[0], &look[1], &look[2]);
+				memcpy(pose.forward, look, sizeof(look));
+				pose.up[0] = pose.up[2] = 0;
+				pose.up[1] = 1;
+				pose.fov = play->options.value[LFX_FOV];
+			}
+			up = grl_vector3_new(pose.up[0], pose.up[1], pose.up[2]);
+			grl_camera3d_set_up(camera, up);
+			grl_camera3d_set_fovy(camera, pose.fov);
+			grl_camera3d_set_position_xyz(camera, pose.eye[0], pose.eye[1], pose.eye[2]);
+			grl_camera3d_set_target_xyz(camera, pose.eye[0] + pose.forward[0],
+				pose.eye[1] + pose.forward[1], pose.eye[2] + pose.forward[2]);
+		}
 
 		lrg_window_begin_frame(LRG_WINDOW(window));
 		/*
@@ -6536,6 +6653,10 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 						lfx_shell_get_difficulty(self->shell)
 					);
 					lfx_level_upload_decoded(started_play->level);
+					if (!controlled && self->options.value[LFX_CINEMATICS] &&
+						lfx_shell_get_mode(self->shell) == LFX_SHELL_CAMPAIGN) {
+						movie_open(&movie, self->install, "intro.bik", effects != NULL);
+					}
 					g_print(
 						"started %s difficulty %d\n",
 						lfx_level_get_file_name(started_play->level),

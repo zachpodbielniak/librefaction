@@ -13,6 +13,7 @@
 #include "librefaction.h"
 #include "lfx-window-private.h"
 #include "lfx-pad-private.h"
+#include "lfx-options-private.h"
 #include "lfx-menu-layout-private.h"
 
 #include <string.h>
@@ -20,6 +21,7 @@
 struct _LfxShell {
 	GObject     parent_instance;
 	LfxPad      pad;
+	gboolean    options_requested;
 	LfxInstall *install;
 	gint        width;
 	gint        height;
@@ -58,7 +60,7 @@ static gboolean start_named_mode(LfxShell *self, LfxShellMode mode, GError **err
 /*
  * Rows the existing start calls use.  0 is New Game, which loads
  * L1S1.  1 is Training.  2 and 3 host deathmatch and capture the
- * flag.  The painted front page is New, Load, Multi, Training, Quit.
+ * flag. The window inserts Options just before the public Quit row.
  */
 static const gchar * const entry_labels[] = {
 	"New Game",
@@ -1280,6 +1282,16 @@ lfx_shell_paint(
 	}
 }
 
+/* The window owns the settings shared with the paused game. */
+gboolean
+lfx_shell_take_options(LfxShell *self)
+{
+	gboolean requested = self->options_requested;
+
+	self->options_requested = FALSE;
+	return requested;
+}
+
 void
 lfx_shell_input_pad(LfxShell *self, const LfxPad *pad)
 {
@@ -1297,7 +1309,7 @@ lfx_shell_input_pad(LfxShell *self, const LfxPad *pad)
 		gboolean click;
 
 		/* A stationary pointer must not undo keyboard navigation. */
-		rows = !self->sub_menu ? 5 : self->mode == LFX_SHELL_MULTI ? 2 : 3;
+		rows = !self->sub_menu ? 6 : self->mode == LFX_SHELL_MULTI ? 2 : 3;
 		box = lfx_menu_layout(self->width, self->height, rows);
 		x = grl_input_get_mouse_x();
 		y = grl_input_get_mouse_y();
@@ -1335,7 +1347,7 @@ lfx_shell_input_pad(LfxShell *self, const LfxPad *pad)
 					self->sub_cursor = n_sub - 1;
 				}
 			} else {
-				lfx_shell_move_cursor(self, -1);
+				self->cursor = (self->cursor + rows - 1) % rows;
 			}
 		}
 		if (pad->navigation > 0 || grl_input_is_key_pressed(GRL_KEY_DOWN) || grl_input_is_key_pressed(GRL_KEY_S)) {
@@ -1350,7 +1362,7 @@ lfx_shell_input_pad(LfxShell *self, const LfxPad *pad)
 					self->sub_cursor = 0;
 				}
 			} else {
-				lfx_shell_move_cursor(self, 1);
+				self->cursor = (self->cursor + 1) % rows;
 			}
 		}
 		if (back && self->sub_menu) {
@@ -1399,7 +1411,12 @@ lfx_shell_input_pad(LfxShell *self, const LfxPad *pad)
 				}
 				return;
 			}
-			if (!lfx_shell_choose_front(self, (guint)self->cursor, &error)) {
+			/* Keep the public five-entry API's Quit index stable. */
+			if (self->cursor == 4) {
+				self->options_requested = TRUE;
+				return;
+			}
+			if (!lfx_shell_choose_front(self, MIN((guint)self->cursor, 4u), &error)) {
 				/*
 				 * Front-page Enter uses New, Load, Multi, and
 				 * Quit.  New opens Easy, Medium, and Hard.
@@ -1478,7 +1495,7 @@ lfx_shell_apply_script(
 				self->sub_cursor = 0;
 			}
 		} else {
-			lfx_shell_move_cursor(self, 1);
+			self->cursor = (self->cursor + 1) % 6;
 		}
 	} else if (g_ascii_strcasecmp(tokens[frame], "up") == 0) {
 		if (self->sub_menu) {
@@ -1492,7 +1509,7 @@ lfx_shell_apply_script(
 				self->sub_cursor = n_sub - 1;
 			}
 		} else {
-			lfx_shell_move_cursor(self, -1);
+			self->cursor = (self->cursor + 5) % 6;
 		}
 	} else if (g_ascii_strcasecmp(tokens[frame], "enter") == 0) {
 		/*
@@ -1512,7 +1529,11 @@ lfx_shell_apply_script(
 			self->pending_mode = self->mode;
 			self->pending_start = TRUE;
 		} else {
-			(void)lfx_shell_choose_front(self, (guint)self->cursor, NULL);
+			if (self->cursor == 4) {
+				self->options_requested = TRUE;
+			} else {
+				(void)lfx_shell_choose_front(self, MIN((guint)self->cursor, 4u), NULL);
+			}
 		}
 	}
 	g_strfreev(tokens);

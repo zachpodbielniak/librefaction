@@ -21,7 +21,7 @@ PROJECT_ROOT := $(realpath $(CONFIG_MK_PATH))
 
 VERSION_MAJOR := 0
 VERSION_MINOR := 1
-VERSION_MICRO := 21
+VERSION_MICRO := 22
 VERSION := $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 API_VERSION := 1
 SO_VERSION := 0
@@ -115,7 +115,7 @@ CRISPY_DIR := $(LIBREGNUM_DIR)/deps/crispy
 # Steam/CAD/MCP stay off.  Gameplay does not need them, and other agents
 # are landing unrelated work on libregnum master.
 AI ?= 0
-LRG_MAKE_FLAGS := DEBUG=$(DEBUG) SANITIZE=$(SANITIZED) STEAM=0 CAD=0 MCP=0 AI=$(AI) \
+LRG_MAKE_FLAGS := DEBUG=$(DEBUG) SANITIZE=$(SANITIZED) STEAM=0 CAD=0 MCP=0 FFMPEG=1 AI=$(AI) \
 	BUILD_GIR=$(BUILD_GIR) BUILD_EXAMPLES=0 BUILD_TESTS=0
 ifneq ($(AI_GLIB_DIR),)
 LRG_MAKE_FLAGS += AI_GLIB_DIR=$(abspath $(AI_GLIB_DIR))
@@ -125,7 +125,8 @@ endif
 # pkg-config dependencies
 # =============================================================================
 
-DEPS_REQUIRED := glib-2.0 gobject-2.0 gio-2.0 gmodule-2.0 json-glib-1.0
+DEPS_REQUIRED := glib-2.0 gobject-2.0 gio-2.0 gmodule-2.0 json-glib-1.0 cairo \
+	libavformat libavcodec libavutil libswscale libswresample
 
 define check_dep
 $(if $(shell $(PKG_CONFIG) --exists $(1) && echo yes),,$(error Missing dependency: $(1) (install the Fedora -devel package providing $(1).pc)))

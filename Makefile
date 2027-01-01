@@ -154,6 +154,8 @@ print-deps:
 	@echo "Fedora packages to build librefaction:"
 	@echo "  gcc make pkgconf-pkg-config git"
 	@echo "  glib2-devel json-glib-devel gobject-introspection-devel"
+	@echo "  cairo-devel google-noto-sans-vf-fonts"
+	@echo "  libavformat-free-devel libavcodec-free-devel libavutil-free-devel libswscale-free-devel libswresample-free-devel (or ffmpeg-devel)"
 	@echo "  mesa-libGL-devel mesa-libEGL-devel"
 	@echo "  libX11-devel libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel"
 	@echo "  wayland-devel wayland-protocols-devel libxkbcommon-devel"

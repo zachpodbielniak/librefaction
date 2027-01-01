@@ -3,6 +3,16 @@
 #pragma once
 
 typedef struct {
+	gfloat eye[3], forward[3], up[3], fov;
+} LfxCameraPose;
+
+gboolean lfx_level_camera(LfxLevel *level, LfxCameraPose *pose);
+void lfx_level_cinema_enable(LfxLevel *level, gboolean enabled);
+gfloat lfx_level_cinema_step(LfxLevel *level, gfloat dt);
+gboolean lfx_level_cinema_start(LfxLevel *level, gint uid);
+gint lfx_level_cinema_exit(LfxLevel *level);
+
+typedef struct {
 	gchar *kind, *weapon, *ammo_for, *sound;
 	gint count;
 } LfxPickup;

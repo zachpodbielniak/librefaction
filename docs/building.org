@@ -18,8 +18,12 @@ Add these to the image build.  A transient =bootc usr-overlay= is only for a pac
 | OpenGL and X11 (via graylib) | =mesa-libGL-devel mesa-libEGL-devel libX11-devel libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel= |
 | Wayland mouse lock | =wayland-devel wayland-protocols-devel libxkbcommon-devel= |
 | libregnum extras | =openssl-devel sqlite-devel zlib-ng-compat-devel= |
+| Font rasterization | =cairo-devel google-noto-sans-vf-fonts= |
+| Installed movies | =libavformat-free-devel libavcodec-free-devel libavutil-free-devel libswscale-free-devel libswresample-free-devel= or =ffmpeg-devel= |
 | =make test-window= private display | =mutter dbus-daemon= |
 | Optional libregnum decision providers | =libsoup3-devel libxml2-devel libdex-devel gstreamer1-devel gstreamer1-plugins-base-devel= |
+
+The engine build enables =FFMPEG= for Bink playback. Run =LIBREFACTION_TEST_MEDIA=1 make tests= with an installed PC copy to exercise both movie decoders and all twelve campaign camera tables. These checks open no sound device.
 
 * Distrobox
 
