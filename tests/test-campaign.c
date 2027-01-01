@@ -1516,9 +1516,18 @@ walk_to_exit(
 					for (wait = 0; wait < 45; wait++) {
 						control_frame(menu, LFX_MOVE_NONE, FALSE, FALSE);
 					}
-					if (!g_ascii_strcasecmp(lfx_session_get_weapon(session), "heavy_machine_gun") &&
-						lfx_session_get_ammo(session) > 0) {
-						break;
+					if (!g_ascii_strcasecmp(lfx_session_get_weapon(session), "heavy_machine_gun")) {
+						/* The previous encounter can empty the belt while
+						 * leaving a full reserve. Reload after switching. */
+						if (!lfx_session_get_ammo(session)) {
+							control_frame(menu, LFX_MOVE_RELOAD, FALSE, FALSE);
+							for (wait = 0; wait < 82; wait++) {
+								control_frame(menu, LFX_MOVE_NONE, FALSE, FALSE);
+							}
+						}
+						if (lfx_session_get_ammo(session) > 0) {
+							break;
+						}
 					}
 				}
 			}
