@@ -17,6 +17,7 @@
 #include "librefaction.h"
 #include "lfx-menu-layout-private.h"
 #include "lfx-window-private.h"
+#include "lfx-pad-private.h"
 #include "formats/lfx-level-private.h"
 #include "lfx-effects.inc"
 
@@ -86,6 +87,7 @@ extern LfxGlEnum glCheckFramebufferStatus(LfxGlEnum target);
 #define EYE_HEIGHT (1.6f)
 #define CAPSULE_RADIUS (0.35f)
 #define CAPSULE_HEIGHT (1.8f)
+#define CROUCH_HEIGHT (1.1f)
 #define WALK_SPEED (4.5f)
 #define SPRINT_SPEED (7.5f)
 #define GRAVITY (12.0f)
@@ -143,6 +145,14 @@ typedef struct {
 
 struct _LfxSession {
 	GObject                 parent_instance;
+	LfxPad                  pad;
+	LrgControllerFamily     family;
+	gboolean                pad_help;
+	gboolean                pad_staged;
+	gboolean                analog_walk;
+	gboolean                crouched;
+	gboolean                holstered;
+	gchar                   messages[5][128];
 	LfxEntry                entry;
 	LfxInstall             *install;
 	LfxInstall             *campaign;
@@ -267,7 +277,8 @@ rebind_body(LfxSession *self)
 	if (world == NULL) {
 		return;
 	}
-	self->body = lrg_character_controller_new(self->driving ? 0.9f : CAPSULE_RADIUS, CAPSULE_HEIGHT);
+	self->body = lrg_character_controller_new(self->driving ? 0.9f : CAPSULE_RADIUS,
+		self->crouched && !self->in_vehicle ? CROUCH_HEIGHT : CAPSULE_HEIGHT);
 	lrg_character_controller_set_step_height(self->body, STEP_HEIGHT);
 	lrg_character_controller_set_max_slope(self->body, MAX_SLOPE);
 	lrg_character_controller_set_world(self->body, world);
@@ -622,9 +633,16 @@ banner_text(LfxSession *self)
 	if (self->notice_time > 0) {
 		return g_strdup(self->notice);
 	}
+	if (self->holstered && !self->in_vehicle) {
+		return g_strdup("Holstered");
+	}
 	if (!self->in_vehicle && self->weapon_name && !is_charge(self->weapon_name) &&
 		!self->ammo && g_ascii_strcasecmp(self->weapon_name, "Riot Stick")) {
-		return g_strdup(self->reserve ? "R  Reload" : "Out of ammunition");
+		if (!self->reserve) {
+			return g_strdup("Out of ammunition");
+		}
+		return g_strdup_printf("%s  Reload", self->family ?
+			lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_UP) : "R");
 	}
 	return NULL;
 }
@@ -1345,6 +1363,7 @@ gfloat
 lfx_session_eye_y(LfxSession *self)
 {
 	gfloat base = self->feet[1];
+	gfloat eye = self->crouched ? 0.9f : EYE_HEIGHT;
 	gfloat origin[3] = { self->feet[0], base + 0.1f, self->feet[2] };
 	const gfloat down[3] = { 0, -1, 0 };
 	LrgCollisionMesh *mesh;
@@ -1363,19 +1382,19 @@ lfx_session_eye_y(LfxSession *self)
 			if (lfx_level_raycast(self->level, origin[0], roof - 0.05f, origin[2],
 				0, -1, 0, 4, NULL, &floor_y, NULL, NULL) && roof - floor_y > 0.8f &&
 				base - floor_y <= 3.25f) {
-				return MIN(floor_y + EYE_HEIGHT, roof - 0.35f);
+				return MIN(floor_y + eye, roof - 0.35f);
 			}
 		}
 	}
 	if (mesh) {
 		const gfloat up[3] = { 0, 1, 0 };
 
-		if (lrg_collision_mesh_raycast(mesh, origin, up, EYE_HEIGHT + 0.1f, &hit) &&
+		if (lrg_collision_mesh_raycast(mesh, origin, up, eye + 0.1f, &hit) &&
 			lfx_level_hit_ceiling(self->level, hit.triangle)) {
-			return CLAMP(hit.position[1] - 0.2f, base + 0.35f, base + EYE_HEIGHT);
+			return CLAMP(hit.position[1] - 0.2f, base + 0.35f, base + eye);
 		}
 	}
-	return base + EYE_HEIGHT;
+	return base + eye;
 }
 
 /* The final interaction runs inside a collision-only room. Present a
@@ -1416,7 +1435,8 @@ draw_terminal(LfxSession *self)
 	grl_draw_rectangle(left, top, width, 4, accent);
 	grl_draw_text("WARHEAD CONTROL", left + 16, top + 22, 24, accent);
 	grl_draw_text(status, left + 16, top + 68, 18, text);
-	grl_draw_text(ready ? "Press E to disarm" : fabsf(angle) < 0.16f ?
+	grl_draw_text(ready ? TextFormat("Press %s to disarm", self->family ?
+		lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_DOWN) : "E") : fabsf(angle) < 0.16f ?
 		"Move forward" : angle > 0 ? "Turn right" : "Turn left", left + 16, top + 116, 22, text);
 	if (self->paused) {
 		draw_pause(self);
@@ -1455,7 +1475,10 @@ draw_view(
 		y = MAX(16, self->ran_height / 2 - 48);
 		grl_draw_text("Campaign complete", x, y, 30, hud);
 		grl_draw_text("librefaction", x, y + 46, 20, hud);
-		grl_draw_text(self->menu_play ? "Press Enter for the menu" : "Press Esc to exit",
+		grl_draw_text(self->menu_play ? TextFormat("%s: Menu", self->family ?
+			lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_DOWN) : "Enter") :
+			TextFormat("%s: Exit", self->family ?
+			lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_MIDDLE_RIGHT) : "Esc"),
 			x, y + 100, 18, hud);
 		rlDrawRenderBatchActive();
 		return;
@@ -1492,7 +1515,7 @@ draw_view(
 		grl_rlgl_matrix_mode(GRL_RLGL_PROJECTION);
 		grl_rlgl_pop_matrix();
 		grl_rlgl_matrix_mode(GRL_RLGL_MODELVIEW);
-		if (!self->in_vehicle && !self->dead && self->weapon_name) {
+		if (!self->in_vehicle && !self->dead && !self->holstered && self->weapon_name) {
 			const gchar *action;
 			gfloat seconds;
 
@@ -1615,7 +1638,14 @@ draw_overlay:
 		if (lfx_shell_has_pending_start(self->shell)) {
 			grl_draw_text("Loading...", 16, self->ran_height - 40, 20, hud);
 		} else if (lfx_shell_get_mode(self->shell) == LFX_SHELL_LOAD) {
-			grl_draw_text("Could not load save. Press Esc to return.", 16, self->ran_height - 40, 20, hud);
+			grl_draw_text(TextFormat("Load failed. %s: Back", self->family ?
+				lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) : "Esc"),
+				16, self->ran_height - 40, 20, hud);
+		} else if (self->family) {
+			grl_draw_text(TextFormat("%s: Select    %s: Back",
+				lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_DOWN),
+				lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_RIGHT)),
+				16, self->ran_height - 32, 18, hud);
 		}
 		return;
 	}
@@ -1629,7 +1659,18 @@ draw_overlay:
 		x = MAX(16, self->ran_width / 2 - 150);
 		y = MAX(16, self->ran_height / 2 - 30);
 		grl_draw_text("You died", x, y, 30, hud);
-		grl_draw_text("Enter to retry    F9 to load", x, y + 40, 20, hud);
+		grl_draw_text(self->family ? TextFormat("%s: Retry    %s: Pause",
+			lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_DOWN),
+			lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_MIDDLE_RIGHT)) :
+			"Enter to retry    F9 to load", x, y + 40, 20, hud);
+	} else if (LFX_PAD_HELD(&self->pad, LEFT_FACE_RIGHT) && !self->paused) {
+		guint row;
+
+		DrawRectangle(10, 80, MIN(440, self->ran_width - 20), 152, (Color){ 0, 0, 0, 190 });
+		grl_draw_text("Recent messages", 18, 88, 20, hud);
+		for (row = 0; row < G_N_ELEMENTS(self->messages); row++) {
+			grl_draw_text(self->messages[row], 18, 116 + row * 22, 17, hud);
+		}
 	}
 	if (self->paused) {
 		draw_pause(self);
@@ -2036,6 +2077,9 @@ move_on_climb(
 	self->grounded = FALSE;
 	self->step_blocked = FALSE;
 	distance = ((move & LFX_MOVE_FORWARD) != 0) - ((move & LFX_MOVE_BACK) != 0);
+	if (self->analog_walk) {
+		distance = self->pad.forward;
+	}
 	if (distance == 0.0f) {
 		return TRUE;
 	}
@@ -2070,7 +2114,7 @@ catch_ledge(
 	gfloat raised[3];
 	gfloat length;
 	gfloat rise;
-	gfloat height = CAPSULE_HEIGHT;
+	gfloat height = self->crouched ? CROUCH_HEIGHT : CAPSULE_HEIGHT;
 
 	length = hypotf(dx, dz);
 	if (length < 1e-5f) {
@@ -2100,7 +2144,7 @@ catch_ledge(
 
 		if (lrg_collision_mesh_raycast(mesh, probe, vertical, CAPSULE_HEIGHT, &hit) &&
 			hit.distance > 1.1f && lfx_level_hit_ceiling(self->level, hit.triangle)) {
-			height = 1.1f;
+			height = CROUCH_HEIGHT;
 		}
 	}
 	if (lrg_collision_mesh_sweep_capsule(mesh, self->feet, CAPSULE_RADIUS, height, up, NULL)) {
@@ -2145,8 +2189,12 @@ swim(
 	look_vector(self, &dir[0], &dir[1], &dir[2]);
 	forward = !!(move & LFX_MOVE_FORWARD) - !!(move & LFX_MOVE_BACK);
 	side = !!(move & LFX_MOVE_RIGHT) - !!(move & LFX_MOVE_LEFT);
+	if (self->analog_walk) {
+		forward = self->pad.forward;
+		side = self->pad.side;
+	}
 	motion[0] = dir[0] * forward + cosf(self->yaw) * side;
-	motion[1] = dir[1] * forward + !!(move & LFX_MOVE_JUMP);
+	motion[1] = dir[1] * forward + !!(move & LFX_MOVE_JUMP) - LFX_PAD_HELD(&self->pad, LEFT_TRIGGER_1);
 	motion[2] = dir[2] * forward - sinf(self->yaw) * side;
 	length = hypotf(hypotf(motion[0], motion[2]), motion[1]);
 	stride = dt * ((move & LFX_MOVE_SPRINT) ? SPRINT_SPEED : WALK_SPEED) / MAX(length, 1.0f);
@@ -2222,8 +2270,16 @@ move_capsule(
 		wish_x -= right_x;
 		wish_z -= right_z;
 	}
-	length = sqrtf(wish_x * wish_x + wish_z * wish_z);
 	speed = (move & LFX_MOVE_SPRINT) ? SPRINT_SPEED : WALK_SPEED;
+	if (self->analog_walk) {
+		wish_x = sinf(self->yaw) * self->pad.forward + right_x * self->pad.side;
+		wish_z = cosf(self->yaw) * self->pad.forward + right_z * self->pad.side;
+		speed *= hypotf(self->pad.forward, self->pad.side);
+	}
+	if (self->crouched) {
+		speed = MIN(speed, WALK_SPEED) * 0.55f;
+	}
+	length = sqrtf(wish_x * wish_x + wish_z * wish_z);
 	if (length > 1e-4f) {
 		wish_x = wish_x / length * speed * dt;
 		wish_z = wish_z / length * speed * dt;
@@ -2379,7 +2435,7 @@ move_capsule(
 						lfx_level_collision(self->level, NULL),
 						low_feet,
 						CAPSULE_RADIUS,
-						CAPSULE_HEIGHT,
+						self->crouched ? CROUCH_HEIGHT : CAPSULE_HEIGHT,
 						low_motion,
 						&low_hit
 					) && low_hit.distance < 0.40f;
@@ -2433,7 +2489,7 @@ move_capsule(
 								lfx_level_collision(self->level, NULL),
 								raised,
 								CAPSULE_RADIUS,
-								CAPSULE_HEIGHT,
+								self->crouched ? CROUCH_HEIGHT : CAPSULE_HEIGHT,
 								motion,
 								&up
 							) && up.distance <= 0.3f) {
@@ -2463,7 +2519,7 @@ move_capsule(
 								lfx_level_collision(self->level, NULL),
 								deck,
 								CAPSULE_RADIUS,
-								CAPSULE_HEIGHT
+								self->crouched ? CROUCH_HEIGHT : CAPSULE_HEIGHT
 							)) {
 								continue;
 							}
@@ -2483,7 +2539,7 @@ move_capsule(
 						lfx_level_collision(self->level, NULL),
 						raised,
 						CAPSULE_RADIUS,
-						CAPSULE_HEIGHT,
+						self->crouched ? CROUCH_HEIGHT : CAPSULE_HEIGHT,
 						motion,
 						&up
 					) || up.distance > 0.3f) {
@@ -2547,7 +2603,7 @@ step_done:
 			if (low_clear && lrg_character_controller_get_height(self->body) > 1.2f) {
 				lrg_character_controller_set_height(self->body, 1.1f);
 			}
-		} else if (lrg_character_controller_get_height(self->body) < CAPSULE_HEIGHT - 0.05f) {
+		} else if (!self->crouched && lrg_character_controller_get_height(self->body) < CAPSULE_HEIGHT - 0.05f) {
 			gfloat stand[3];
 			gfloat up[3];
 			LrgCollisionHit hit;
@@ -3065,7 +3121,7 @@ lfx_session_blast(LfxSession *self)
 		if (world == NULL) {
 			return FALSE;
 		}
-		self->body = lrg_character_controller_new(CAPSULE_RADIUS, CAPSULE_HEIGHT);
+		self->body = lrg_character_controller_new(CAPSULE_RADIUS, self->crouched ? CROUCH_HEIGHT : CAPSULE_HEIGHT);
 		lrg_character_controller_set_step_height(self->body, STEP_HEIGHT);
 		lrg_character_controller_set_max_slope(self->body, MAX_SLOPE);
 		lrg_character_controller_set_world(self->body, world);
@@ -3539,6 +3595,8 @@ swap_level(
 	self->exit_delay = 0.0f;
 	self->train_event = -1;
 	self->notice_time = 0;
+	self->crouched = FALSE;
+	self->holstered = FALSE;
 	self->hit_time = 0;
 	self->shot_time = 0.0f;
 	self->repeat_wait = 0.0f;
@@ -3779,6 +3837,59 @@ retry_entry(LfxSession *self)
 	remember_entry(self);
 }
 
+/* Raising a crouched player must not put the capsule through a duct.
+ * Sweep only the additional height, including while standing still. */
+static void
+pad_stance(LfxSession *self)
+{
+	const gfloat up[] = { 0, CAPSULE_HEIGHT - CROUCH_HEIGHT, 0 };
+
+	if (!self->body || self->in_vehicle || self->dead) {
+		self->crouched = FALSE;
+		return;
+	}
+	if (LFX_PAD_HELD(&self->pad, LEFT_TRIGGER_1)) {
+		self->crouched = TRUE;
+		lrg_character_controller_set_height(self->body, CROUCH_HEIGHT);
+	} else if (self->crouched && !lrg_collision_mesh_sweep_capsule(
+		lfx_level_collision(self->level, NULL), self->feet, CAPSULE_RADIUS, CROUCH_HEIGHT, up, NULL)) {
+		self->crouched = FALSE;
+		lrg_character_controller_set_height(self->body, CAPSULE_HEIGHT);
+	}
+}
+
+/* Keep movement flags for the existing traversal checks. The movement
+ * integrator uses the original stick vector for direction and speed. */
+static LfxMove
+pad_motion(LfxSession *self, LfxMove move, gfloat dt)
+{
+	const LfxPad *pad = &self->pad;
+	gfloat scale = CLAMP(dt, 0.0f, 0.1f) * (LFX_PAD_HELD(pad, LEFT_FACE_UP) ? 0.3f : 1.0f);
+
+	self->yaw += pad->turn * scale * 3.6f;
+	self->pitch = CLAMP(self->pitch + pad->pitch * scale * 2.7f, -MAX_PITCH, MAX_PITCH);
+	if (LFX_PAD_PRESS(pad, LEFT_FACE_DOWN)) {
+		self->pitch = 0;
+	}
+	self->analog_walk = !(move & (LFX_MOVE_FORWARD | LFX_MOVE_BACK | LFX_MOVE_LEFT | LFX_MOVE_RIGHT))
+		&& (pad->side || pad->forward);
+	if (self->analog_walk) {
+		if (pad->forward) {
+			move |= pad->forward > 0 ? LFX_MOVE_FORWARD : LFX_MOVE_BACK;
+		}
+		if (pad->side && (fabsf(pad->side) > 0.2f || !pad->forward)) {
+			move |= pad->side > 0 ? LFX_MOVE_RIGHT : LFX_MOVE_LEFT;
+		}
+	}
+	if (LFX_PAD_HELD(pad, LEFT_THUMB)) {
+		move |= LFX_MOVE_SPRINT;
+	}
+	if (LFX_PAD_PRESS(pad, RIGHT_FACE_UP)) {
+		move |= LFX_MOVE_RELOAD;
+	}
+	return move;
+}
+
 static void
 step_play(
 	LfxSession *self,
@@ -3792,6 +3903,13 @@ step_play(
 	gboolean save;
 	gboolean load;
 	gboolean jump;
+	const LfxPad *pad = &self->pad;
+
+	if (!self->pad_staged) {
+		lfx_pad_poll(&self->pad);
+	}
+	self->pad_staged = FALSE;
+	pad_stance(self);
 
 	/*
 	 * Always read the key array the window reads.  A wish used to
@@ -3802,23 +3920,33 @@ step_play(
 	if (!self->dead && !self->in_vehicle && self->inventory->len &&
 		self->reload_wait <= 0.0f && self->switch_left <= 0) {
 		if (grl_input_is_key_down(GRL_KEY_ONE)) {
+			self->holstered = FALSE;
 			select_primary(self);
-		} else if (edge_down(grl_input_is_key_down(GRL_KEY_Q), &self->cycle_latch)) {
+		} else if (edge_down(grl_input_is_key_down(GRL_KEY_Q), &self->cycle_latch) ||
+			LFX_PAD_PRESS(pad, RIGHT_FACE_LEFT)) {
+			self->holstered = FALSE;
 			select_weapon(self, self->weapon ? self->weapon - 1 : self->inventory->len - 1);
+		} else if (LFX_PAD_PRESS(pad, RIGHT_FACE_RIGHT)) {
+			self->holstered = FALSE;
+			select_weapon(self, (self->weapon + 1) % self->inventory->len);
+		} else if (LFX_PAD_PRESS(pad, LEFT_FACE_LEFT)) {
+			self->holstered = !self->holstered;
 		}
 	}
 	move = keys_to_move();
-	jump = edge_down(keys_to_jump() || self->wish_jump, &self->jump_latch);
+	jump = edge_down(keys_to_jump() || self->wish_jump || LFX_PAD_HELD(pad, RIGHT_TRIGGER_1), &self->jump_latch);
 	/* Flight thrust and the mounted gun accept held controls. */
-	if (keys_to_jump() && (self->flying || lfx_level_liquid_surface(self->level,
+	if ((keys_to_jump() || LFX_PAD_HELD(pad, RIGHT_TRIGGER_1)) && (self->flying || lfx_level_liquid_surface(self->level,
 		self->feet[0], self->feet[1] + 0.8f, self->feet[2], NULL))) {
 		jump = TRUE;
 	}
 	/* Each new press fires immediately. Holding the rifle repeats
 	 * at a fixed interval independent of the display refresh rate. */
-	fire = edge_down(grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_LEFT) || self->wish_fire,
+	fire = edge_down(grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_LEFT) || self->wish_fire ||
+		LFX_PAD_HELD(pad, RIGHT_TRIGGER_2),
 		&self->fire_latch);
-	if (edge_down(grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_RIGHT), &self->alt_latch)) {
+	if (edge_down(grl_input_is_mouse_button_down(GRL_MOUSE_BUTTON_RIGHT) ||
+		LFX_PAD_HELD(pad, LEFT_TRIGGER_2), &self->alt_latch) && !self->holstered) {
 		secondary_fire(self);
 	}
 	self->repeat_wait = MAX(0.0f, self->repeat_wait - dt);
@@ -3834,18 +3962,21 @@ step_play(
 	} else {
 		self->repeat_wait = 0.0f;
 	}
+	if (self->holstered && !self->in_vehicle) {
+		fire = FALSE;
+	}
 	use = edge_down(
 		grl_input_is_key_down(GRL_KEY_E)
 			|| grl_input_is_key_down(GRL_KEY_F)
 			|| self->wish_use,
 		&self->use_latch
-	);
+	) || LFX_PAD_PRESS(pad, RIGHT_FACE_DOWN);
 	blast = edge_down(
-		grl_input_is_key_down(GRL_KEY_G) || self->wish_blast,
+		grl_input_is_key_down(GRL_KEY_G) || self->wish_blast || LFX_PAD_HELD(pad, RIGHT_THUMB),
 		&self->blast_latch
 	);
 	vehicle = edge_down(
-		grl_input_is_key_down(GRL_KEY_V) || self->wish_vehicle,
+		grl_input_is_key_down(GRL_KEY_V) || self->wish_vehicle || LFX_PAD_HELD(pad, MIDDLE_LEFT),
 		&self->vehicle_latch
 	);
 	save = edge_down(
@@ -3872,13 +4003,24 @@ step_play(
 	}
 	if (self->dead) {
 		/* Never overwrite a usable save with a dead player. */
-		if (!load && grl_input_is_key_pressed(GRL_KEY_ENTER)) {
+		if (!load && (grl_input_is_key_pressed(GRL_KEY_ENTER) || LFX_PAD_PRESS(pad, RIGHT_FACE_DOWN))) {
+			self->holstered = FALSE;
 			retry_entry(self);
 			return;
 		}
 		save = FALSE;
 	}
+	if (!self->dead && pad->slot) {
+		move = pad_motion(self, move, dt);
+	}
 	apply_keys(self, move, fire, use, blast, vehicle, save, load, dt);
+	self->analog_walk = FALSE;
+	/* Keep recent pickup and interaction notices after their HUD timer
+	 * expires. Repeated fire diagnostics do not belong in this list. */
+	if (self->notice_time > 0 && self->notice[0] && strcmp(self->notice, self->messages[0])) {
+		memmove(self->messages + 1, self->messages, sizeof(self->messages) - sizeof(self->messages[0]));
+		g_strlcpy(self->messages[0], self->notice, sizeof(self->messages[0]));
+	}
 }
 
 void
@@ -5332,6 +5474,9 @@ lfx_session_tick(
 
 		/* Snap to slopes. Pitch aims the gun independently of travel. */
 		distance = 12.0f * dt * (!!(move & LFX_MOVE_FORWARD) - !!(move & LFX_MOVE_BACK));
+		if (self->analog_walk) {
+			distance = 12.0f * dt * self->pad.forward;
+		}
 		self->vy = MAX(-20.0f, self->vy - GRAVITY * dt);
 		motion[0] = sinf(self->yaw) * distance;
 		motion[1] = self->vy * dt;
@@ -5361,6 +5506,11 @@ lfx_session_tick(
 		}
 		if (self->flying && (move & LFX_MOVE_JUMP)) {
 			lfx_session_drive(self, 0.0f, step, 0.0f);
+		} else if (self->flying && LFX_PAD_HELD(&self->pad, LEFT_TRIGGER_1)) {
+			lfx_session_drive(self, 0.0f, -step, 0.0f);
+		}
+		if (self->analog_walk) {
+			step *= fabsf(self->pad.forward);
 		}
 		if (!self->flying) {
 			dir[1] = 0.0f;
@@ -5824,6 +5974,11 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 {
 	g_auto(LfxControl) ctl = { 0 };
 	gboolean controlled = control || brain;
+	g_autoptr(LrgInput) gamepads = NULL;
+	g_autoptr(LrgControllerMonitor) monitor = NULL;
+	guint monitored = 0;
+	LfxPad pad = { 0 };
+	guint blocked = 0;
 	g_autoptr(LrgGrlWindow) window = NULL;
 	g_auto(LfxOverlay) overlay = { 0 };
 	g_autoptr(GPtrArray) effects = NULL;
@@ -5892,6 +6047,9 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 	}
 	/* Let the shell consume Escape before the window backend does. */
 	grl_input_set_exit_key(GRL_KEY_NULL);
+	if (!controlled && g_getenv("SDL_GAMECONTROLLERCONFIG")) {
+		grl_input_set_gamepad_mappings(g_getenv("SDL_GAMECONTROLLERCONFIG"));
+	}
 	if (self->level) {
 		grl_window_disable_cursor(grl);
 	}
@@ -6002,6 +6160,26 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 		}
 		dt = lrg_window_get_frame_time(LRG_WINDOW(window));
 		dt = dt > 0 ? MIN(dt, 0.1f) : 1.0f / 60.0f;
+		/* Poll once across menu transitions. A held confirm must not
+		 * activate a switch on the first frame of the loaded game. */
+		if (!controlled) {
+			lfx_pad_poll(&pad);
+			blocked &= pad.held;
+			/* Keep the last player's labels while the sticks rest. The
+			 * monitor resolves USB IDs, virtual devices and host overrides. */
+			if (pad.slot && monitored != pad.slot) {
+				if (!gamepads) {
+					gamepads = lrg_input_gamepad_new();
+				}
+				g_clear_object(&monitor);
+				monitored = pad.slot;
+				monitor = lrg_controller_monitor_new(gamepads, (gint)monitored - 1);
+			}
+			if (monitor) {
+				lrg_controller_monitor_poll(monitor);
+				self->family = lrg_controller_monitor_get_family(monitor);
+			}
+		}
 		if (self->level == NULL && self->shell != NULL) {
 			/* Only menu sessions own the front-end input loop. */
 			gboolean playing;
@@ -6013,7 +6191,10 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 			row = lfx_shell_get_cursor(self->shell);
 			sub = lfx_shell_get_sub_cursor(self->shell);
 			lfx_shell_apply_script(self->shell, frame);
-			lfx_shell_input(self->shell);
+			lfx_shell_input_pad(self->shell, &pad);
+			if (!playing) {
+				blocked = pad.held;
+			}
 			if (mode != lfx_shell_get_mode(self->shell)) {
 				lfx_effect_play(effects, LFX_SELECT);
 			} else if (row != lfx_shell_get_cursor(self->shell)
@@ -6046,6 +6227,11 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 		if (play->level != NULL) {
 			gboolean was_paused = play->paused;
 
+			play->pad = pad;
+			play->family = self->family;
+			play->pad.held &= ~blocked;
+			play->pad.pressed &= ~blocked;
+			play->pad_staged = TRUE;
 			/* The window belongs to the menu. Its active level needs
 			 * the same viewport for the HUD and completion screen. */
 			play->menu_play = play != self;
@@ -6083,7 +6269,8 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 				}
 				ctl.remaining--;
 			}
-			if (play->credits ? IsKeyPressed(KEY_ESCAPE) : pause_input(play, ctl.first ? ctl.action : "")) {
+			if (play->credits ? (IsKeyPressed(KEY_ESCAPE) || LFX_PAD_PRESS(&pad, MIDDLE_RIGHT) ||
+				LFX_PAD_PRESS(&pad, RIGHT_FACE_DOWN)) : pause_input(play, ctl.first ? ctl.action : "")) {
 				if (play == self || controlled) {
 					break;
 				}
@@ -6092,6 +6279,7 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 				play = self;
 			}
 			if (play->level && was_paused != play->paused) {
+				blocked = pad.held;
 				if (play->paused) {
 					grl_window_enable_cursor(grl);
 				} else {

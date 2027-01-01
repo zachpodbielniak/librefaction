@@ -10,6 +10,9 @@
  */
 
 #include "librefaction.h"
+#include "play/lfx-pad-private.h"
+#include "play/lfx-window-private.h"
+#include <raylib.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -2092,12 +2095,247 @@ test_camera_strafe(void)
 	g_assert_cmpfloat(z, <, start_z);
 }
 
+/* The vendored raylib automation ABI drives the same state graylib
+ * polls. No window, uinput permissions or physical pad is required. */
+enum {
+	PAD_CONNECT = 9,
+	PAD_DISCONNECT,
+	PAD_UP,
+	PAD_DOWN,
+	PAD_AXIS
+};
+
+static void
+pad_event(gint slot, guint type, gint control, gint value)
+{
+	AutomationEvent event = { 0 };
+
+	event.type = type;
+	event.params[0] = slot;
+	event.params[1] = control;
+	event.params[2] = value;
+	PlayAutomationEvent(event);
+}
+
+/* Test all four slots, direction-preserving stick response, menu
+ * thresholds, independent trigger axes and release on unplug. */
+static void
+test_pad_axes(void)
+{
+	LfxPad pad = { 0 };
+	gint i;
+
+	pad_event(0, PAD_CONNECT, 0, 0);
+	for (i = 0; i < 4; i++) {
+		pad_event(i, PAD_CONNECT, 0, 0);
+		pad_event(i, PAD_AXIS, GAMEPAD_AXIS_LEFT_X, 3000);
+		lfx_pad_poll(&pad);
+		g_assert_cmpfloat(pad.side, ==, 0);
+		pad_event(i, PAD_AXIS, GAMEPAD_AXIS_LEFT_X, 32767);
+		pad_event(i, PAD_AXIS, GAMEPAD_AXIS_LEFT_Y, -32768);
+		pad_event(i, PAD_AXIS, GAMEPAD_AXIS_RIGHT_Y, 16384);
+		pad_event(i, PAD_AXIS, GAMEPAD_AXIS_LEFT_TRIGGER, 20000);
+		lfx_pad_poll(&pad);
+		g_assert_cmpuint(pad.slot, ==, i + 1);
+		g_assert_cmpfloat_with_epsilon(pad.side, 0.7071f, 0.001f);
+		g_assert_cmpfloat_with_epsilon(pad.forward, 0.7071f, 0.001f);
+		g_assert_cmpfloat(pad.pitch, <, 0);
+		g_assert_cmpint(pad.navigation, ==, -1);
+		g_assert_true(LFX_PAD_PRESS(&pad, LEFT_TRIGGER_2));
+		g_assert_false(LFX_PAD_HELD(&pad, RIGHT_TRIGGER_2));
+		lfx_pad_poll(&pad);
+		g_assert_cmpuint(pad.pressed, ==, 0);
+		g_assert_cmpint(pad.navigation, ==, 0);
+		pad_event(i, PAD_DISCONNECT, 0, 0);
+		lfx_pad_poll(&pad);
+		g_assert_cmpuint(pad.held, ==, 0);
+		g_assert_cmpfloat(pad.forward, ==, 0);
+		pad_event(i, PAD_CONNECT, 0, 0);
+		pad_event(i, PAD_AXIS, GAMEPAD_AXIS_LEFT_TRIGGER, -32768);
+		pad_event(i, PAD_AXIS, GAMEPAD_AXIS_LEFT_X, 0);
+		pad_event(i, PAD_AXIS, GAMEPAD_AXIS_LEFT_Y, 0);
+		pad_event(i, PAD_AXIS, GAMEPAD_AXIS_RIGHT_Y, 0);
+	}
+	for (i = 0; i < 4; i++) {
+		pad_event(i, PAD_DISCONNECT, 0, 0);
+	}
+}
+
+/* Exercise the controller through the gameplay frame, including held
+ * fire, holster, crouch at rest and fractional walking speed. */
+static void
+test_pad_play(void)
+{
+	g_autoptr(GByteArray) file = build_room();
+	g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, NULL);
+	g_autoptr(LfxSession) session = lfx_session_new(level);
+	gfloat x, y, z, start_z, jump_y;
+	guint i;
+
+	g_assert_true(lfx_session_prepare(session, NULL));
+	lfx_session_set_look(session, 0, 0);
+	lfx_session_get_feet(session, &x, &y, &start_z);
+	pad_event(2, PAD_CONNECT, 0, 0);
+	pad_event(2, PAD_AXIS, GAMEPAD_AXIS_LEFT_Y, -16384);
+	pad_event(2, PAD_AXIS, GAMEPAD_AXIS_RIGHT_TRIGGER, 32767);
+	for (i = 0; i < 12; i++) {
+		lfx_session_frame_loaded(session, 1.0f / 60);
+	}
+	lfx_session_get_feet(session, &x, &y, &z);
+	g_assert_cmpfloat_with_epsilon(z - start_z, 0.3512f, 0.01f);
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 28);
+	pad_event(2, PAD_AXIS, GAMEPAD_AXIS_LEFT_Y, 0);
+	pad_event(2, PAD_AXIS, GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
+	pad_event(2, PAD_DOWN, GAMEPAD_BUTTON_LEFT_TRIGGER_1, 0);
+	pad_event(2, PAD_DOWN, GAMEPAD_BUTTON_LEFT_FACE_LEFT, 0);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	g_assert_cmpfloat_with_epsilon(lfx_session_eye_y(session), y + 0.9f, 0.01f);
+	pad_event(2, PAD_UP, GAMEPAD_BUTTON_LEFT_TRIGGER_1, 0);
+	pad_event(2, PAD_DOWN, GAMEPAD_BUTTON_RIGHT_TRIGGER_2, 0);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	g_assert_cmpfloat_with_epsilon(lfx_session_eye_y(session), y + 1.6f, 0.01f);
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 28);
+	pad_event(2, PAD_UP, GAMEPAD_BUTTON_LEFT_FACE_LEFT, 0);
+	pad_event(2, PAD_UP, GAMEPAD_BUTTON_RIGHT_TRIGGER_2, 0);
+	pad_event(2, PAD_DOWN, GAMEPAD_BUTTON_RIGHT_TRIGGER_1, 0);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	lfx_session_get_feet(session, &x, &jump_y, &z);
+	g_assert_cmpfloat(jump_y, >, y);
+	pad_event(2, PAD_UP, GAMEPAD_BUTTON_RIGHT_TRIGGER_1, 0);
+	pad_event(2, PAD_DISCONNECT, 0, 0);
+}
+
+/* A right-stick turn must have the same result across frame rates.
+ * Verify the direction with actual vehicle motion, then dismount. */
+static void
+test_pad_steering(void)
+{
+	g_autoptr(GByteArray) file = build_room();
+	g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, NULL);
+	g_autoptr(LfxSession) session = lfx_session_new(level);
+	gfloat x, y, z, start_x, start_z;
+	gint rate, i;
+
+	g_assert_true(lfx_session_prepare(session, NULL));
+	pad_event(3, PAD_CONNECT, 0, 0);
+	lfx_session_enter_vehicle(session);
+	for (rate = 30; rate <= 120; rate *= 2) {
+		lfx_session_set_look(session, 0, 0);
+		pad_event(3, PAD_AXIS, GAMEPAD_AXIS_RIGHT_X, 32767);
+		for (i = 0; i < rate / 2; i++) {
+			lfx_session_frame_loaded(session, 1.0f / rate);
+		}
+		pad_event(3, PAD_AXIS, GAMEPAD_AXIS_RIGHT_X, 0);
+		pad_event(3, PAD_AXIS, GAMEPAD_AXIS_LEFT_Y, -32768);
+		lfx_session_get_feet(session, &start_x, &y, &start_z);
+		lfx_session_frame_loaded(session, 0.05f);
+		lfx_session_get_feet(session, &x, &y, &z);
+		g_assert_cmpfloat_with_epsilon(x - start_x, 0.4f * sinf(1.8f), 0.001f);
+		g_assert_cmpfloat_with_epsilon(z - start_z, 0.4f * cosf(1.8f), 0.001f);
+		pad_event(3, PAD_AXIS, GAMEPAD_AXIS_LEFT_Y, 0);
+	}
+	/* Free-flight placement has no ground vehicle to dismount. Board
+	 * a parked APC through the actual vehicle button instead. */
+	g_assert_true(lfx_session_load_save(session,
+		"lfx-save 1\nlevel room\nfeet 0 0 0\nhealth 100\nammo 0\nreserve 3\n"
+		"vehicle apc 1 4294967295 100 100 20 0 0 0 0\n", NULL, NULL));
+	g_assert_false(lfx_session_in_vehicle(session));
+	pad_event(3, PAD_DOWN, GAMEPAD_BUTTON_MIDDLE_LEFT, 0);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	g_assert_true(lfx_session_in_vehicle(session));
+	pad_event(3, PAD_UP, GAMEPAD_BUTTON_MIDDLE_LEFT, 0);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	pad_event(3, PAD_DOWN, GAMEPAD_BUTTON_MIDDLE_LEFT, 0);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	g_assert_false(lfx_session_in_vehicle(session));
+	pad_event(3, PAD_UP, GAMEPAD_BUTTON_MIDDLE_LEFT, 0);
+	pad_event(3, PAD_DISCONNECT, 0, 0);
+}
+
+/* Both directions use the real inventory.
+ * Holding alternate fire through the animation must not toggle twice. */
+static void
+test_pad_weapons(void)
+{
+	g_autoptr(GByteArray) file = build_room();
+	g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, NULL);
+	g_autoptr(LfxSession) session = lfx_session_new(level);
+	g_autofree gchar *blob = NULL;
+	gfloat x, y, z;
+	gint i;
+
+	g_assert_true(lfx_session_prepare(session, NULL));
+	pad_event(0, PAD_CONNECT, 0, 0);
+	pad_event(0, PAD_DOWN, GAMEPAD_BUTTON_RIGHT_FACE_UP, 0);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	pad_event(0, PAD_UP, GAMEPAD_BUTTON_RIGHT_FACE_UP, 0);
+	for (i = 0; i < 82; i++) {
+		lfx_session_frame_loaded(session, 1.0f / 60);
+	}
+	g_assert_cmpint(lfx_session_get_ammo(session), ==, 42);
+	lfx_session_get_feet(session, &x, &y, &z);
+	lfx_level_add_item(level, "12mm handgun", x, y + 0.9f, z, 16);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	g_assert_cmpstr(lfx_session_get_weapon(session), ==, "12mm handgun");
+	pad_event(0, PAD_DOWN, GAMEPAD_BUTTON_RIGHT_FACE_LEFT, 0);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	g_assert_cmpstr(lfx_session_get_weapon(session), ==, "Assault Rifle");
+	pad_event(0, PAD_UP, GAMEPAD_BUTTON_RIGHT_FACE_LEFT, 0);
+	pad_event(0, PAD_DOWN, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, 0);
+	lfx_session_frame_loaded(session, 1.0f / 60);
+	g_assert_cmpstr(lfx_session_get_weapon(session), ==, "12mm handgun");
+	pad_event(0, PAD_UP, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, 0);
+	pad_event(0, PAD_AXIS, GAMEPAD_AXIS_LEFT_TRIGGER, 32767);
+	for (i = 0; i < 150; i++) {
+		lfx_session_frame_loaded(session, 1.0f / 60);
+	}
+	blob = lfx_session_save(session, "room");
+	g_assert_nonnull(strstr(blob, "\nsuppressed 1\n"));
+	pad_event(0, PAD_AXIS, GAMEPAD_AXIS_LEFT_TRIGGER, -32768);
+	pad_event(0, PAD_DISCONNECT, 0, 0);
+}
+
+/* A held confirm cannot also select the default difficulty. */
+static void
+test_pad_menu(void)
+{
+	g_autoptr(LfxShell) shell = g_object_new(LFX_TYPE_SHELL, NULL);
+
+	pad_event(1, PAD_CONNECT, 0, 0);
+	pad_event(1, PAD_DOWN, GAMEPAD_BUTTON_LEFT_FACE_DOWN, 0);
+	lfx_shell_input(shell);
+	lfx_shell_input(shell);
+	g_assert_cmpint(lfx_shell_get_cursor(shell), ==, 1);
+	pad_event(1, PAD_UP, GAMEPAD_BUTTON_LEFT_FACE_DOWN, 0);
+	pad_event(1, PAD_AXIS, GAMEPAD_AXIS_LEFT_Y, -32768);
+	lfx_shell_input(shell);
+	g_assert_cmpint(lfx_shell_get_cursor(shell), ==, 0);
+	pad_event(1, PAD_AXIS, GAMEPAD_AXIS_LEFT_Y, 0);
+	pad_event(1, PAD_DOWN, GAMEPAD_BUTTON_RIGHT_FACE_DOWN, 0);
+	lfx_shell_input(shell);
+	lfx_shell_input(shell);
+	g_assert_cmpint(lfx_shell_get_mode(shell), ==, LFX_SHELL_DIFFICULTY);
+	g_assert_false(lfx_shell_has_pending_start(shell));
+	pad_event(1, PAD_UP, GAMEPAD_BUTTON_RIGHT_FACE_DOWN, 0);
+	pad_event(1, PAD_DOWN, GAMEPAD_BUTTON_RIGHT_FACE_UP, 0);
+	lfx_shell_input(shell);
+	g_assert_cmpint(lfx_shell_get_mode(shell), ==, LFX_SHELL_MENU);
+	pad_event(1, PAD_UP, GAMEPAD_BUTTON_RIGHT_FACE_UP, 0);
+	pad_event(1, PAD_DISCONNECT, 0, 0);
+}
+
 int
 main(
 	int    argc,
 	char **argv
 ){
 	g_test_init(&argc, &argv, NULL);
+	g_test_add_func("/pad/axes", test_pad_axes);
+	g_test_add_func("/pad/play", test_pad_play);
+	g_test_add_func("/pad/weapons", test_pad_weapons);
+	g_test_add_func("/pad/steering", test_pad_steering);
+	g_test_add_func("/pad/menu", test_pad_menu);
 	g_test_add_func("/play/camera-strafe", test_camera_strafe);
 	g_test_add_func("/play/sustained-walk", test_sustained_walk);
 	g_test_add_func("/play/geomod-hole", test_geomod_hole);

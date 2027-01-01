@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: librefaction
 #+created: 2026-12-27
-#+updated: 2026-12-30
+#+updated: 2026-12-31
 #+version: 0.1.0
 
 =librefaction= with no arguments opens the front menu.  The background is =mars_background.tga=.  The logo is =main_title.vbm=.  Its 1555 high bit is clear on the metal, so the plate is painted opaque and Mars stays around it.  The plate sits on the left and covers the left end of the button column, which is the 1.20 overlap.  Each row is =button.tga=; the highlight is =button_selected.tga=.  Both keep the 204x61 ratio.  The words are stamped from =rfpc-medium.vf= into the well that stays visible past the plate and before the lamp.  The front page is New Game, Load Game, Multiplayer, Training, and Quit Red Faction.  Labels that the install names come from =strings.tbl= (#42, #986, #845, #48, #791).  New Game opens Easy, Medium, and Hard (#85, #86, #87).  Medium is the highlighted row.  Enter on a difficulty loads =L1S1.rfl=, the mine.  Training is its own row and loads =train01.rfl=.  Multi opens Deathmatch and Capture the Flag.  Enter presents the frame, then loads the map, so the window is not frozen on the key.  Easy halves incoming hits.  Hard adds half again.  Medium leaves the stored amount.  =LIBREFACTION_START= set to =campaign=, =training=, =deathmatch=, or =ctf= loads that mode before the window loop, which is the same start Enter uses.  =LIBREFACTION_KEYS= is a comma-separated script (=enter,down,enter=) applied one token per frame for a headless proof.  A normal launch leaves both unset.  A caller that selects the old New Game row still loads =L1S1.rfl=.  Training loads =train01.rfl=.  Deathmatch and Capture the Flag host the first map of that mode from the install.
@@ -48,6 +48,35 @@ Deathmatch and Capture the Flag on the menu host that map.  Two =LfxClient= obje
 The body is a capsule of radius 0.35 m and height 1.8 m against the solid triangles.  Gravity is 12 m/s².  Space on the ground starts a 5.5 m/s jump. Hold forward at the apex to pull up onto a ledge within 1 m ahead and 2.15 m above the feet. The pull-up is instantaneous and requires clearance above and across the edge.  The step height is 0.45 m and the slope limit is 60 degrees.  A grounded wish is several 0.04 m steps, so a shallow ramp is climbed instead of slid along.  A step that stops while a crouch-height ray ahead is clear lowers the capsule to 1.1 m and stands again when the ceiling is clear.  A living hostile that is already alert walks toward the player at 3.5 m/s.  A catatonic or hidden actor does not shoot until it is alert.  A wall blocks the shot and the straight step.  The walk then follows a baked route around that wall.  Inside 1.2 m it deals 15 hit points a second.  With a clear line of sight inside 40 m it deals 8 hit points a second.  Standing still next to one, or in the open in front of one, dies.  A wall with no way around still stops the walk.
 
 The fighter HUD shows remaining hull as a percentage and rounds in the mounted gun. Hull strength comes from the placed actor. Gun capacity, damage and firing intervals use fixed values from the installed weapon table. Saving and restoring an active flight and manual dismount are still unsupported.
+
+* Controllers
+
+Press Start, Menu, Options or + during play. Press the controller's View, Back, Share, Create or minus button while paused to see the layout for that device. Press the east face button to go back. Save Game and Load Game use the same slot as F5 and F9.
+
+The original PS2 layout put fire on R1, alternate fire on R2, jump on L1 and crouch on L2. This layout puts both firing actions on the triggers and both vertical actions on the bumpers. Face buttons keep their physical positions.
+
+| Action | Xbox | PlayStation | Switch Pro | Steam Deck |
+|--------+------+-------------+------------+------------|
+| Fire | RT | R2 | ZR | R2 |
+| Alternate fire | LT | L2 | ZL | L2 |
+| Jump / ascend | RB | R1 | R | R1 |
+| Hold to crouch / descend | LB | L1 | L | L1 |
+| Use / confirm / retry | A | Cross | B | A |
+| Reload | Y | Triangle | X | Y |
+| Previous weapon | X | Square | Y | X |
+| Next weapon | B | Circle | A | B |
+| Enter / exit vehicle | View or Back | Share or Create | Minus | View |
+| Pause / resume | Menu or Start | Options | Plus | Menu |
+
+Move with the left stick and look with the right. Press and hold the left stick to sprint. Click the right stick to blast. In water or a fighter the bumpers ascend and descend. In a ground vehicle, drive with left stick forward/back and steer with the right stick. On the original Steam Controller the right pad must provide right-stick axes and a click.
+
+Hold D-pad up for fine aim or right for the five most recent pickup and interaction notices. Tap down to level the view or left to holster and draw. Holstering hides the weapon and prevents firing. Alternate fire uses the same existing actions as right click: the pistol suppressor and remote detonator.
+
+In menus use the D-pad or left stick to move, the bottom button to select, and the east or top button to cancel. Centre the stick before moving another row. The front page has a Quit row.
+
+The window scans four graylib slots and accepts one active pad at a time. Both sticks have an 18% radial dead zone. The right stick has a quadratic response and scales with frame time. The keyboard and mouse remain available. External =--control= and =--brain= runs ignore live controller input.
+
+The backend requires a standard gamepad mapping. For an unmapped device, supply a compatible GLFW mapping string in =SDL_GAMECONTROLLERCONFIG= before launch. If a virtual controller reports the wrong labels, set =LRG_CONTROLLER_FAMILY= to =xbox-360=, =xbox-one=, =xbox-series=, =dualshock4=, =dualsense=, =dualsense-edge=, =switch-pro=, =steam-controller=, =steam-controller-2026=, =steam-deck=, =steam-frame= or =generic=. This changes the labels only. Generic pads use Xbox labels.
 
 * What you should see
 

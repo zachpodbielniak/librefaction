@@ -12,12 +12,14 @@
 
 #include "librefaction.h"
 #include "lfx-window-private.h"
+#include "lfx-pad-private.h"
 #include "lfx-menu-layout-private.h"
 
 #include <string.h>
 
 struct _LfxShell {
 	GObject     parent_instance;
+	LfxPad      pad;
 	LfxInstall *install;
 	gint        width;
 	gint        height;
@@ -1278,10 +1280,14 @@ lfx_shell_paint(
 	}
 }
 
-static void
-shell_input(LfxShell *self)
+void
+lfx_shell_input_pad(LfxShell *self, const LfxPad *pad)
 {
-	if (self->mode == LFX_SHELL_LOAD && grl_input_is_key_pressed(GRL_KEY_ESCAPE)) {
+	gboolean back = grl_input_is_key_pressed(GRL_KEY_ESCAPE) ||
+		LFX_PAD_PRESS(pad, RIGHT_FACE_UP) || LFX_PAD_PRESS(pad, RIGHT_FACE_RIGHT);
+	gboolean confirm = LFX_PAD_PRESS(pad, RIGHT_FACE_DOWN);
+
+	if (self->mode == LFX_SHELL_LOAD && back) {
 		lfx_shell_leave_game(self);
 		return;
 	}
@@ -1317,7 +1323,7 @@ shell_input(LfxShell *self)
 			set_status(self, "quit");
 			return;
 		}
-		if (grl_input_is_key_pressed(GRL_KEY_UP) || grl_input_is_key_pressed(GRL_KEY_W)) {
+		if (pad->navigation < 0 || grl_input_is_key_pressed(GRL_KEY_UP) || grl_input_is_key_pressed(GRL_KEY_W)) {
 			if (self->sub_menu) {
 				gint n_sub;
 
@@ -1332,7 +1338,7 @@ shell_input(LfxShell *self)
 				lfx_shell_move_cursor(self, -1);
 			}
 		}
-		if (grl_input_is_key_pressed(GRL_KEY_DOWN) || grl_input_is_key_pressed(GRL_KEY_S)) {
+		if (pad->navigation > 0 || grl_input_is_key_pressed(GRL_KEY_DOWN) || grl_input_is_key_pressed(GRL_KEY_S)) {
 			if (self->sub_menu) {
 				gint n_sub;
 
@@ -1347,7 +1353,7 @@ shell_input(LfxShell *self)
 				lfx_shell_move_cursor(self, 1);
 			}
 		}
-		if (grl_input_is_key_pressed(GRL_KEY_ESCAPE) && self->sub_menu) {
+		if (back && self->sub_menu) {
 			/*
 			 * Escape on Easy, Medium, Hard, or the multi page
 			 * returns to the front page.  It does not start a map.
@@ -1357,7 +1363,7 @@ shell_input(LfxShell *self)
 			self->pending_start = FALSE;
 			return;
 		}
-		if (click || grl_input_is_key_pressed(GRL_KEY_ENTER)) {
+		if (click || confirm || grl_input_is_key_pressed(GRL_KEY_ENTER)) {
 			g_autoptr(GError) error = NULL;
 
 			/*
@@ -1410,7 +1416,7 @@ shell_input(LfxShell *self)
 	}
 	/* Keep the final session alive while its completion frame is drawn. */
 	if (self->session != NULL && lfx_session_credits_done(self->session)
-		&& grl_input_is_key_down(GRL_KEY_ENTER)) {
+		&& (confirm || grl_input_is_key_down(GRL_KEY_ENTER))) {
 		self->mode = LFX_SHELL_MENU;
 		self->sub_menu = FALSE;
 		g_clear_object(&self->session);
@@ -1516,7 +1522,8 @@ void
 lfx_shell_input(LfxShell *self)
 {
 	g_return_if_fail(LFX_IS_SHELL(self));
-	shell_input(self);
+	lfx_pad_poll(&self->pad);
+	lfx_shell_input_pad(self, &self->pad);
 }
 
 gboolean
