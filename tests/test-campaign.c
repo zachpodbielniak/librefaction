@@ -1496,8 +1496,10 @@ walk_to_exit(
 			guint wait;
 
 			top_up = FALSE;
-			/* Prefer another supplied gun if the last one is exhausted. */
-			lfx_session_hold_key(GRL_KEY_ONE, TRUE);
+			/* Keep the belt-fed gun equipped during a reload on the
+			 * final approach. Selecting primary would draw the pistol. */
+			lfx_session_hold_key(GRL_KEY_ONE, !g_str_has_prefix(from, "L20") ||
+				g_ascii_strcasecmp(lfx_session_get_weapon(session), "heavy_machine_gun") != 0);
 			control_frame(menu, LFX_MOVE_RELOAD, FALSE, FALSE);
 			lfx_session_hold_key(GRL_KEY_ONE, FALSE);
 			for (wait = 0; wait < 82; wait++) {
@@ -1505,7 +1507,7 @@ walk_to_exit(
 			}
 			/* Equip a ranged weapon before leaving cover on the descent. */
 			if (frames == 0 && (g_str_equal(from, "L18S1.rfl") || g_str_equal(from, "L15S4.rfl") ||
-				g_str_equal(from, "L20S2.rfl")) &&
+				g_str_has_prefix(from, "L20")) &&
 				g_ascii_strcasecmp(lfx_session_get_weapon(session), "heavy_machine_gun")) {
 				guint cycle;
 
@@ -1517,9 +1519,9 @@ walk_to_exit(
 						control_frame(menu, LFX_MOVE_NONE, FALSE, FALSE);
 					}
 					if (!g_ascii_strcasecmp(lfx_session_get_weapon(session), "heavy_machine_gun")) {
-						/* The previous encounter can empty the belt while
-						 * leaving a full reserve. Reload after switching. */
-						if (!lfx_session_get_ammo(session)) {
+						/* Top up before both final encounters while the
+						 * player still has cover and a full reserve. */
+						if (!lfx_session_get_ammo(session) || g_str_has_prefix(from, "L20")) {
 							control_frame(menu, LFX_MOVE_RELOAD, FALSE, FALSE);
 							for (wait = 0; wait < 82; wait++) {
 								control_frame(menu, LFX_MOVE_NONE, FALSE, FALSE);
