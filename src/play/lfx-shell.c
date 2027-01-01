@@ -503,7 +503,8 @@ lfx_shell_choose_front(
 	}
 	if (index == 1) {
 		self->mode = LFX_SHELL_LOAD;
-		self->sub_menu = FALSE;
+		self->sub_menu = TRUE;
+		self->sub_cursor = 0;
 		set_status(self, "Load");
 		return TRUE;
 	}
@@ -1299,17 +1300,14 @@ lfx_shell_input_pad(LfxShell *self, const LfxPad *pad)
 		LFX_PAD_PRESS(pad, RIGHT_FACE_UP) || LFX_PAD_PRESS(pad, RIGHT_FACE_RIGHT);
 	gboolean confirm = LFX_PAD_PRESS(pad, RIGHT_FACE_DOWN);
 
-	if (self->mode == LFX_SHELL_LOAD && back) {
-		lfx_shell_leave_game(self);
-		return;
-	}
 	if (self->mode == LFX_SHELL_MENU || self->sub_menu) {
 		LfxMenuLayout box;
 		gint rows, x, y, i;
 		gboolean click;
 
 		/* A stationary pointer must not undo keyboard navigation. */
-		rows = !self->sub_menu ? 6 : self->mode == LFX_SHELL_MULTI ? 2 : 3;
+		rows = !self->sub_menu ? 6 : self->mode == LFX_SHELL_LOAD ? LFX_SAVE_SLOTS :
+			self->mode == LFX_SHELL_MULTI ? 2 : 3;
 		box = lfx_menu_layout(self->width, self->height, rows);
 		x = grl_input_get_mouse_x();
 		y = grl_input_get_mouse_y();
@@ -1339,9 +1337,7 @@ lfx_shell_input_pad(LfxShell *self, const LfxPad *pad)
 			if (self->sub_menu) {
 				gint n_sub;
 
-				n_sub = self->mode == LFX_SHELL_DIFFICULTY || self->mode == LFX_SHELL_NEW
-					? (gint)G_N_ELEMENTS(new_labels)
-					: (gint)G_N_ELEMENTS(multi_labels);
+				n_sub = rows;
 				self->sub_cursor--;
 				if (self->sub_cursor < 0) {
 					self->sub_cursor = n_sub - 1;
@@ -1354,9 +1350,7 @@ lfx_shell_input_pad(LfxShell *self, const LfxPad *pad)
 			if (self->sub_menu) {
 				gint n_sub;
 
-				n_sub = self->mode == LFX_SHELL_DIFFICULTY || self->mode == LFX_SHELL_NEW
-					? (gint)G_N_ELEMENTS(new_labels)
-					: (gint)G_N_ELEMENTS(multi_labels);
+				n_sub = rows;
 				self->sub_cursor++;
 				if (self->sub_cursor >= n_sub) {
 					self->sub_cursor = 0;
@@ -1398,12 +1392,21 @@ lfx_shell_input_pad(LfxShell *self, const LfxPad *pad)
 			}
 			if (self->cursor == 1) {
 				g_autoptr(LfxSession) saved = NULL;
+				const gchar *path;
+
+				if (!self->sub_menu) {
+					lfx_shell_choose_front(self, 1, NULL);
+					return;
+				}
+				path = lfx_slot_path(self->sub_cursor);
 
 				/* Stage the saved campaign so a failed load leaves the menu usable. */
 				saved = lfx_session_new_menu(self->install);
 				lfx_session_set_install(saved, self->install);
-				if (lfx_session_read_save(saved, "librefaction-save.txt", &error)) {
+				if (lfx_session_read_save(saved, path, &error)) {
+					lfx_session_set_save_path(saved, path);
 					g_set_object(&self->session, saved);
+					self->sub_menu = FALSE;
 					self->mode = LFX_SHELL_CAMPAIGN;
 				} else {
 					g_printerr("Load failed: %s\n", error->message);

@@ -6,7 +6,7 @@
 #+updated: 2026-12-31
 #+version: 0.1.0
 
-=librefaction= with no arguments opens the front menu. The background is =mars_background.tga= and the logo is =main_title.vbm=. The plate overlaps the left end of the button column. Each row uses =button.tga= or =button_selected.tga= at the original 204x61 ratio. The front page offers New Game, Load Game, Multiplayer, Training, Options and Quit. Installed labels come from =strings.tbl= (#42, #986, #845, #48, #791).
+=librefaction= with no arguments opens the front menu. The background is =mars_background.tga= and the title plate =main_title.vbm= sits to the right of the button column. Each row uses =button.tga= or =button_selected.tga= at the original 204x61 ratio. The front page offers New Game, Load Game, Multiplayer, Training, Options and Quit. Installed labels come from =strings.tbl= (#42, #986, #845, #48, #791).
 
 New Game opens Easy, Medium and Hard (#85, #86, #87). Medium is highlighted. Enter starts the campaign in =L1S1.rfl=. Easy halves incoming damage, Medium uses the stored amount and Hard adds half again. Training loads =train01.rfl=. Multiplayer opens Deathmatch and Capture the Flag.
 
@@ -30,13 +30,13 @@ With no =--width= and =--height=, a 1x1 probe reads the current monitor and clos
 
 * Controls
 
-The front menu accepts mouse hover and left click, or W/S and Enter. Escape backs out of a submenu and quits at the front page. During play, Escape pauses the game and releases the pointer. Click a row or use the arrow keys and Enter. Save Game and Load Game share the F5/F9 slot (=librefaction-save.txt= in the launch directory). Saving replaces that slot and is disabled after death. A failed load leaves the current game intact. Press Escape again to resume. The last row returns to the main menu, or quits a direct level launch.
+The front menu accepts mouse hover and left click, or W/S and Enter. Escape backs out of a submenu and quits at the front page. During play, Escape pauses the game and releases the pointer. Click a row or use the arrow keys and Enter. Save Game and Load Game offer five slots in the launch directory. Slot 1 keeps =librefaction-save.txt= and slots 2 through 5 use =librefaction-save-2.txt= through =librefaction-save-5.txt=. Selecting a slot to save replaces its contents immediately. F5 and F9 use the last successfully selected slot, initially slot 1. Saving is disabled after death. A failed load leaves the current game intact. The last pause row returns to the main menu, or quits a direct level launch.
 
 | Key | Action |
 |-----+--------|
 | W A S D | Walk relative to the look direction |
-| W / S in water | Look up to swim toward the surface or down to dive. Strafe with A or D. Hold Space to ascend and jump at the bank. |
-| W / S on a ladder | Look up or down at least 32 degrees. W follows the look direction along the ladder and S reverses it. Release both to hold. Look level, strafe or jump to leave. |
+| W / S in water | Look up to swim toward the surface or down to dive. Strafe with A or D. Hold C to descend or Space to ascend and jump at the bank. |
+| W / S on a ladder or fence | Look up or down about 20 degrees to start. W continues in the initial direction while you look around. S reverses it. Release both to hold. Strafe or jump to leave. |
 | Space | Jump.  Gravity lands the capsule.  A grounded walk climbs a shallow ramp. |
 | Mouse | Look.  Pitch is clamped. |
 | Shift | Sprint |

@@ -74,12 +74,14 @@ draw_pause(LfxSession *play, GHashTable *labels)
 		draw_pad_help(play, labels);
 		return;
 	}
-	ui_text(labels, "PAUSED", box.x, box.y - font - 10, font, WHITE);
+	ui_text(labels, play->slot_action ? rows[play->slot_action] : "PAUSED", box.x, box.y - font - 10, font, WHITE);
 	for (i = 0; i < (play->interactive ? 5 : 4); i++) {
+		g_autofree gchar *slot = play->slot_action ? lfx_slot_label(i) : NULL;
+
 		box = pause_button(play, i);
 		DrawRectangleRec(box, i == play->pause_row ? (Color){ 154, 42, 24, 255 } : (Color){ 40, 36, 34, 255 });
-		ui_text(labels, rows[!play->interactive && i == 3 ? 4 : i], box.x + 14, box.y + (box.height - font) / 2, font,
-			i == 1 && play->dead ? GRAY : WHITE);
+		ui_text(labels, slot ? slot : rows[!play->interactive && i == 3 ? 4 : i], box.x + 14, box.y + (box.height - font) / 2, font,
+			!slot && i == 1 && play->dead ? GRAY : WHITE);
 	}
 	ui_text(labels, play->pause_status, box.x, box.y + box.height + 8, 16, WHITE);
 	if (play->family) {
@@ -115,6 +117,12 @@ pause_input(LfxSession *play, const gchar *command)
 	if (IsKeyPressed(KEY_ESCAPE) || !strcmp(command, "pause") ||
 		LFX_PAD_PRESS(&play->pad, MIDDLE_RIGHT) ||
 		(play->paused && (LFX_PAD_PRESS(&play->pad, RIGHT_FACE_RIGHT) || LFX_PAD_PRESS(&play->pad, RIGHT_FACE_UP)))) {
+		if (play->slot_action) {
+			play->pause_row = play->slot_action;
+			play->slot_action = 0;
+			play->pause_status[0] = 0;
+			return FALSE;
+		}
 		play->paused = !play->paused;
 		play->pause_row = 0;
 		play->pause_status[0] = 0;
@@ -137,6 +145,29 @@ pause_input(LfxSession *play, const gchar *command)
 		}
 	}
 	if (!activate && strcmp(command, "enter")) {
+		return FALSE;
+	}
+	if (play->slot_action) {
+		const gchar *path = lfx_slot_path(play->pause_row);
+
+		if (play->slot_action == 1 && !play->dead && lfx_session_write_save(play, path, &error)) {
+			g_strlcpy(play->pause_status, "Game saved", sizeof(play->pause_status));
+		} else if (play->slot_action == 2 && lfx_session_read_save(play, path, &error)) {
+			lfx_session_set_save_path(play, path);
+			play->paused = FALSE;
+		}
+		if (error) {
+			g_strlcpy(play->pause_status, error->message, sizeof(play->pause_status));
+		} else {
+			play->pause_row = play->slot_action;
+			play->slot_action = 0;
+		}
+		return FALSE;
+	}
+	if (play->interactive && (play->pause_row == 2 || (play->pause_row == 1 && !play->dead))) {
+		play->slot_action = play->pause_row;
+		play->pause_row = 0;
+		play->pause_status[0] = 0;
 		return FALSE;
 	}
 	switch (play->pause_row) {

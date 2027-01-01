@@ -1241,7 +1241,7 @@ walk_to_exit(
 	station = g_str_equal(from, "L5S4.rfl");
 	if (g_str_equal(from, "L5S3.rfl")) {
 		static const gfloat descent[][3] = {
-			{ 96, 60.9, 18 }, { 76, 55, 8 }, { 74, 55, 6 },
+			{ 96, 60.1, 18 }, { 76, 55, 8 }, { 74, 55, 6 },
 			{ 64, 55, 4 }, { 52, 53, 2 }, { 26, 43, -2 },
 			{ 16, 35, -2 }, { 8, 9, 0 }, { 6, 5, 0 },
 			{ -12, -9, 2 }, { -16, -13, 2 }, { -36, -15, -2 },
@@ -2648,10 +2648,30 @@ test_training_sub(void)
 	g_assert_true(lfx_shell_select(lfx_session_get_shell(menu), 1, NULL));
 	play = lfx_shell_session(lfx_session_get_shell(menu));
 	g_assert_true(lfx_session_load_level(play, install, "train02.rfl", NULL));
+	{
+		const guint8 *model;
+		gsize size;
+
+		/* An invisible marker can still be boarded. Check the same
+		 * model lookup that the on-foot renderer uses. */
+		model = lfx_level_actor_model(lfx_session_get_level(play), 1, &size);
+		g_assert_nonnull(model);
+		g_assert_cmpuint(lfx_level_submesh_count(model, size), >, 0);
+	}
 	lfx_session_set_look(play, G_PI_2, 0);
 	for (tick = 0; tick < 320; tick++) {
 		player_frame(menu, LFX_MOVE_FORWARD, FALSE, tick == 125, FALSE, FALSE);
 	}
+	/* Dive on foot first: boarding alone also worked on solid water. */
+	lfx_session_get_feet(play, &x, &depth, &z);
+	g_assert_cmpfloat(depth, <, -6.1f);
+	lfx_session_set_look(play, G_PI_2, -1.2f);
+	for (tick = 0; tick < 16; tick++) {
+		player_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE);
+	}
+	lfx_session_get_feet(play, &x, &y, &z);
+	g_assert_cmpfloat(y, <, depth - 0.8f);
+	g_assert_true(lfx_level_liquid_surface(lfx_session_get_level(play), x, lfx_session_eye_y(play), z, NULL));
 	player_frame(menu, 0, FALSE, FALSE, FALSE, TRUE);
 	g_assert_true(lfx_session_in_vehicle(play));
 	g_assert_cmpstr(lfx_session_get_weapon(play), ==, "Submarine Cannon");
@@ -2682,6 +2702,32 @@ test_training_sub(void)
 	g_assert_cmpint(lfx_session_get_ammo(play), ==, ammo);
 }
 
+/* Isolate the ladder and fence grips, starting on the approach side
+ * of each surface. Sweep the view while holding W, then let go. */
+static void
+test_training_climb(void)
+{
+	static const gfloat grips[][2] = { { 12.69f, -64.62f }, { 12.75f, -59.61f } };
+	g_autoptr(LfxInstall) install = open_install();
+	g_autoptr(LfxLevel) level = lfx_level_load_named(install, "train01.rfl", NULL);
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(grips); i++) {
+		g_autoptr(LfxSession) play = lfx_session_new(level);
+		gfloat y;
+		guint tick;
+
+		g_assert_true(lfx_session_prepare(play, NULL));
+		lfx_session_set_feet(play, grips[i][0], -7.85f, grips[i][1]);
+		for (tick = 0; tick < 55; tick++) {
+			lfx_session_set_look(play, tick * 0.1f, tick < 8 ? 0.55f : -0.6f);
+			lfx_session_move(play, LFX_MOVE_FORWARD, 1.0f / 60);
+		}
+		lfx_session_get_feet(play, NULL, &y, NULL);
+		g_assert_cmpfloat(y, >, -4);
+	}
+}
+
 static void
 test_training_maps(void)
 {
@@ -2703,6 +2749,7 @@ test_training_maps(void)
 			g_autoptr(LfxSession) menu = lfx_session_new_menu(install);
 			LfxSession *play;
 			gfloat x, y, z;
+			gfloat button_y, start_y;
 			guint tick;
 
 			/* Facing is the first vector, not the X component of
@@ -2717,7 +2764,20 @@ test_training_maps(void)
 			g_assert_true(lfx_shell_take_pending_start(lfx_session_get_shell(menu)));
 			g_assert_true(lfx_shell_select(lfx_session_get_shell(menu), 1, NULL));
 			play = lfx_shell_session(lfx_session_get_shell(menu));
+			lfx_session_get_feet(play, &x, &y, &z);
+			g_assert_cmpfloat(y, >, 17);
+			start_y = y;
 			for (tick = 0; tick < 120; tick++) {
+				player_frame(menu, 0, FALSE, FALSE, FALSE, FALSE);
+			}
+			lfx_session_get_feet(play, &x, &y, &z);
+			g_assert_cmpfloat(y, >, 6);
+			g_assert_cmpfloat(y, <, 17);
+			/* The car's switch is a separate model attached by UID. */
+			g_assert_true(lfx_level_clutter_at(lfx_session_get_level(play), 0,
+				NULL, NULL, NULL, &button_y, NULL));
+			g_assert_cmpfloat_with_epsilon(button_y - y, 18.91f - start_y, 0.15f);
+			for (; tick < 420; tick++) {
 				player_frame(menu, 0, FALSE, FALSE, FALSE, FALSE);
 			}
 			lfx_session_get_feet(play, &x, &y, &z);
@@ -2789,6 +2849,7 @@ main(
 	g_test_add_func("/campaign/loading-zones", test_loading_zones);
 	g_test_add_func("/campaign/vehicle-exit", test_vehicle_exit);
 	g_test_add_func("/campaign/training", test_training_maps);
+	g_test_add_func("/campaign/training-climb", test_training_climb);
 	g_test_add_func("/campaign/training-sub", test_training_sub);
 	g_test_add_func("/campaign/switch-links", test_switch_links);
 	g_test_add_func("/campaign/brush-orientation", test_brush_orientation);

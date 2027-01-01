@@ -40,7 +40,10 @@ gboolean lfx_level_load_encounter(LfxLevel *self, const gchar *blob, GError **er
 gboolean lfx_level_starts_unarmed(LfxLevel *self);
 gboolean lfx_level_actor_is_threat(LfxLevel *self, guint index);
 gboolean lfx_level_actor_visible(LfxLevel *self, guint index);
+const guint8 *lfx_level_actor_model(LfxLevel *self, guint index, gsize *size);
 gboolean lfx_level_submerged(LfxLevel *self, gfloat x, gfloat y, gfloat z);
+gboolean lfx_level_step_platforms(LfxLevel *self, gfloat x, gfloat y, gfloat z,
+	gfloat *out_x, gfloat *out_y, gfloat *out_z, gfloat dt);
 void lfx_level_set_pilot(LfxLevel *self, guint index);
 gboolean lfx_level_switch_available(LfxLevel *self, guint index, gboolean vehicle);
 gint lfx_level_switch_part(LfxLevel *self, guint index, gint nth);

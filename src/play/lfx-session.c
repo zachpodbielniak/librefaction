@@ -205,6 +205,7 @@ struct _LfxSession {
 	gboolean                menu_play;
 	gboolean                paused;
 	gint                    pause_row;
+	gint                    slot_action;
 	gchar                   pause_status[128];
 	gint                    rockets;
 	GPtrArray              *inventory;
@@ -260,6 +261,7 @@ struct _LfxSession {
 	gboolean                have_previous;
 	gfloat                  previous_footing[3];
 	gboolean                climbing;
+	gboolean                descending;
 	gboolean                step_blocked;
 	gboolean                mantle_set;
 	gboolean                mantle_have;
@@ -780,8 +782,7 @@ composite_menu_art(
 		g_free(decoded);
 	}
 	/*
-	 * 1.20 puts the metal plate on the left and the four choices
-	 * in a column that starts under the plate's right edge.  The
+	 * Keep the choices on the left and the title on the right. The
 	 * buttons are painted first.  The plate is painted next,
 	 * opaque, because the 1555 high bit is clear on the metal.
 	 * The words are stamped last so they stay readable on the
@@ -807,7 +808,13 @@ composite_menu_art(
 		if (selected < 0) {
 			selected = 0;
 		}
-		if (lfx_shell_get_mode(self->shell) == LFX_SHELL_DIFFICULTY) {
+		if (lfx_shell_get_mode(self->shell) == LFX_SHELL_LOAD) {
+			n_rows = LFX_SAVE_SLOTS;
+			selected = lfx_shell_get_sub_cursor(self->shell);
+			for (i = 0; i < LFX_SAVE_SLOTS; i++) {
+				labels[i] = owned[i] = lfx_slot_label(i);
+			}
+		} else if (lfx_shell_get_mode(self->shell) == LFX_SHELL_DIFFICULTY) {
 			n_rows = 3;
 			selected = lfx_shell_get_sub_cursor(self->shell);
 			owned[0] = lfx_shell_menu_label(self->shell, 85);
@@ -928,13 +935,10 @@ composite_menu_art(
 			 * quarter of the button column.  A wider plate covers
 			 * the wells.
 			 */
-			title_h = height * 78 / 100;
-			title_w = title_h * aw / ah;
-			if (title_w > width * 54 / 100) {
-				title_w = width * 54 / 100;
-				title_h = title_w * ah / aw;
-			}
-			title_x = 0;
+			title_h = height;
+			title_w = MIN(title_h * aw / ah, width - row_w);
+			title_h = title_w * ah / aw;
+			title_x = row_w;
 			title_y = (height - title_h) / 2;
 			paint_rgba_into_mask(
 				rgba,
@@ -1652,7 +1656,7 @@ draw_overlay:
 		} else if (lfx_shell_has_pending_start(self->shell)) {
 			hud_text(cache->labels, "Loading...", 16, self->ran_height - 40, 20, hud);
 		} else if (lfx_shell_get_mode(self->shell) == LFX_SHELL_LOAD) {
-			hud_text(cache->labels, TextFormat("Load failed. %s: Back", self->family ?
+			hud_text(cache->labels, TextFormat("Load Game   %s: Back", self->family ?
 				lrg_controller_get_button_glyph(self->family, GRL_GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) : "Esc"),
 				16, self->ran_height - 40, 20, hud);
 		} else if (self->family) {
@@ -2066,7 +2070,8 @@ lfx_session_get_feet(
 }
 
 /*
- * Pitch selects climbing so a level look still walks off a landing.
+ * Choose a direction once on attachment. Looking around while on
+ * the ladder must not change the direction of W or release the grip.
  * Keep the ordinary controller in the loop for ceilings and obstructions.
  */
 static gboolean
@@ -2081,13 +2086,18 @@ move_on_climb(
 	LrgCharacterMove result;
 	gint i;
 
-	if (fabsf(self->pitch) < 0.55f || (move & (LFX_MOVE_JUMP | LFX_MOVE_LEFT | LFX_MOVE_RIGHT))) {
+	if ((!self->climbing && (fabsf(self->pitch) < 0.35f ||
+		!(move & (LFX_MOVE_FORWARD | LFX_MOVE_BACK)))) ||
+		(move & (LFX_MOVE_JUMP | LFX_MOVE_LEFT | LFX_MOVE_RIGHT))) {
 		return FALSE;
 	}
 	if (!lfx_level_climb_axis(self->level, self->feet[0],
 		self->feet[1] + CAPSULE_HEIGHT * 0.5f, self->feet[2],
 		&axis[0], &axis[1], &axis[2])) {
 		return FALSE;
+	}
+	if (!self->climbing) {
+		self->descending = self->pitch < 0;
 	}
 	self->climbing = TRUE;
 	self->vy = 0.0f;
@@ -2100,13 +2110,18 @@ move_on_climb(
 	if (distance == 0.0f) {
 		return TRUE;
 	}
-	distance *= (self->pitch > 0.0f ? WALK_SPEED : -WALK_SPEED) * dt;
+	distance *= (self->descending ? -WALK_SPEED : WALK_SPEED) * dt;
 	for (i = 0; i < 3; i++) {
 		motion[i] = axis[i] * distance;
 	}
 	if (lrg_character_controller_move(self->body, self->feet, motion, FALSE, &result)) {
 		memcpy(self->feet, result.position, sizeof(self->feet));
 		self->grounded = result.grounded;
+		/* At the foot of the ladder, allow a level walk onto the
+		 * landing even when the climb volume extends below it. */
+		if (motion[1] < 0 && result.grounded) {
+			self->climbing = FALSE;
+		}
 	}
 	return TRUE;
 }
@@ -2211,7 +2226,7 @@ swim(
 		side = self->pad.side;
 	}
 	motion[0] = dir[0] * forward + cosf(self->yaw) * side;
-	motion[1] = dir[1] * forward + !!(move & LFX_MOVE_JUMP) - LFX_PAD_HELD(&self->pad, LEFT_TRIGGER_1);
+	motion[1] = dir[1] * forward + !!(move & LFX_MOVE_JUMP) - self->crouched;
 	motion[2] = dir[2] * forward - sinf(self->yaw) * side;
 	length = hypotf(hypotf(motion[0], motion[2]), motion[1]);
 	stride = dt * ((move & LFX_MOVE_SPRINT) ? SPRINT_SPEED : WALK_SPEED) / MAX(length, 1.0f);
@@ -5762,7 +5777,7 @@ lfx_session_tick(
 		/* A remote call changes collision even when the operator
 		 * stays at the switch. Rebind after empty trips as well. */
 		lfx_session_get_feet(self, &ox, &oy, &oz);
-		if (lfx_level_ride_movers(self->level, ox, oy, oz, &rx, &ry, &rz)) {
+		if (lfx_level_step_platforms(self->level, ox, oy, oz, &rx, &ry, &rz, dt)) {
 			lfx_session_set_feet(self, rx, ry, rz);
 		}
 		if (self->body && lrg_character_controller_get_world(self->body) != lfx_level_collision(self->level, NULL)) {

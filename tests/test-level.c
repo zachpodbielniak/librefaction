@@ -279,7 +279,7 @@ build_climb(gboolean truncated)
 	return g_steal_pointer(&file);
 }
 
-/* W climbs while looking up, S reverses, and looking level releases. */
+/* W climbs, S reverses, and turning the camera preserves the grip. */
 static void
 test_climb(void)
 {
@@ -311,7 +311,11 @@ test_climb(void)
 	lfx_session_set_look(session, 0.0f, 0.0f);
 	lfx_session_move(session, LFX_MOVE_NONE, 1.0f / 60.0f);
 	lfx_session_get_feet(session, NULL, &high, NULL);
-	g_assert_cmpfloat(high, <, y);
+	g_assert_cmpfloat_with_epsilon(high, y, 0.001f);
+	lfx_session_set_look(session, G_PI, -1.1f);
+	lfx_session_move(session, LFX_MOVE_FORWARD, 1.0f / 60.0f);
+	lfx_session_get_feet(session, NULL, &high, NULL);
+	g_assert_cmpfloat(high, >, y);
 }
 
 /* The following section must never provide missing bytes of a climb. */

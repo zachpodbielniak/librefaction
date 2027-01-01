@@ -128,7 +128,11 @@ A switch linked to Goal_Set records the event name for the current session. A Go
 
 Every moving brush stores forward, right and up as consecutive vectors. Local X follows right, Y follows up and Z follows forward. The same transform places closed and open geometry, including car railings, doors, panels and supply lids. Travel distance and map name have no effect on orientation. =/campaign/brush-orientation= measures the resulting collision spans on perpendicular doorways, a lift, a supply lid, shutters and a split floor.
 
-Delay events can start vertical platforms by their departure key. The hangar attendant is missing from the decoded actors, so the player can start the departure timer by stepping inside the car. This also applies to older saves. Travel completes in one simulation step. A remote button can send an empty cabin without carrying the operator. Coincident lift and landing controls dispatch the car once and slide the separate leaves. A disabled return button above a live call button cannot mask it. The mine haul gate at UID 9537 retains its vehicle-only local fallback because its map has no incoming enable event.
+Delay events can start vertical platforms by their departure key. A platform starting under the player spawn moves at an estimated 5 m/s, updating the deck, collision and passenger together. Explicit calls and other platforms still complete in one simulation step. The hangar attendant is missing from the decoded actors, so the player can start the departure timer by stepping inside the car. This also applies to older saves. A remote button can send an empty cabin without carrying the operator. Coincident lift and landing controls dispatch the car once and slide the separate leaves. A disabled return button above a live call button cannot mask it. The mine haul gate at UID 9537 retains its vehicle-only local fallback because its map has no incoming enable event.
+
+Where a dry room box overlaps a liquid volume, a vertical ray tests whether a solid roof separates the point from the waterline. The water surface itself uses the renderer's triangle classification during collision construction, independent of room priority.
+
+Rigid actors use the entity table's model stem with a =.v3m= extension if no character mesh exists. Props likewise resolve compiled models regardless of the source extension's case.
 
 * Character poses and first-person models
 

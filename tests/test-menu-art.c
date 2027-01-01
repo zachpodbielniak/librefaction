@@ -53,8 +53,8 @@ test_front_art_and_modes(void)
 		/* No InitWindow in a hermetic input test. */
 		SetMouseScale(1, 1);
 		lfx_shell_set_size(shell, 1920, 1080);
-		pointer.params[0] = 1150;
-		pointer.params[1] = 401;
+		pointer.params[0] = 210;
+		pointer.params[1] = 325;
 		PlayAutomationEvent(pointer);
 		lfx_shell_input(shell);
 		g_assert_cmpint(lfx_shell_get_cursor(shell), ==, 1);
@@ -62,12 +62,12 @@ test_front_art_and_modes(void)
 		lfx_shell_input(shell);
 		g_assert_cmpint(lfx_shell_get_cursor(shell), ==, 2);
 		lfx_shell_set_size(shell, 1280, 720);
-		pointer.params[0] = 790;
-		pointer.params[1] = 268;
+		pointer.params[0] = 150;
+		pointer.params[1] = 216;
 		PlayAutomationEvent(pointer);
 		lfx_shell_input(shell);
 		g_assert_cmpint(lfx_shell_get_cursor(shell), ==, 1);
-		pointer.params[1] = 176;
+		pointer.params[1] = 120;
 		PlayAutomationEvent(pointer);
 		lfx_shell_input(shell);
 		g_assert_cmpint(lfx_shell_get_cursor(shell), ==, 0);

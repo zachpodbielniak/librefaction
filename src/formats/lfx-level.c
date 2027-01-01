@@ -153,6 +153,7 @@ typedef struct {
 	gchar *klass;
 	gchar *mesh_name;
 	gchar *skin;
+	gint32 uid;
 	gfloat x;
 	gfloat y;
 	gfloat z;
@@ -331,6 +332,8 @@ struct _LfxLevel {
 typedef struct {
 	gint32 uid;
 	gint32 group_uid;
+	gint32 members[64];
+	gint n_members;
 	gint32 key_uids[4];
 	gint n_keys;
 	gfloat origin[3];
@@ -943,6 +946,7 @@ lfx_level_liquid_surface(
 	/* Prefer a small compartment inside a larger lake's bounds. */
 	gfloat volume = G_MAXFLOAT;
 	const LfxRoom *best = NULL;
+	const LfxRoom *wet = NULL;
 	guint i;
 
 	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
@@ -957,11 +961,21 @@ lfx_level_liquid_surface(
 
 			size = (room->high[0] - room->low[0]) * (room->high[1] - room->low[1])
 				* (room->high[2] - room->low[2]);
+			if (y <= room->surface && (!wet || room->surface < wet->surface)) {
+				wet = room;
+			}
 			if (size > 0.0f && size < volume) {
 				best = room;
 				volume = size;
 			}
 		}
+	}
+	/* An open pool can overlap a smaller dry room's bounding box.
+	 * A solid roof between the swimmer and waterline keeps a real
+	 * compartment dry. Collision construction never calls this query. */
+	if (wet && best && y > best->surface &&
+		!lfx_level_raycast(self, x, y, z, 0, 1, 0, wet->surface - y, NULL, NULL, NULL, NULL)) {
+		best = wet;
 	}
 	if (best == NULL || y > best->surface) {
 		return FALSE;
@@ -2574,6 +2588,8 @@ parse_moving_groups(
 					mover->swing = degrees * G_PI / 180;
 				}
 				mover->group_uid = brush_uid;
+				mover->n_members = member_count;
+				memcpy(mover->members, members, member_count * sizeof(gint32));
 				mover->transit = transit;
 				mover->terminal = terminal;
 				mover->track_len = track_len;
@@ -3279,6 +3295,7 @@ parse_clutters(
 				return FALSE;
 			}
 		}
+		clutter.uid = uid;
 		clutter.klass = klass;
 		clutter.mesh_name = NULL;
 		clutter.skin = skin;
@@ -7440,6 +7457,19 @@ nudge_mover(
 		g_array_unref(kept_paint);
 		return FALSE;
 	}
+	/* A lift's buttons are separate clutter records. Translate only
+	 * explicit group members, including when restoring mid-trip. */
+	for (i = 0; self->clutter && i < self->clutter->len; i++) {
+		LfxClutter *prop = &g_array_index(self->clutter, LfxClutter, i);
+		gint j;
+
+		for (j = 0; j < mover->n_members; j++) {
+			if (prop->uid == mover->members[j]) {
+				prop->y += dy;
+				break;
+			}
+		}
+	}
 	mover->origin[1] += dy;
 	{
 		gint k;
@@ -7473,8 +7503,8 @@ nudge_mover(
 	}
 	/*
 	 * Collision is dropped so the next query rebuilds from the
-	 * moved slab.  The drawn mesh waits until the ride ends.
-	 * Rebuilding it on the nudge made the lift unusable.
+	 * moved slab. The caller refreshes the drawn mesh after moving
+	 * all related parts.
 	 */
 	g_clear_object(&self->collision_mesh);
 	return TRUE;
@@ -7775,6 +7805,18 @@ lfx_level_ride_movers(
 	gfloat   *out_y,
 	gfloat   *out_z
 ){
+	return lfx_level_step_platforms(self, x, y, z, out_x, out_y, out_z, 0);
+}
+
+/* Explicit switch calls retain their synchronous arrival contract.
+ * A timed departure below the spawn carries the player in real time. */
+gboolean
+lfx_level_step_platforms(
+	LfxLevel *self,
+	gfloat x, gfloat y, gfloat z,
+	gfloat *out_x, gfloat *out_y, gfloat *out_z,
+	gfloat dt
+){
 	guint i;
 	gboolean rode;
 	gfloat ny;
@@ -7842,12 +7884,6 @@ lfx_level_ride_movers(
 			continue;
 		}
 		/*
-		 * One session step covers the remaining travel.  A
-		 * centimetre-per-frame nudge rebuilt collision thousands
-		 * of times.  The player is carried in the same call, so
-		 * the slab and the feet arrive together.
-		 */
-		/*
 		 * A platform that stops short of the open floor leaves
 		 * the player on a lip the controller will not climb.
 		 * Finish on the stored open height.
@@ -7885,16 +7921,23 @@ lfx_level_ride_movers(
 				step = need;
 			}
 		}
+		if (dt > 0 && fabsf(self->start_y - mover->home_y) < 2 &&
+			hypotf(self->start_x - mover->origin[0], self->start_z - mover->origin[2]) < 2) {
+			step = MIN(left, 5.0f * dt);
+			if (left - step < 0.05f) {
+				step = left;
+			}
+		}
 		old_y = mover->origin[1];
 		if (!nudge_mover(self, mover, sign * step)) {
 			mover->riding = FALSE;
 			continue;
 		}
 		mover->ridden += step;
+		rebuild_mesh_from_collision(self);
 		if (mover->ridden + 0.05f >= fabsf(mover->open_dy)) {
 			mover->open = TRUE;
 			mover->riding = FALSE;
-			rebuild_mesh_from_collision(self);
 			g_clear_object(&self->nav);
 			if (self->floor_centres != NULL) {
 				g_array_unref(self->floor_centres);
@@ -9543,6 +9586,10 @@ class_binding(
 		if (nl == NULL) {
 			nl = end;
 		}
+		/* Some scenery groups indent both class and property rows. */
+		while (line < nl && g_ascii_isspace(*line)) {
+			line++;
+		}
 		if ((gsize)(nl - line) > 11 &&
 		    (g_ascii_strncasecmp(line, "$Class Name:", 12) == 0 ||
 		     g_ascii_strncasecmp(line, "$Name:", 6) == 0)) {
@@ -9561,6 +9608,9 @@ class_binding(
 					next = memchr(body, '\n', (gsize)(end - body));
 					if (next == NULL) {
 						next = end;
+					}
+					while (body < next && g_ascii_isspace(*body)) {
+						body++;
 					}
 					if ((gsize)(next - body) > 11 &&
 					    (g_ascii_strncasecmp(body, "$Class Name:", 12) == 0 ||
@@ -9810,6 +9860,27 @@ lfx_level_bind_install(
 					continue;
 				}
 				clutter->mesh_name = class_binding((const gchar *)bytes, size, clutter->klass, FALSE);
+				/* Older map classes can outlive their table entry.
+				 * Only use aliases with a corresponding installed model. */
+				if (!clutter->mesh_name) {
+					static const gchar *const aliases[][2] = {
+						{ "ShopLight01-no_volume", "ShopLight01.v3m" },
+						{ "Pole Light 1 Dirty", "PoleLight01_Dirty.v3m" },
+						{ "doubleflour", "doubleflour1.v3m" },
+						{ "camera1", "camera1.v3m" }
+					};
+					guint j;
+
+					for (j = 0; j < G_N_ELEMENTS(aliases); j++) {
+						gsize length;
+
+						if (!g_ascii_strcasecmp(clutter->klass, aliases[j][0]) &&
+							lfx_level_resolve_member(self, "meshes.vpp", aliases[j][1], &length)) {
+							clutter->mesh_name = g_strdup(aliases[j][1]);
+							break;
+						}
+					}
+				}
 				seat_prop(self, clutter->mesh_name, clutter->x, &clutter->y,
 					clutter->z, clutter->axes, FALSE);
 				if (clutter->skin != NULL && strchr(clutter->skin, '.') == NULL) {
@@ -11841,6 +11912,40 @@ lfx_level_draw_charge(LfxLevel *self, const gfloat *pos, const gfloat *eye)
 
 #include "lfx-cinema-mesh.inc"
 
+/* Resolve the installed model used by the renderer. Rigid actors
+ * often have different class and entity-table model names. */
+const guint8 *
+lfx_level_actor_model(LfxLevel *self, guint index, gsize *size)
+{
+	LfxActor *actor;
+	LfxMotionSet *set;
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *rigid = NULL;
+	g_autofree gchar *fallback = NULL;
+	const guint8 *bytes;
+
+	if (!self->actors || index >= self->actors->len) {
+		return NULL;
+	}
+	actor = &g_array_index(self->actors, LfxActor, index);
+	if (!actor->klass || !*actor->klass) {
+		return NULL;
+	}
+	set = motion_set_find(self->characters, actor->klass);
+	file = set && set->mesh ? g_strdup(set->mesh)
+		: g_strdup_printf("%s.v3c", actor_mesh_stem(actor->klass));
+	bytes = lfx_level_resolve_member(self, "meshes.vpp", file, size);
+	if (!bytes) {
+		rigid = mesh_file_name(file, "v3m");
+		bytes = lfx_level_resolve_member(self, "meshes.vpp", rigid, size);
+	}
+	if (!bytes) {
+		fallback = mesh_file_name(actor->klass, "v3m");
+		bytes = lfx_level_resolve_member(self, "meshes.vpp", fallback, size);
+	}
+	return bytes;
+}
+
 static void
 draw_placed(
 	LfxLevel *self,
@@ -11861,7 +11966,6 @@ draw_placed(
 			gfloat dz;
 			const guint8 *bytes;
 			gsize size;
-			gchar *file;
 			LfxMotionSet *set;
 
 			actor = &g_array_index(self->actors, LfxActor, i);
@@ -11875,23 +11979,7 @@ draw_placed(
 			if (dx * dx + dy * dy + dz * dz > radius2) {
 				continue;
 			}
-			file = NULL;
-			if (actor->klass != NULL) {
-				file = set && set->mesh ? g_strdup(set->mesh)
-					: g_strdup_printf("%s.v3c", actor_mesh_stem(actor->klass));
-			}
-			bytes = NULL;
-			if (file != NULL) {
-				bytes = lfx_level_resolve_member(self, "meshes.vpp", file, &size);
-			}
-			g_free(file);
-			if (bytes == NULL && actor->klass != NULL) {
-				gchar *alt;
-
-				alt = mesh_file_name(actor->klass, "v3m");
-				bytes = lfx_level_resolve_member(self, "meshes.vpp", alt, &size);
-				g_free(alt);
-			}
+			bytes = lfx_level_actor_model(self, i, &size);
 			if (bytes != NULL) {
 				LfxPose pose;
 				gboolean animated;
@@ -12003,14 +12091,11 @@ draw_placed(
 			bytes = NULL;
 			if (clutter->mesh_name != NULL) {
 				bytes = lfx_level_resolve_member(self, "meshes.vpp", clutter->mesh_name, &size);
-			if (bytes == NULL && g_str_has_suffix(clutter->mesh_name, ".V3D")) {
-				gchar *v3m;
+				if (!bytes) {
+					g_autofree gchar *rigid = mesh_file_name(clutter->mesh_name, "v3m");
 
-				v3m = g_strdup(clutter->mesh_name);
-				memcpy(v3m + strlen(v3m) - 3, "v3m", 3);
-				bytes = lfx_level_resolve_member(self, "meshes.vpp", v3m, &size);
-				g_free(v3m);
-			}
+					bytes = lfx_level_resolve_member(self, "meshes.vpp", rigid, &size);
+				}
 			}
 			if (bytes != NULL) {
 				{
@@ -12159,23 +12244,10 @@ static gboolean
 liquid_face(LfxLevel *self, guint offset)
 {
 	LfxVec3 *tri;
-	LfxFacePaint paint;
-	gfloat surface;
-	gfloat x;
-	gfloat z;
-
 	tri = &g_array_index(self->collision, LfxVec3, offset);
-	if (fabsf(tri[0].y - tri[1].y) > 0.001f || fabsf(tri[0].y - tri[2].y) > 0.001f) {
-		return FALSE;
-	}
-	paint = paint_at(self, offset / 3);
-	if (paint.tex < 0 || g_strcmp0(lfx_level_get_texture_name(self, paint.tex), "USERBMAP") != 0) {
-		return FALSE;
-	}
-	x = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
-	z = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
-	return lfx_level_liquid_surface(self, x, tri[0].y - 0.01f, z, &surface)
-		&& fabsf(surface - tri[0].y) < 0.02f;
+	/* A dry dock room can overlap a water triangle's centroid.
+	 * Use the same surface classification as the renderer. */
+	return water_surface(self, offset / 3, &tri[0].x, &tri[1].x, &tri[2].x);
 }
 
 static gboolean
