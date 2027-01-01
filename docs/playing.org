@@ -45,7 +45,7 @@ The front menu accepts mouse hover and left click, or W/S and Enter. Escape back
 | R | Reload the selected gun from its compatible reserve. Reloading takes 1.35 seconds. |
 | Left click | Hold to repeat rifle fire. The riot stick reaches 2.5 m. With remote charges, throw one at 10 m/s. It sticks to the first solid surface it hits. |
 | Right click | Attach or remove the 12 mm pistol suppressor. With remote charges equipped, detonate all thrown charges, including those still in flight. Step back at least 5 m first. |
-| E or F | Use a nearby switch or open a manual door. The two split gates in the opening mine open automatically on approach. Exits and lift calls still use their own volumes. An armed automatic exit fires on entry. |
+| E or F | Use a nearby switch or open a manual door. Walk straight through the split gates in the opening mine. The gate on the way out of M-4 loads the next map automatically, including when resuming a save against the gate. |
 | G | Blast.  Subtracts a volume from destructible geometry.  A rocket launcher spends a rocket. |
 | V | Board a vehicle within 3 m. A failed boarding attempt leaves the player on foot. W and S drive it. A vehicle exit refuses on foot. |
 | Jeep | Press V within 3 m to board. W and S drive along the ground. Hold primary fire for the mounted gun. Press V again to dismount. |

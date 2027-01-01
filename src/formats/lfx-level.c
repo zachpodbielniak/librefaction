@@ -7917,6 +7917,57 @@ lfx_level_open_door(
 	return TRUE;
 }
 
+/* The last M-4 gate is static scenery. Its moving leaves belong to
+ * the next map. The thin Load_Level box lies across the approach,
+ * inside the unlinked door volume. Include the strip from that box
+ * to the gate so saves made against the old closed wall can resume. */
+gint
+lfx_level_gate_exit(LfxLevel *self, const gfloat *feet)
+{
+	guint i, j;
+
+	if (!self->from_install || !self->file_name || g_ascii_strcasecmp(self->file_name, "L1S1.rfl")) {
+		return -1;
+	}
+	for (i = 0; i < self->triggers->len; i++) {
+		LfxTrigger *gate = &g_array_index(self->triggers, LfxTrigger, i);
+
+		if (!gate->door || gate->n_links || !gate->enabled || gate->use_key ||
+			gate->actor_only || gate->in_vehicle ||
+			!scene_inside(gate, feet[0], feet[1] + 0.9f, feet[2])) {
+			continue;
+		}
+		for (j = 0; j < self->triggers->len; j++) {
+			LfxTrigger *zone = &g_array_index(self->triggers, LfxTrigger, j);
+			const gfloat *axis = zone->axes + 3;
+			gfloat offset, end;
+			gint event;
+
+			if (!zone->is_exit || !zone->enabled || zone->use_key || zone->actor_only ||
+				zone->in_vehicle || zone->n_links != 1 || zone->size[1] <= 0 ||
+				!scene_inside(gate, zone->x, zone->y, zone->z)) {
+				continue;
+			}
+			event = lfx_level_event_for_uid(self, zone->links[0]);
+			if (event < 0 || g_strcmp0(lfx_level_event_kind(self, event), "Load_Level")) {
+				continue;
+			}
+			/* Project onto the crossing plane without widening its
+			 * lateral or vertical bounds into adjacent tunnels. */
+			offset = (feet[0] - zone->x) * axis[0] + (feet[1] + 0.9f - zone->y) * axis[1]
+				+ (feet[2] - zone->z) * axis[2];
+			end = (gate->x - zone->x) * axis[0] + (gate->y - zone->y) * axis[1]
+				+ (gate->z - zone->z) * axis[2];
+			offset = CLAMP(offset, MIN(0, end), MAX(0, end));
+			if (scene_inside(zone, feet[0] - offset * axis[0], feet[1] + 0.9f - offset * axis[1],
+				feet[2] - offset * axis[2])) {
+				return (gint)j;
+			}
+		}
+	}
+	return -1;
+}
+
 /* A paired sliding gate is controlled by the full oriented volume, not
  * the nearest interaction centre. Script delivery is independent: old
  * saves can already have delivered the dialogue while both leaves are

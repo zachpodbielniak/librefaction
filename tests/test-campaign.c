@@ -15,6 +15,7 @@
 
 #include <math.h>
 #include <string.h>
+#include <glib/gstdio.h>
 
 extern void SetTraceLogLevel(int log_level);
 #include "jev-campaign.inc"
@@ -924,7 +925,12 @@ walk_from_new_game(void)
 	g_assert_false(lfx_session_is_dead(session));
 	g_assert_true(reached);
 	g_assert_true(lfx_level_trigger_armed(level, index));
-	g_assert_true(player_frame(menu, LFX_MOVE_NONE, FALSE, TRUE, FALSE, FALSE) == session);
+	/* The interaction radius starts before the actual loading plane.
+	 * Keep walking toward the gate without touching Use. */
+	lfx_session_set_look(session, atan2f(ex - x, ez - z), 0);
+	for (frames = 0; frames < 120 && lfx_session_get_level(session) == level; frames++) {
+		g_assert_true(player_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE) == session);
+	}
 	g_assert_cmpstr(lfx_session_get_shot(session), ==, "next level");
 	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, "L1S2.rfl");
 	return g_steal_pointer(&menu);
@@ -937,6 +943,44 @@ test_l1s1_walked_exit(void)
 	g_autoptr(LfxSession) menu = walk_from_new_game();
 
 	g_assert_nonnull(menu);
+}
+
+/* Old saves can be past the loading plane, facing the static copy of
+ * the gate. Walk through both maps using only the forward key. */
+static void
+test_mine_boundary_save(void)
+{
+	g_autoptr(LfxInstall) install = open_install();
+	g_autoptr(LfxLevel) level = lfx_level_load_named(install, "L1S1.rfl", NULL);
+	g_autoptr(LfxSession) session = lfx_session_new(level);
+	g_autofree gchar *dir = g_dir_make_tmp("lfx-gate-XXXXXX", NULL);
+	g_autofree gchar *path = NULL;
+	gfloat x, y, z;
+	guint i;
+
+	g_assert_nonnull(dir);
+	path = g_build_filename(dir, "gate.save", NULL);
+	lfx_session_set_install(session, install);
+	g_assert_true(lfx_session_prepare(session, NULL));
+	/* The approach and nearby return marker must not load early. */
+	lfx_session_set_feet(session, 109.2f, 18, -48);
+	lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+	g_assert_true(lfx_session_get_level(session) == level);
+	lfx_session_set_feet(session, 117.4f, 18, -48);
+	lfx_session_set_look(session, G_PI_2, 0);
+	g_assert_true(lfx_session_write_save(session, path, NULL));
+	g_assert_true(lfx_session_read_save(session, path, NULL));
+	g_assert_cmpint(g_remove(path), ==, 0);
+	g_assert_cmpint(g_rmdir(dir), ==, 0);
+	lfx_session_tick(session, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, "L1S2.rfl");
+	for (i = 0; i < 175; i++) {
+		lfx_session_tick(session, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+	}
+	lfx_session_get_feet(session, &x, &y, &z);
+	g_test_message("Beyond gate: %.2f %.2f %.2f", x, y, z);
+	g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, "L1S2.rfl");
+	g_assert_cmpfloat(x, >, -25);
 }
 
 /* Aim at a visible target only if the normal weapon ray can hit it. */
@@ -2230,6 +2274,7 @@ main(
 	g_test_add_func("/campaign/training", test_training_maps);
 	g_test_add_func("/campaign/walked-exit", test_walked_exit);
 	g_test_add_func("/campaign/l1s1-walked-exit", test_l1s1_walked_exit);
+	g_test_add_func("/campaign/mine-boundary-save", test_mine_boundary_save);
 	g_test_add_func("/campaign/l2s1-walked-exit", test_l2s1_walked_exit);
 	g_test_add_func("/campaign/window-shot", test_window_shot);
 	g_test_add_func("/campaign/split-gate", test_split_gate);

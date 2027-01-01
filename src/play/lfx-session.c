@@ -5726,8 +5726,20 @@ lfx_session_tick(
 			}
 		}
 	}
-	if (self->level && !self->dead && !self->in_vehicle && lfx_level_open_proximity_doors(self->level, self->feet)) {
-		rebind_body(self);
+	if (self->level && !self->dead && !self->in_vehicle) {
+		gint exit_index = lfx_level_gate_exit(self->level, self->feet);
+
+		/* The approach overlaps a nearer, linkless door. Dispatch
+		 * the actual loading plane before the ordinary Use picker. */
+		if (exit_index >= 0 && link_advances(self, exit_index)) {
+			lfx_level_trigger_arm(self->level, exit_index);
+			if (fire_exit(self, exit_index, FALSE)) {
+				return;
+			}
+		}
+		if (lfx_level_open_proximity_doors(self->level, self->feet)) {
+			rebind_body(self);
+		}
 	}
 	/*
 	 * A landing door sits in front of the elevator.  The call volume
