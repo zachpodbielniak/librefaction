@@ -34,12 +34,17 @@ player_frame(
 	gint keys[10];
 	guint n, i;
 	LfxSession *result;
+	gboolean primary = TRUE;
 
 	n = 0;
 	/* Aiming in place with a semi-automatic requires a separate release
 	 * sample. Keep the route's movement and jump cadence independent. */
 	if (fire && move == LFX_MOVE_NONE && lfx_session_get_shell(menu)) {
 		LfxSession *active = lfx_shell_session(lfx_session_get_shell(menu));
+
+		if (active && !g_ascii_strcasecmp(lfx_session_get_weapon(active), "heavy_machine_gun")) {
+			primary = FALSE;
+		}
 
 		if (active && !lfx_session_in_vehicle(active) &&
 			g_ascii_strcasecmp(lfx_session_get_weapon(active), "Assault Rifle") &&
@@ -82,7 +87,7 @@ player_frame(
 	}
 	if (fire) {
 		/* Prefer a collected firearm once one is available. */
-		lfx_session_hold_key(GRL_KEY_ONE, TRUE);
+		lfx_session_hold_key(GRL_KEY_ONE, primary);
 		lfx_session_hold_mouse(GRL_MOUSE_BUTTON_LEFT, TRUE);
 	}
 	result = lfx_session_frame_loaded(menu, 1.0f / 60.0f);
@@ -884,7 +889,13 @@ walk_from_new_game(void)
 		/* Scripted guards approach from the side. Stop to aim so
 		 * the turn does not steer the walk off the route. */
 		fire = aim_at_enemy(session);
+		/* The rescue gate must clear before the interaction sphere.
+		 * Never supply a Use edge to either proximity gate. */
+		if (hypotf(x + 49.64f, z + 18.60f) < 4) {
+			g_assert_true(lfx_level_door_is_open(level, 1));
+		}
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door)
+			&& door > 1
 			&& lfx_level_trigger_is_door(level, door)
 			&& !lfx_level_door_is_open(level, door)) {
 			use = TRUE;
@@ -956,7 +967,8 @@ aim_at_enemy(LfxSession *session)
 		}
 		/* Bypass the heavy target above the gallery. Spending
 		 * the rifle reserves here leaves the split gate impassable. */
-		if (g_str_equal(lfx_level_get_file_name(level), "L3S3.rfl") &&
+		if ((g_str_equal(lfx_level_get_file_name(level), "L3S3.rfl") ||
+			g_str_equal(lfx_level_get_file_name(level), "L3S4.rfl")) &&
 			lfx_level_hostile_life(level, i) >= 700.0f) {
 			continue;
 		}
@@ -1379,6 +1391,24 @@ walk_to_exit(
 			for (wait = 0; wait < 82; wait++) {
 				control_frame(menu, LFX_MOVE_NONE, FALSE, FALSE);
 			}
+			/* Equip a ranged weapon before leaving cover on the descent. */
+			if (frames == 0 && g_str_equal(from, "L18S1.rfl") &&
+				g_ascii_strcasecmp(lfx_session_get_weapon(session), "heavy_machine_gun")) {
+				guint cycle;
+
+				for (cycle = 0; cycle < 12; cycle++) {
+					lfx_session_hold_key(GRL_KEY_Q, TRUE);
+					control_frame(menu, LFX_MOVE_NONE, FALSE, FALSE);
+					lfx_session_hold_key(GRL_KEY_Q, FALSE);
+					for (wait = 0; wait < 45; wait++) {
+						control_frame(menu, LFX_MOVE_NONE, FALSE, FALSE);
+					}
+					if (!g_ascii_strcasecmp(lfx_session_get_weapon(session), "heavy_machine_gun") &&
+						lfx_session_get_ammo(session) > 0) {
+						break;
+					}
+				}
+			}
 			/* Keep moving toward pickups when the entire inventory runs dry. */
 			exhausted = lfx_session_get_ammo(session) <= 0;
 			continue;
@@ -1387,7 +1417,7 @@ walk_to_exit(
 		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == index
 			&& (!g_str_equal(from, "L17S4.rfl") || lfx_level_trigger_armed(level, index))
 			&& lfx_level_train_stop(level) < 0
-			&& (!(catwalk || g_str_equal(from, "L3S4.rfl") || g_str_equal(from, "L8S4.rfl") ||
+			&& (!(catwalk || g_str_equal(from, "L3S2.rfl") || g_str_equal(from, "L3S4.rfl") || g_str_equal(from, "L8S4.rfl") ||
 				g_str_equal(from, "L9S1.rfl") || g_str_equal(from, "L10S1.rfl") || g_str_equal(from, "L11S1.rfl"))
 				|| hypotf(x - ex, z - ez) < 1.5f)) {
 			reached = TRUE;
@@ -1440,6 +1470,20 @@ walk_to_exit(
 		if (g_str_equal(from, "L4S1a.rfl")) {
 			g_assert_cmpfloat(y, <, 80.0f);
 			g_assert_cmpfloat(y, >, -50.0f);
+			if (corner == 1 && y < 0 &&
+				lfx_level_climb_axis(level, x, y + 0.9f, z, NULL, NULL, NULL)) {
+				if (y < -30.4f) {
+					/* Jump off the ladder onto the landing before
+					 * the shaft narrows below the lower doorway. */
+					corner++;
+					lfx_session_set_look(session, 2.85f, 0);
+					control_frame(menu, LFX_MOVE_FORWARD | LFX_MOVE_JUMP | LFX_MOVE_SPRINT, FALSE, FALSE);
+					continue;
+				}
+				lfx_session_set_look(session, 1.57f, -1.2f);
+				control_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE);
+				continue;
+			}
 		}
 		if (route == shaft && climb_shaft(menu, session, &corner, x, y, z)) {
 			continue;
@@ -1451,6 +1495,9 @@ walk_to_exit(
 				break;
 			}
 			/* Reaching the ladder in XZ is not reaching its landing. */
+			if (g_str_equal(from, "L4S1a.rfl") && corner == 1) {
+				break;
+			}
 			if (route == shaft && corner == 6 && y < 35.4f) {
 				break;
 			}
@@ -1487,6 +1534,9 @@ walk_to_exit(
 				lfx_session_set_look(session, (gfloat)G_PI, -0.3f);
 				fire = TRUE;
 			}
+		} else if (route == shaft && corner == 7) {
+			/* Finish the jump before stopping to aim or reload. */
+			fire = FALSE;
 		} else {
 			fire = aim_at_enemy(session);
 		}
@@ -1530,7 +1580,9 @@ walk_to_exit(
 		if (frames % 120 == 0) {
 			last_x = x;
 			last_z = z;
-		} else if (!fire && (!ward || corner >= 6) && route != NULL && frames % 120 == 119 && hypotf(x - last_x, z - last_z) < 2.0f) {
+		} else if (!fire && (!ward || corner >= 6) && route != NULL && frames % 120 == 119 &&
+			!(route == shaft && corner >= 6 && corner <= 9) &&
+			!(g_str_equal(from, "L4S1a.rfl") && (corner == 1 || corner == 6)) && hypotf(x - last_x, z - last_z) < 2.0f) {
 			/* Clear the overhead panel from inside the return duct. */
 			if (catwalk && corner == 43 && lfx_session_eye_y(session) < y) {
 				lfx_session_set_look(session, yaw, 1.2f);
@@ -1612,9 +1664,24 @@ walk_to_exit(
 			use = TRUE;
 		}
 		/* The split gate has a separate wall switch. */
+		if (g_str_equal(from, "L18S3.rfl") && hypotf(x + 196.85f, z - 350.47f) < 2 &&
+			frames % 6 == 0 && !lfx_level_door_is_open(level, 1)) {
+			use = TRUE;
+		}
 		if (g_str_equal(from, "L9S4.rfl") && frames % 30 == 0
 			&& lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door) && door == 1) {
 			use = TRUE;
+		}
+		if (g_str_equal(from, "L4S1a.rfl")) {
+			if (corner == 1 && x < 29 && y > 70) {
+				use = FALSE;
+				move = LFX_MOVE_FORWARD;
+			}
+			/* Operate the timed gate from inside the switch volume.
+			 * Keep the ammunition while its two delays count down. */
+			if (corner == 4 && hypotf(x - 35.26f, z - 76.62f) < 2 && frames % 6 == 0) {
+				use = TRUE;
+			}
 		}
 		/* Walk off the descending lift without recalling it. */
 		if (hangar && x > 40.0f && y < -5.0f) {
@@ -1625,7 +1692,9 @@ walk_to_exit(
 		/* A facing door can win over a closer switch in the same volume.
 		 * Check the last position before dereferencing any old map data. */
 		if (lfx_session_get_level(session) != level) {
-			g_assert_cmpfloat(hypotf(hypotf(x - ex, z - ez), y + 0.9f - ey), <=, radius);
+			/* These are pre-frame coordinates. A sprint can cross
+			 * the boundary by one simulation step before the load. */
+			g_assert_cmpfloat(hypotf(hypotf(x - ex, z - ez), y + 0.9f - ey), <=, radius + 7.5f / 60);
 			g_assert_cmpstr(lfx_session_get_shot(session), ==, "next level");
 			g_assert_cmpstr(lfx_level_get_file_name(lfx_session_get_level(session)), ==, to);
 			return;
@@ -1641,6 +1710,19 @@ walk_to_exit(
 		lfx_session_get_health(session)
 	);
 	g_assert_false(lfx_session_is_dead(session));
+	if (frames >= 8000) {
+		gfloat fx = (corner < count ? route[corner][0] : ex) - x;
+		gfloat fz = (corner < count ? route[corner][1] : ez) - z;
+		gfloat d;
+		guint t;
+
+		if (lfx_level_raycast(level, x, y + 1, z, fx, 0, fz, 5, NULL, NULL, NULL, &d)) {
+			g_test_message("Blocked at corner %u, obstruction %.2f m ahead", corner, d);
+		}
+		if (lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &t)) {
+			g_test_message("Trigger %u, open %d", t, lfx_level_door_is_open(level, t));
+		}
+	}
 	if (g_strcmp0(lfx_session_get_shot(session), "exit pending") != 0) {
 		g_assert_true(reached);
 		g_assert_true(lfx_level_trigger_armed(level, index));
@@ -2428,6 +2510,7 @@ test_campaign_reached(void)
 				&& lfx_level_trigger_is_door(level, door) && !lfx_level_door_is_open(level, door);
 			player_frame(menu, move, FALSE, use, FALSE, FALSE);
 		}
+		g_test_message("Driller approach corner %u feet %.2f %.2f %.2f", corner, x, y, z);
 		g_assert_cmpint(frames, <, 6000);
 		player_frame(menu, LFX_MOVE_NONE, FALSE, FALSE, FALSE, TRUE);
 		g_assert_true(lfx_session_in_vehicle(session));
@@ -2765,7 +2848,7 @@ test_campaign_reached(void)
 
 		/* Circle the pit and take the ramp up to the far doorway. */
 		static const gfloat ramp[][2] = {
-			{ -44, -19 }, { -32, -22 }, { -22, -22 }, { -18, -11 },
+			{ -44, -19 }, { -32, -22 }, { -22, -22 }, { -21, -6 }, { -13.5f, -7.6f },
 			{ -12, -6 }, { -4, -5 }, { -4, 4 }, { -6, 10 }, { 7, 10 }, { 12, 9 },
 			{ 12, -6 }, { 12, -17 }, { 19, -17 }
 		};
@@ -2790,7 +2873,7 @@ test_campaign_reached(void)
 
 		/* Ride the descending platform and leave at the intermediate landing. */
 		static const gfloat descent[][2] = {
-			{ 25, 107 }, { 29, 107 }, { 32, 103 }, { 44, 99 }, { 41, 76 },
+			{ 25, 107 }, { 32, 106.9f }, { 32, 103 }, { 44, 99 }, { 35, 77 }, { 41, 76 },
 			{ 41, 69 }, { 57, 34 }, { 62, 29 }
 		};
 
@@ -2852,14 +2935,14 @@ test_campaign_reached(void)
 
 		/* Follow the long corridor past the overlapping door volumes. */
 		static const gfloat corridor[][2] = {
-			{ 11, -4.6 }, { 4.34, -4.6 }, { 4.34, 0.88 }, { 1, 3 }, { 1, 12 }, { 4, 27 }, { 45, 27 },
+			{ 11, -4.6 }, { 1, -4.6 }, { 1, 0.88 }, { 1, 3 }, { 1, 12 }, { 4, 27 }, { 45, 27 },
 			{ 50, 35 }, { 57, 40 }, { 90, 44 }, { 99, 44 }
 		};
 
 		/* Use the lower hallway beneath the overhead walkway. */
 		static const gfloat underpass[][2] = {
 			{ -59, 9 }, { -54, 9 }, { -20, 9 }, { -12, 10 }, { -10, 0 },
-			{ 8, 0 }, { 8, 10 }, { 65, 11 }, { 72, 21 }, { 85, 21 },
+			{ 6, 0 }, { 6, 10 }, { 65, 11 }, { 72, 21 }, { 85, 21 },
 			{ 85, -5 }
 		};
 
@@ -3131,7 +3214,7 @@ test_campaign_reached(void)
 			{ -63, 298 }, { -67, 299 }, { -73, 300 }, { -79, 299 }, { -81, 300 },
 			{ -87, 303 }, { -91, 305 }, { -95, 308 }, { -99, 312 }, { -105, 313 },
 			{ -109, 309 }, { -112, 309 }, { -114, 310 }, { -125, 305 }, { -139, 304 },
-			{ -165, 305 }, { -165, 344 }, { -188, 346 }, { -202, 346 }, { -207, 350 }
+			{ -165, 305 }, { -165, 344 }, { -188, 346 }, { -196.85f, 350.47f }, { -196, 346 }, { -202, 346 }, { -207, 350 }
 		};
 
 		/* Follow the landing route in L19S1. */
@@ -3190,8 +3273,8 @@ test_campaign_reached(void)
 			{ 162, -205 }, { 163, -205 }, { 164, -206 }, { 168, -210 }, { 172, -214 },
 			{ 176, -218 }, { 180, -222 }, { 184, -226 }, { 188, -230 }, { 192, -234 },
 			{ 196, -238 }, { 202, -241 }, { 205, -241 }, { 206, -242 }, { 212, -243 },
-			{ 218, -243 }, { 224, -241 }, { 225, -241 }, { 229, -242 }, { 231, -243 },
-			{ 231, -245 }, { 235, -249 }, { 238, -255 }, { 237, -261 }, { 236, -264 },
+			{ 218, -243 }, { 224, -241 }, { 225, -241 }, { 229, -240 }, { 234, -240 },
+			{ 234, -245 }, { 235, -249 }, { 238, -255 }, { 237, -261 }, { 236, -264 },
 			{ 238, -267 }, { 238, -273 }, { 237, -279 }, { 236, -282 }, { 238, -285 },
 			{ 238, -291 }, { 237, -297 }, { 236, -300 }, { 238, -304 }, { 240, -306 },
 			{ 244, -310 }, { 248, -314 }, { 254, -314 }, { 260, -314 }, { 266, -312 },

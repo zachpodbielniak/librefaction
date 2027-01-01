@@ -2336,6 +2336,7 @@ move_capsule(
 		gfloat remain_z;
 		gfloat here[3];
 		gfloat stall2;
+		gfloat stride;
 		gint hop;
 		gboolean any;
 
@@ -2345,6 +2346,7 @@ move_capsule(
 		stall2 = MIN(0.01f, 0.64f * (wish_x * wish_x + wish_z * wish_z));
 		remain_x = wish_x;
 		remain_z = wish_z;
+		stride = hypotf(wish_x, wish_z);
 		here[0] = self->feet[0];
 		here[1] = self->feet[1];
 		here[2] = self->feet[2];
@@ -2364,7 +2366,10 @@ move_capsule(
 			}
 			piece = span > 0.04f ? 0.04f / span : 1.0f;
 			motion[0] = remain_x * piece;
-			motion[1] = -GRAVITY * dt;
+			/* The controller snaps to the supporting plane. A gravity
+			 * velocity used as displacement on every piece pushes the
+			 * capsule downhill repeatedly on a single sprint frame. */
+			motion[1] = -GRAVITY * dt * dt * (span * piece / stride);
 			motion[2] = remain_z * piece;
 			memset(&step, 0, sizeof(step));
 			if (!lrg_character_controller_move(
@@ -2411,6 +2416,13 @@ move_capsule(
 				gained_xz = (moved.position[0] - self->feet[0]) * (moved.position[0] - self->feet[0])
 					+ (moved.position[2] - self->feet[2]) * (moved.position[2] - self->feet[2]);
 			}
+		if (any && !moved.hit_wall && moved.grounded && moved.position[1] > self->feet[1] + 0.0001f &&
+			moved.ground_normal[1] < 0.9999f && gained_xz > 0.5f * stall2) {
+			/* Uphill travel has a smaller horizontal projection. It
+			 * must not trigger the 20 cm lip retry or an auto-jump. */
+			stall2 = 0;
+			self->step_blocked = FALSE;
+		}
 		if (!any || gained_xz < stall2) {
 			/*
 			 * A lip the controller will not climb still has a
@@ -5714,6 +5726,9 @@ lfx_session_tick(
 			}
 		}
 	}
+	if (self->level && !self->dead && !self->in_vehicle && lfx_level_open_proximity_doors(self->level, self->feet)) {
+		rebind_body(self);
+	}
 	/*
 	 * A landing door sits in front of the elevator.  The call volume
 	 * covers the car, so a use there recalls the lift and the walk
@@ -5820,8 +5835,10 @@ lfx_session_tick(
 	 */
 	if (self->level) {
 		lfx_level_cinema_enable(self->level, self->interactive);
-		lfx_level_step_scripts(self->level, self->feet, use, self->in_vehicle, dt,
-			play_scene_sound, self->effects);
+		if (lfx_level_step_scripts(self->level, self->feet, use, self->in_vehicle, dt,
+			play_scene_sound, self->effects)) {
+			rebind_body(self);
+		}
 	}
 	apply_pickup(self);
 	apply_events(self, fire || blast);
@@ -6129,8 +6146,10 @@ step_cinema(LfxSession *owner, LfxSession *play, GPtrArray *effects, gfloat dt, 
 	do {
 		gfloat step = lfx_level_cinema_step(play->level, skip ? 1.0f / 15 : dt);
 
-		lfx_level_step_scripts(play->level, play->feet, FALSE, play->in_vehicle, step,
-			play_scene_sound, skip ? NULL : effects);
+		if (lfx_level_step_scripts(play->level, play->feet, FALSE, play->in_vehicle, step,
+			play_scene_sound, skip ? NULL : effects)) {
+			rebind_body(play);
+		}
 		if (lfx_level_camera(play->level, NULL)) {
 			lfx_level_step_combat(play->level, play->feet[0], play->feet[1], play->feet[2],
 				step, NULL, NULL, NULL);

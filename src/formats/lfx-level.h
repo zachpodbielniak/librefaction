@@ -1958,11 +1958,11 @@ lfx_level_mesh(LfxLevel *self);
  * @z: sphere centre Z
  * @radius: sphere radius in metres
  *
- * Removes triangles centred in the sphere, preserving floor faces
- * with no hit beneath the cut. Rendering and collision use the same
- * remaining triangles.
+ * Clips static faces against an inscribed convex brush and lines
+ * exposed rock. Moving brushes retain their original geometry.
+ * Rendering and collision share the resulting geometry.
  *
- * Returns: the number of triangles removed
+ * Returns: the number of source triangles affected
  */
 guint
 lfx_level_subtract_sphere(

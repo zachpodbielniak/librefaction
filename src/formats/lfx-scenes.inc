@@ -439,15 +439,31 @@ scene_command(LfxLevel *self, LfxEvent *event, gint32 uid, const gfloat *feet)
 
 /* Automatic triggers run at map start. Actor crossings require the linked
  * actor, so the player cannot start a conversation by outrunning a miner. */
-void
+gboolean
 lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 	gboolean vehicle, gfloat dt, void (*sound)(LfxLevel *, const gchar *, gpointer),
 	gpointer data)
 {
 	guint i;
+	gboolean moved = FALSE;
 
 	if (!self->from_install) {
-		return;
+		return FALSE;
+	}
+	/* The ladder is fixed to the shaft. When the car falls away,
+	 * leave the rider on the ladder or subject to ordinary gravity. */
+	for (i = 0; i < self->movers->len; i++) {
+		LfxMover *m = &g_array_index(self->movers, LfxMover, i);
+
+		if (m->open && m->drop_wait > 0 && m->origin[1] > m->drop_y &&
+			(m->drop_wait -= dt) <= 0 && nudge_mover(self, m, m->drop_y - m->origin[1])) {
+			rebuild_mesh_from_collision(self);
+			g_clear_object(&self->nav);
+			g_clear_pointer(&self->floor_centres, g_array_unref);
+			g_clear_pointer(&self->route_path, g_array_unref);
+			self->route_set = FALSE;
+			moved = TRUE;
+		}
 	}
 	for (i = 0; i < self->triggers->len; i++) {
 		LfxTrigger *trigger = &g_array_index(self->triggers, LfxTrigger, i);
@@ -539,7 +555,8 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 					queue_scene_link(self, uid);
 				}
 			}
-		} else if (!g_ascii_strcasecmp(kind, "Delay") || !g_ascii_strcasecmp(kind, "Goto") ||
+		} else if (!g_ascii_strcasecmp(kind, "Delay") || !g_ascii_strcasecmp(kind, "Reverse_Mover") ||
+			!g_ascii_strcasecmp(kind, "Goto") ||
 			!g_ascii_strcasecmp(kind, "Goto_Player") || !g_ascii_strcasecmp(kind, "Follow_Waypoints") ||
 			!g_ascii_strcasecmp(kind, "Play_Animation") || !g_ascii_strcasecmp(kind, "Look_At") ||
 			!g_ascii_strcasecmp(kind, "Attack") ||
@@ -549,8 +566,22 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 			for (j = 0; j <= (event->outputs ? event->outputs->len : 0); j++) {
 				gint32 uid = j ? g_array_index(event->outputs, gint32, j - 1) : event->link;
 
-				if (!g_ascii_strcasecmp(kind, "Delay")) {
-					queue_scene_link(self, uid);
+				if (!g_ascii_strcasecmp(kind, "Delay") || !g_ascii_strcasecmp(kind, "Reverse_Mover")) {
+					guint k;
+
+					/* Timers and obstruction reversals can address every
+					 * closed leaf of an iris by its first keyframe. */
+					for (k = 0; k < self->movers->len; k++) {
+						LfxMover *part = &g_array_index(self->movers, LfxMover, k);
+
+						if (part->is_door && part->n_keys && part->key_uids[0] == uid &&
+							fabsf(part->travel_dy) < 2 && !part->open) {
+							moved |= slide_mover(self, part);
+						}
+					}
+					if (!g_ascii_strcasecmp(kind, "Delay")) {
+						queue_scene_link(self, uid);
+					}
 				} else {
 					scene_command(self, event, uid, feet);
 				}
@@ -560,4 +591,5 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 		}
 		event->fired = TRUE;
 	}
+	return moved;
 }

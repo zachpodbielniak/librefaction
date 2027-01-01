@@ -13,9 +13,8 @@
  * zero is the plane between two rooms and is not a solid.
  *
  * This is enough to stand in the first campaign room and walk the
- * compiled solid.  Shallow geo boxes (section 0x200, flag 0x20) nick
- * wall triangles only.  A blast that does not hit one still cuts a
- * sphere.  Movers (section 0x2000) are door slabs.  Their geometry is
+ * compiled solid. Shallow geo boxes (section 0x200, flag 0x20) limit
+ * crater depth. Movers (section 0x2000) include doors. Their geometry is
  * local to the brush origin.  A linked use slides the slab to the
  * group's open keyframe.  Texture names, face UVs, lightmaps, and
  * placed clutter stay with the level so the draw path can sample the
@@ -340,6 +339,8 @@ typedef struct {
 	gfloat open_dz;
 	gfloat home_y;
 	gfloat travel_dy;
+	gfloat drop_y;
+	gfloat drop_wait;
 	LfxVec3 transit;
 	LfxVec3 track[64];
 	gint track_len;
@@ -349,6 +350,7 @@ typedef struct {
 	gboolean open;
 	gboolean riding;
 	gboolean is_door;
+	gboolean hatch;
 	GArray *local;
 	GArray *materials;
 } LfxMover;
@@ -2311,6 +2313,8 @@ parse_moving_groups(
 		gfloat opened[3];
 		LfxVec3 transit = { 0 };
 		LfxVec3 track[64];
+		guint key_count = 0;
+		gfloat pause = 0;
 		gint terminal = -1;
 		gint track_len = 0;
 		gint32 key_uids[4];
@@ -2375,7 +2379,7 @@ parse_moving_groups(
 					return FALSE;
 				}
 				(void)hidden;
-				if (!read_f32(reader, &unused_f) || !read_f32(reader, &unused_f) ||
+				if (!read_f32(reader, k == 1 ? &pause : &unused_f) || !read_f32(reader, &unused_f) ||
 				    !read_f32(reader, &unused_f) || !read_f32(reader, &unused_f) ||
 				    !read_f32(reader, &unused_f)) {
 					return FALSE;
@@ -2400,6 +2404,7 @@ parse_moving_groups(
 					key_uids[n_key_uids++] = uid;
 				}
 				track[k].x = pos[0];
+				key_count++;
 				track[k].y = pos[1];
 				track[k].z = pos[2];
 				if (k == n_keys - 1 && k > 0 && event_uid >= 0
@@ -2497,7 +2502,11 @@ parse_moving_groups(
 				if (!read_i32(reader, &uid)) {
 					return FALSE;
 				}
-				if (brush_uid < 0) {
+				/* A member can be a keyframe UID. For a single
+				 * brush the explicit brush list is authoritative. */
+				if (brush_uid < 0 || (is_door && n_brushes == 1 && member_count == 1 &&
+					uid != brush_uid && n_key_uids > 0 && (brush_uid == key_uids[0] ||
+					(n_key_uids > 1 && brush_uid == key_uids[1])))) {
 					brush_uid = uid;
 				}
 			}
@@ -2528,6 +2537,16 @@ parse_moving_groups(
 				mover->track_len = track_len;
 				memcpy(mover->track, track, sizeof(LfxVec3) * track_len);
 				mover->is_door = is_door;
+				if (is_door && mover->local && mover->local->len) {
+					guint v;
+
+					for (v = 0; v < mover->local->len; v++) {
+						if (fabsf(g_array_index(mover->local, LfxVec3, v).y) > 0.15f) {
+							break;
+						}
+					}
+					mover->hatch = v == mover->local->len;
+				}
 				mover->n_keys = n_key_uids;
 				for (k = 0; k < n_key_uids && k < 4; k++) {
 					mover->key_uids[k] = key_uids[k];
@@ -2537,6 +2556,14 @@ parse_moving_groups(
 				mover->open_dz = opened[2] - closed[2];
 				mover->home_y = mover->origin[1];
 				mover->travel_dy = mover->open_dy;
+				/* A failing lift pauses at the first key before
+				 * dropping past the ladder landing to the shaft bottom. */
+				if (!is_door && key_count > 2 && pause > 0 && opened[1] < closed[1] &&
+					track[key_count - 1].y < opened[1] - 10 && terminal < 0 &&
+					hypotf(track[key_count - 1].x - closed[0], track[key_count - 1].z - closed[2]) < 0.1f) {
+					mover->drop_y = mover->home_y + track[key_count - 1].y - closed[1];
+					mover->drop_wait = pause;
+				}
 			}
 		}
 	}
@@ -3246,6 +3273,8 @@ parse_player(
 }
 
 #include "lfx-pickups.inc"
+static gboolean slide_mover(LfxLevel *self, LfxMover *mover);
+static gboolean nudge_mover(LfxLevel *self, LfxMover *mover, gfloat dy);
 #include "lfx-scenes.inc"
 
 LfxLevel *
@@ -6737,11 +6766,7 @@ mover_for_link(
 	return NULL;
 }
 
-/*
- * Place one local vertex.  rot is forward, right, up.  lx rides
- * forward, lz rides right, ly rides up.  That is the mapping that
- * put an L1S1 door vertex on the doorway, not a column-major yaw.
- */
+/* Place a local vertex using the brush basis and keyframe offset. */
 static void
 mover_world_vert(
 	const LfxMover *mover,
@@ -6753,6 +6778,16 @@ mover_world_vert(
 	gfloat          extra_z,
 	LfxVec3        *out
 ){
+	/* Door vertices are local right/up/forward. In the stored basis
+	 * forward precedes right. Swapping these axes turned both leaves
+	 * edge-on and left their ends sticking into the approach ramps. */
+	if (mover->is_door && (mover->hatch || hypotf(mover->open_dx, mover->open_dz) > 4.0f ||
+		(mover->travel_dy >= 4.0f && mover->travel_dy < 8.0f))) {
+		gfloat right = lx;
+
+		lx = lz;
+		lz = right;
+	}
 	out->x = mover->origin[0] + extra_x
 		+ mover->rot[0] * lx + mover->rot[3] * lz + mover->rot[6] * ly;
 	out->y = mover->origin[1] + extra_y
@@ -6786,16 +6821,8 @@ inject_closed_movers(LfxLevel *level)
 		if (mover->local == NULL || mover->open) {
 			continue;
 		}
-		/*
-		 * A door slab's floor is the static floor already under
-		 * the doorway.  Injecting it split the route.  A platform
-		 * that is not a wall is only its floor, so that floor is
-		 * the solid the player stands on.  L1S3's elevator is
-		 * that platform: without it the shaft is empty.
-		 */
-		if (mover->is_door && fabsf(mover->open_dy) < 2.0f) {
-			/* a sideways door keeps its walls and drops its floor */
-		}
+		/* Upright sliding doors share the static threshold. Hatches
+		 * and platforms need their own walkable surfaces. */
 		for (k = 0; k + 2 < (gint)mover->local->len; k += 3) {
 			LfxVec3 tri[3];
 			gint v;
@@ -6808,7 +6835,7 @@ inject_closed_movers(LfxLevel *level)
 				mover_world_vert(mover, src->x, src->y, src->z, 0.0f, 0.0f, 0.0f, &tri[v]);
 			}
 			floor = triangle_is_floor(tri);
-			if (floor && mover->is_door && fabsf(mover->open_dy) < 2.0f) {
+			if (floor && mover->is_door && !mover->hatch && fabsf(mover->open_dy) < 2.0f) {
 				continue;
 			}
 			if (!floor && !mover->is_door) {
@@ -6847,7 +6874,9 @@ inject_closed_movers(LfxLevel *level)
 static gboolean
 short_shutter(const LfxMover *mover)
 {
-	return mover->is_door && mover->travel_dy >= 2.0f && mover->travel_dy < 4.0f;
+	/* Use the same shaft threshold as lfx_level_mover_is_lift().
+	 * The tall hangar shutters travel more than four metres. */
+	return mover->is_door && fabsf(mover->travel_dy) >= 2.0f && fabsf(mover->travel_dy) < 8.0f;
 }
 
 /*
@@ -7222,6 +7251,9 @@ lfx_level_save_platforms(LfxLevel *self, GString *lines)
 		g_string_append_printf(lines, "platform %u %d %d %d %d %.9g %.9g %.9g %.9g %.9g\n",
 			i, m->uid, m->stop, m->open, m->riding, m->ridden, m->open_dy,
 			m->origin[0], m->origin[1], m->origin[2]);
+		if (m->drop_wait > 0 && m->open) {
+			g_string_append_printf(lines, "drop-wait %u %.9g\n", i, m->drop_wait);
+		}
 	}
 }
 
@@ -7278,6 +7310,22 @@ lfx_level_load_platforms(LfxLevel *self, const gchar *blob, GError **error)
 		m->riding = riding;
 		m->ridden = ridden;
 		m->open_dy = dy;
+	}
+	/* An older save at the first stop gets the full authored pause. */
+	line = blob;
+	while ((line = strstr(line, "\ndrop-wait "))) {
+		LfxMover *m;
+		gfloat wait;
+
+		line += 11;
+		if (sscanf(line, "%u %f", &i, &wait) != 2 || i >= self->movers->len) {
+			goto invalid;
+		}
+		m = &g_array_index(self->movers, LfxMover, i);
+		if (!m->open || !(wait > 0 && wait <= m->drop_wait)) {
+			goto invalid;
+		}
+		m->drop_wait = wait;
 	}
 	if (offsets) {
 		for (i = 0; i + 2 < self->collision->len; i += 3) {
@@ -7724,7 +7772,7 @@ lfx_level_slide_linked(
 				continue;
 			}
 		}
-		if (fabsf(mover->travel_dy) >= 2.0f) {
+		if (fabsf(mover->travel_dy) >= 2.0f && !short_shutter(mover)) {
 			/*
 			 * A sideways door shares a key with the lift.  Its
 			 * travel is a few metres of X or Z, not this shaft.
@@ -7869,6 +7917,64 @@ lfx_level_open_door(
 	return TRUE;
 }
 
+/* A paired sliding gate is controlled by the full oriented volume, not
+ * the nearest interaction centre. Script delivery is independent: old
+ * saves can already have delivered the dialogue while both leaves are
+ * still closed. Do not treat lifts or level loads as proximity gates. */
+gboolean
+lfx_level_open_proximity_doors(LfxLevel *self, const gfloat *feet)
+{
+	gboolean changed = FALSE;
+	guint i;
+
+	for (i = 0; i < self->triggers->len; i++) {
+		LfxTrigger *t = &g_array_index(self->triggers, LfxTrigger, i);
+		LfxMover *first = NULL;
+		gboolean pair = FALSE, exit = FALSE;
+		gint n;
+
+		if (!t->enabled || t->door_open || t->use_key || t->actor_only ||
+			t->in_vehicle || t->is_exit || !scene_inside(t, feet[0], feet[1] + 0.9f, feet[2])) {
+			continue;
+		}
+		for (n = 0; n < t->n_links; n++) {
+			LfxMover *part;
+
+			gint event = lfx_level_exit_event(self, t->links[n], NULL);
+
+			if (event >= 0 && (!g_ascii_strcasecmp(lfx_level_event_kind(self, event), "Load_Level") ||
+				!g_ascii_strcasecmp(lfx_level_event_kind(self, event), "Goal_Check"))) {
+				exit = TRUE;
+				break;
+			}
+			part = mover_for_link(self, t->links[n], t->x, t->y, t->z);
+			/* A shutter may be wired to an unnamed threshold switch
+			 * behind it. Match its key and require a local approach. */
+			if (part && t->n_links == 1 && short_shutter(part) &&
+				part->travel_dy >= 4 && !part->open &&
+				hypotf(part->origin[0] - feet[0], part->origin[2] - feet[2]) < 4 &&
+				slide_mover(self, part)) {
+				changed = TRUE;
+				t->door_open = TRUE;
+			}
+			if (!part || fabsf(part->travel_dy) >= 2 || !part->is_door) {
+				continue;
+			}
+			if (!first) {
+				first = part;
+			} else if (first->open_dx * part->open_dx + first->open_dz * part->open_dz < 0) {
+				pair = TRUE;
+			}
+		}
+		if (t->door && pair && !exit) {
+			self->mover_moved = FALSE;
+			lfx_level_open_door(self, i);
+			changed |= self->mover_moved;
+		}
+	}
+	return changed;
+}
+
 gboolean
 lfx_level_door_cut(
 	LfxLevel *self,
@@ -7998,14 +8104,15 @@ lfx_level_door_in_front(
 		gint n;
 
 		trigger = &g_array_index(self->triggers, LfxTrigger, i);
-		if (!trigger->door || trigger->door_open) {
+		if (trigger->door_open || (!trigger->door && trigger->n_links != 1)) {
 			continue;
 		}
 		for (n = 0; n < trigger->n_links; n++) {
 			LfxMover *mover;
 
 			mover = mover_for_link(self, trigger->links[n], trigger->x, trigger->y, trigger->z);
-			if (mover != NULL && hit_on_closed_slab(mover, hx, hy, hz)) {
+			if (mover != NULL && (trigger->door || short_shutter(mover)) &&
+				hit_on_closed_slab(mover, hx, hy, hz)) {
 				if (index != NULL) {
 					*index = i;
 				}
@@ -11475,105 +11582,6 @@ draw_placed(
 	(void)eye_y;
 }
 
-static void rebuild_mesh_from_collision(LfxLevel *self);
-static guint subtract_shallow(LfxLevel *self, gfloat x, gfloat y, gfloat z, gfloat radius);
-static gboolean triangle_is_floor(const LfxVec3 *tri);
-
-guint
-lfx_level_subtract_sphere(
-	LfxLevel *self,
-	gfloat    x,
-	gfloat    y,
-	gfloat    z,
-	gfloat    radius
-){
-	GArray *kept;
-	guint removed;
-	guint i;
-	gfloat r2;
-
-	g_return_val_if_fail(LFX_IS_LEVEL(self), 0);
-	g_return_val_if_fail(self->collision != NULL, 0);
-	if (radius <= 0.0f) {
-		return 0;
-	}
-	/*
-	 * A shallow panel nick wins over a sphere.  The sphere would
-	 * also delete the floor behind the panel.
-	 */
-	{
-		guint nicked;
-
-		nicked = subtract_shallow(self, x, y, z, radius);
-		if (nicked > 0) {
-			return nicked;
-		}
-	}
-	kept = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
-	{
-		GArray *kept_paint;
-
-		kept_paint = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
-		removed = 0;
-		r2 = radius * radius;
-		for (i = 0; i + 2 < self->collision->len; i += 3) {
-			LfxVec3 *tri;
-			gfloat cx;
-			gfloat cy;
-			gfloat cz;
-			gfloat dx;
-			gfloat dy;
-			gfloat dz;
-			LfxFacePaint paint;
-
-			tri = &g_array_index(self->collision, LfxVec3, i);
-			cx = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
-			cy = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
-			cz = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
-			dx = cx - x;
-			dy = cy - y;
-			dz = cz - z;
-			if (self->paints != NULL && i / 3 < self->paints->len) {
-				paint = g_array_index(self->paints, LfxFacePaint, i / 3);
-			} else {
-				memset(&paint, 0, sizeof(paint));
-				paint.tex = -1;
-				paint.lm = -1;
-			}
-			/* A blast can open a drop to a lower storey. Keep the
-			 * last floor if there is no geometry below the cut. */
-			if (dx * dx + dy * dy + dz * dz <= r2 && (!triangle_is_floor(tri) ||
-				lfx_level_raycast(self, cx, y - radius - 0.01f, cz, 0, -1, 0, 10000, NULL, NULL, NULL, NULL))) {
-				removed++;
-				continue;
-			}
-			g_array_append_vals(kept, tri, 3);
-			g_array_append_val(kept_paint, paint);
-		}
-		g_array_unref(self->collision);
-		self->collision = kept;
-		if (self->paints != NULL) {
-			g_array_unref(self->paints);
-		}
-		self->paints = kept_paint;
-	}
-	g_clear_object(&self->nav);
-	if (self->floor_centres != NULL) {
-		g_array_unref(self->floor_centres);
-		self->floor_centres = NULL;
-	}
-	if (self->route_path != NULL) {
-		g_array_unref(self->route_path);
-		self->route_path = NULL;
-	}
-	self->route_set = FALSE;
-	self->route_hold = FALSE;
-	self->route_still = 0;
-	self->route_gain_set = FALSE;
-	rebuild_mesh_from_collision(self);
-	return removed;
-}
-
 /*
  * A triangle centre in the box's local frame.  rot rows are forward,
  * right, up, so local X is the right axis, Y the up axis, Z forward.
@@ -11622,130 +11630,8 @@ point_in_shallow(
 	return fabsf(lz) >= box->half[2] - box->depth;
 }
 
-/*
- * Drop triangles whose centre sits in a shallow slab the blast hit.
- * A sphere that also covers the floor would open a hole into the void.
- */
-static guint
-subtract_shallow(
-	LfxLevel *self,
-	gfloat    x,
-	gfloat    y,
-	gfloat    z,
-	gfloat    radius
-){
-	GArray *kept;
-	guint removed;
-	guint i;
-	gfloat r2;
-	guint b;
-
-	if (self->geo_boxes == NULL || self->geo_boxes->len == 0) {
-		return 0;
-	}
-	kept = NULL;
-	{
-		GArray *kept_paint;
-
-		kept_paint = NULL;
-	removed = 0;
-	r2 = radius * radius;
-	for (i = 0; i + 2 < self->collision->len; i += 3) {
-		LfxVec3 *tri;
-		gfloat cx;
-		gfloat cy;
-		gfloat cz;
-		gfloat dx;
-		gfloat dy;
-		gfloat dz;
-		gboolean cut;
-		LfxFacePaint paint;
-
-		tri = &g_array_index(self->collision, LfxVec3, i);
-		paint = paint_at(self, i / 3);
-		/*
-		 * A floor triangle in the box is the ground the walk
-		 * still needs.  Only a wall is the panel.
-		 */
-		if (triangle_is_floor(tri)) {
-			if (kept != NULL) {
-				g_array_append_vals(kept, tri, 3);
-				g_array_append_val(kept_paint, paint);
-			}
-			continue;
-		}
-		cx = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
-		cy = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
-		cz = (tri[0].z + tri[1].z + tri[2].z) / 3.0f;
-		dx = cx - x;
-		dy = cy - y;
-		dz = cz - z;
-		cut = FALSE;
-		if (dx * dx + dy * dy + dz * dz <= r2 * 4.0f) {
-			for (b = 0; b < self->geo_boxes->len; b++) {
-				LfxGeoBox *box;
-
-				box = &g_array_index(self->geo_boxes, LfxGeoBox, b);
-				if (point_in_shallow(box, cx, cy, cz) && point_in_shallow(box, x, y, z)) {
-					cut = TRUE;
-					break;
-				}
-			}
-		}
-		if (cut) {
-			removed++;
-			continue;
-		}
-		if (kept == NULL) {
-			guint prior;
-
-			kept = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
-			kept_paint = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
-			for (prior = 0; prior < i / 3; prior++) {
-				LfxFacePaint earlier;
-
-				earlier = paint_at(self, prior);
-				g_array_append_val(kept_paint, earlier);
-			}
-			if (i > 0) {
-				g_array_append_vals(kept, self->collision->data, i);
-			}
-		}
-		if (kept != NULL) {
-			g_array_append_vals(kept, tri, 3);
-			g_array_append_val(kept_paint, paint);
-		}
-	}
-	if (removed == 0) {
-		if (kept != NULL) {
-			g_array_unref(kept);
-			g_array_unref(kept_paint);
-		}
-		return 0;
-	}
-	g_array_unref(self->collision);
-	self->collision = kept;
-	if (self->paints != NULL) {
-		g_array_unref(self->paints);
-	}
-	self->paints = kept_paint;
-	}
-	g_clear_object(&self->nav);
-	if (self->floor_centres != NULL) {
-		g_array_unref(self->floor_centres);
-		self->floor_centres = NULL;
-	}
-	if (self->route_path != NULL) {
-		g_array_unref(self->route_path);
-		self->route_path = NULL;
-	}
-	self->route_set = FALSE;
-	self->route_hold = FALSE;
-	self->route_still = 0;
-	self->route_gain_set = FALSE;
-	rebuild_mesh_from_collision(self);
-	return removed;
-}
+static gboolean liquid_face(LfxLevel *self, guint offset);
+#include "lfx-crater.inc"
 
 static void
 rebuild_mesh_from_collision(LfxLevel *self)

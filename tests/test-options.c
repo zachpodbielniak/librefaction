@@ -326,6 +326,99 @@ test_platforms(void)
 	g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
+/* Approach both mine gates off centre, outside the four metre Use
+ * sphere. Verify the collision of each leaf, not just the open flag. */
+static void
+test_mine_gates(void)
+{
+	g_autoptr(LfxInstallLocator) locator = lfx_install_locator_new(NULL);
+	g_autoptr(LfxInstall) install = NULL;
+	g_autoptr(LfxLevel) level = NULL;
+	g_autoptr(LfxSession) session = NULL;
+	guint i;
+
+	lfx_install_locator_set_autodetect(locator, TRUE);
+	install = lfx_install_locator_resolve(locator, NULL);
+	if (!install) {
+		g_test_skip("No PC installation");
+		return;
+	}
+	level = lfx_level_load_named(install, "L1S1.rfl", NULL);
+	session = lfx_session_new(level);
+	g_assert_true(lfx_session_prepare(session, NULL));
+	for (i = 0; i < 2; i++) {
+		gfloat x, y, z, r, end_x, end_z;
+		gfloat dx = i ? 0.375f : 0.966f;
+		gfloat dz = i ? -0.927f : 0.259f;
+		gint side;
+
+		lfx_level_trigger_position(level, i, &x, &y, &z, &r);
+		g_assert_false(lfx_level_door_is_open(level, i));
+		for (side = -1; side <= 1; side += 2) {
+			g_assert_false(lfx_level_sight_clear(level, x - dx * 2 + dz * side, y, z - dz * 2 - dx * side,
+				x + dx * 2 + dz * side, y, z + dz * 2 - dx * side));
+		}
+		lfx_session_set_feet(session, x - 5 * dx, y - 1, z - 5 * dz);
+		lfx_session_tick(session, LFX_MOVE_NONE, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+		g_assert_true(lfx_level_door_is_open(level, i));
+		for (side = -1; side <= 1; side += 2) {
+			g_assert_true(lfx_level_sight_clear(level, x - dx * 2 + dz * side, y, z - dz * 2 - dx * side,
+				x + dx * 2 + dz * side, y, z + dz * 2 - dx * side));
+		}
+		lfx_session_set_look(session, atan2f(dx, dz), 0);
+		for (side = 0; side < 75; side++) {
+			lfx_session_tick(session, LFX_MOVE_FORWARD | LFX_MOVE_SPRINT,
+				FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
+		}
+		lfx_session_get_feet(session, &end_x, NULL, &end_z);
+		g_assert_cmpfloat((end_x - x) * dx + (end_z - z) * dz, >, 1);
+	}
+}
+
+/* Compare a fan of rays from a real mine corridor before and after a
+ * charge. Any previously solid direction must still hit the shell. */
+static void
+test_mine_charge(void)
+{
+	g_autoptr(LfxInstallLocator) locator = lfx_install_locator_new(NULL);
+	g_autoptr(LfxInstall) install = NULL;
+	g_autoptr(LfxLevel) level = NULL;
+	gfloat x = -119.2f, y = 1, z = 59.4f, hx, hy, hz;
+	gboolean blocked[3][360];
+	gint i, pass, band;
+
+	lfx_install_locator_set_autodetect(locator, TRUE);
+	install = lfx_install_locator_resolve(locator, NULL);
+	if (!install) {
+		g_test_skip("No PC installation");
+		return;
+	}
+	level = lfx_level_load_named(install, "L1S1.rfl", NULL);
+	g_assert_true(lfx_level_raycast(level, x, y, z, -1, 0, 0, 50, &hx, &hy, &hz, NULL));
+	for (pass = 0; pass < 2; pass++) {
+		if (pass) {
+			g_assert_cmpuint(lfx_level_subtract_sphere(level, hx, hy, hz, 5), >, 0);
+		}
+		for (band = 0; band < 3; band++) {
+			gfloat pitch = (band - 1) * G_PI / 6;
+
+			for (i = 0; i < 360; i++) {
+				gfloat angle = i * G_PI / 180;
+				gboolean hit = lfx_level_raycast(level, x, y, z, cosf(angle) * cosf(pitch),
+					sinf(pitch), sinf(angle) * cosf(pitch), 1000, NULL, NULL, NULL, NULL);
+
+				if (!pass) {
+					blocked[band][i] = hit;
+				} else if (blocked[band][i] && !hit) {
+					g_test_message("Missing shell at %d degrees, pitch %d after impact %.3f %.3f %.3f",
+						i, (band - 1) * 30, hx, hy, hz);
+					g_assert_true(hit);
+				}
+			}
+		}
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -335,6 +428,8 @@ main(int argc, char **argv)
 		g_test_add_func("/options/movies", test_movies);
 		g_test_add_func("/options/cameras", test_cameras);
 		g_test_add_func("/options/platforms", test_platforms);
+		g_test_add_func("/options/mine-gates", test_mine_gates);
+		g_test_add_func("/options/mine-charge", test_mine_charge);
 	}
 	return g_test_run();
 }

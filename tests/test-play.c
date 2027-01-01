@@ -128,7 +128,7 @@ put_face(
  * not become a triangle.
  */
 static GByteArray *
-build_room(void)
+build_sloped_room(gfloat grade)
 {
 	GByteArray *file;
 	GByteArray *geom;
@@ -145,6 +145,9 @@ build_room(void)
 	verts[5][0] = 6.0f; verts[5][1] = 3.0f; verts[5][2] = 0.0f;
 	verts[6][0] = 6.0f; verts[6][1] = 3.0f; verts[6][2] = 6.0f;
 	verts[7][0] = 0.0f; verts[7][1] = 3.0f; verts[7][2] = 6.0f;
+	for (i = 0; i < 8; i++) {
+		verts[i][1] += grade * verts[i][2];
+	}
 
 	file = g_byte_array_new();
 	put_i32(file, (gint32)0xD4BADA55);
@@ -182,11 +185,11 @@ build_room(void)
 	}
 	/* No ceiling: a steep look leaves the room and must miss. */
 	put_i32(geom, 6);
-	put_face(geom, 0, 1, 2, 3);
-	put_face(geom, 0, 4, 5, 1);
-	put_face(geom, 1, 5, 6, 2);
-	put_face(geom, 2, 6, 7, 3);
-	put_face(geom, 3, 7, 4, 0);
+	put_face(geom, 3, 2, 1, 0);
+	put_face(geom, 1, 5, 4, 0);
+	put_face(geom, 2, 6, 5, 1);
+	put_face(geom, 3, 7, 6, 2);
+	put_face(geom, 0, 4, 7, 3);
 	/* portal: texture -1, same floor, must not add triangles */
 	put_zeros(geom, 16);
 	put_i32(geom, -1);
@@ -229,6 +232,46 @@ build_room(void)
 	g_byte_array_unref(geom);
 	g_byte_array_unref(player);
 	return file;
+}
+
+static GByteArray *
+build_room(void)
+{
+	return build_sloped_room(0);
+}
+
+/* A continuous slope crosses a triangle seam halfway up. Compare
+ * against the plane at every frame, including at sprint speed. */
+static void
+test_sprint_slope(void)
+{
+	const gint rates[] = { 30, 60, 144 };
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(rates); i++) {
+		g_autoptr(GByteArray) file = build_sloped_room(0.6f);
+		g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, NULL);
+		g_autoptr(LfxSession) session = lfx_session_new(level);
+		gfloat y, z, last, offset;
+		gint frame;
+
+		g_assert_true(lfx_session_prepare(session, NULL));
+		lfx_session_set_feet(session, 3, 0.7f, 1);
+		lfx_session_set_look(session, 0, 0);
+		for (frame = 0; frame < rates[i]; frame++) {
+			lfx_session_move(session, LFX_MOVE_NONE, 1.0f / rates[i]);
+		}
+		lfx_session_get_feet(session, NULL, &last, &z);
+		offset = last - 0.6f * z;
+		for (frame = 0; frame < rates[i] / 2; frame++) {
+			lfx_session_move(session, LFX_MOVE_FORWARD | LFX_MOVE_SPRINT, 1.0f / rates[i]);
+			lfx_session_get_feet(session, NULL, &y, &z);
+			g_assert_cmpfloat(y, >, last);
+			g_assert_cmpfloat_with_epsilon(y - 0.6f * z, offset, 0.015f);
+			last = y;
+		}
+		g_assert_cmpfloat(z, >, 3.1f);
+	}
 }
 
 static void
@@ -312,8 +355,8 @@ build_wall(
 	/* floor south of the wall, outside the blast sphere */
 	verts[4][0] = x0;        verts[4][1] = 0.0f; verts[4][2] = z0 - 6.0f;
 	verts[5][0] = x0 + 6.0f; verts[5][1] = 0.0f; verts[5][2] = z0 - 6.0f;
-	verts[6][0] = x0 + 6.0f; verts[6][1] = 0.0f; verts[6][2] = z0 - 0.5f;
-	verts[7][0] = x0;        verts[7][1] = 0.0f; verts[7][2] = z0 - 0.5f;
+	verts[6][0] = x0 + 6.0f; verts[6][1] = 0.0f; verts[6][2] = z0;
+	verts[7][0] = x0;        verts[7][1] = 0.0f; verts[7][2] = z0;
 	/* floor north of the wall, outside the blast sphere */
 	verts[8][0] = x0;        verts[8][1] = 0.0f; verts[8][2] = z0 + 0.5f;
 	verts[9][0] = x0 + 6.0f; verts[9][1] = 0.0f; verts[9][2] = z0 + 0.5f;
@@ -355,9 +398,10 @@ build_wall(
 		put_f32(geom, verts[i][2]);
 	}
 	put_i32(geom, 3);
-	put_face(geom, 0, 1, 2, 3);
-	put_face(geom, 4, 5, 6, 7);
-	put_face(geom, 8, 9, 10, 11);
+	/* Face the shooter, as the installed levels do. */
+	put_face(geom, 3, 2, 1, 0);
+	put_face(geom, 7, 6, 5, 4);
+	put_face(geom, 11, 10, 9, 8);
 
 	player = g_byte_array_new();
 	put_f32(player, x0 + 3.0f);
@@ -422,7 +466,7 @@ test_geomod_hole(void)
 	g_assert_cmpstr(lfx_session_get_shot(session), ==, "blast");
 	g_assert_cmpint(lfx_session_get_ammo(session), ==, ammo - 1);
 	after = (gfloat)lfx_level_get_n_triangles(lfx_session_get_level(session));
-	g_assert_cmpfloat(after, <, before);
+	g_assert_cmpfloat(after, >, before);
 
 	drawn = lrg_mesh_data_get_positions(
 		lfx_level_mesh(lfx_session_get_level(session)),
@@ -1152,6 +1196,25 @@ test_blast_support(void)
 {
 	g_autoptr(GByteArray) file = build_room();
 	g_autoptr(LfxLevel) level = lfx_level_load(file->data, file->len, NULL);
+	gint i, j;
+
+	/* A wall with no room behind it needs a lining at every height,
+	 * including across seams and after overlapping charge blasts. */
+	for (i = 0; i < 2; i++) {
+		gfloat z;
+
+		g_assert_cmpuint(lfx_level_subtract_sphere(level, 3 + i, 1.5f, 6, 2.5f), >, 0);
+		for (j = 1; j < 60; j++) {
+			gint h;
+
+			for (h = 1; h < 30; h++) {
+				g_assert_true(lfx_level_raycast(level, j * 0.1f, h * 0.1f, 3,
+					0, 0, 1, 6, NULL, NULL, &z, NULL));
+				g_assert_cmpfloat(z, >=, 5.999f);
+				g_assert_cmpfloat(z, <, 8.501f);
+			}
+		}
+	}
 
 	g_assert_cmpuint(lfx_level_subtract_sphere(level, 3, 0, 3, 6), >, 0);
 	g_assert_true(lfx_level_raycast(level, 2, 1, 3, 0, -1, 0, 2, NULL, NULL, NULL, NULL));
@@ -1248,7 +1311,7 @@ test_frame_wires_keys(void)
 	stepped = lfx_session_frame_loaded(menu, 1.0f / 60.0f);
 	g_assert_true(stepped == loaded);
 	g_assert_cmpstr(lfx_session_get_shot(loaded), ==, "blast");
-	g_assert_cmpuint(lfx_level_get_n_triangles(lfx_session_get_level(loaded)), <, before);
+	g_assert_cmpuint(lfx_level_get_n_triangles(lfx_session_get_level(loaded)), >, before);
 
 	lfx_session_get_feet(loaded, &x, &y, &z);
 	lfx_session_set_wish(menu, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, TRUE, FALSE, FALSE);
@@ -1318,7 +1381,7 @@ test_keys_drive_frame(void)
 	g_assert_true(lfx_session_frame_loaded(menu, 1.0f / 60.0f) == loaded);
 	lfx_session_hold_key(GRL_KEY_G, FALSE);
 	g_assert_cmpstr(lfx_session_get_shot(loaded), ==, "blast");
-	g_assert_cmpuint(lfx_level_get_n_triangles(lfx_session_get_level(loaded)), <, before);
+	g_assert_cmpuint(lfx_level_get_n_triangles(lfx_session_get_level(loaded)), >, before);
 	g_assert_true(lfx_session_frame_loaded(menu, 1.0f / 60.0f) == loaded);
 
 	lfx_session_get_feet(loaded, &x, &y, &z);
@@ -1442,7 +1505,7 @@ test_training_actions(void)
 	g_assert_cmpstr(lfx_session_get_shot(session), ==, "blast");
 	g_assert_cmpuint(
 		lfx_level_get_n_triangles(lfx_session_get_level(session)),
-		<,
+		>,
 		10
 	);
 }
@@ -2379,6 +2442,7 @@ main(
 	g_test_add_func("/play/camera-strafe", test_camera_strafe);
 	g_test_add_func("/play/sustained-walk", test_sustained_walk);
 	g_test_add_func("/play/geomod-hole", test_geomod_hole);
+	g_test_add_func("/play/sprint-slope", test_sprint_slope);
 	g_test_add_func("/play/walk-and-hitscan", test_walk_and_hitscan);
 	g_test_add_func("/play/fight-to-death", test_fight_to_death);
 	g_test_add_func("/play/loaded-fight", test_loaded_fight);
