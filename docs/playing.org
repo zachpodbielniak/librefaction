@@ -40,6 +40,7 @@ The front menu accepts mouse hover and left click, or W/S and Enter. Escape back
 | Space | Jump.  Gravity lands the capsule.  A grounded walk climbs a shallow ramp. |
 | Mouse | Look.  Pitch is clamped. |
 | Shift | Sprint |
+| C | Hold to crouch. Release to stand when there is enough clearance. |
 | 1 | Equip the collected rifle or first available firearm. |
 | Q | Cycle through collected weapons in reverse pickup order. |
 | R | Reload the selected gun from its compatible reserve. Reloading takes 1.35 seconds. |
@@ -119,7 +120,9 @@ The installed-data test =/campaign/reached= selects New Game on Medium and runs 
 
 The route feeds keyboard and mouse-button state into the same frame handler as the window. It starts unarmed, waits for the confrontation, collects the stick, attacks a guard and takes his handgun. It clicks for pistol shots and holds primary fire with the rifle. The route still chooses targets from map data, sets camera angles directly and times jumps for specific crossings. Health and ammunition reset between maps. The run verifies a path through the campaign. It does not establish that a human can reproduce every manoeuvre, that all objectives and alternate routes work, or that rendering and physical input work on a particular desktop.
 
-The separate =/campaign/stored-exits-chain= test places the player near stored exits, checks 65 forward transitions and exercises the two required returns. Use it to isolate broken file links.
+The separate =/campaign/stored-exits-chain= test places the player near stored exits, checks 63 forward transitions and exercises the two required returns. At each of the two locked walk-through exits it verifies that pressing Use cannot bypass the lock and starts a new segment in the next file. It is a file-link check.
+
+=/campaign/loading-zones= enumerates cross-map trigger links independently of route selection. On the PC install it probes 100 initially enabled crossings (including four vehicle crossings), checks two locked crossings and identifies 28 Use links. It places the player for these probes. Only =/campaign/reached= and its Jev variant traverse the campaign route from the start. They visit the changing room, operate the lower escort switch, cover the escort and descend through the split hatch. They use scripted steering, combat assistance and obstruction blasts; Jev chooses tactical actions. A successful run covers the chosen path, not every alternate approach or the timing of interactive cinematics.
 
 * Finishing the campaign
 

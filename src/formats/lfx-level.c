@@ -366,6 +366,8 @@ typedef struct {
 	gboolean automatic;
 	gboolean in_vehicle;
 	gboolean is_exit;
+	gboolean walk_exit;
+	gboolean outside;
 	gboolean door;
 	gboolean door_open;
 	gboolean tripped;
@@ -422,6 +424,9 @@ typedef struct {
 	gboolean reverse;
 	gboolean following;
 	gfloat stalled;
+	gboolean escort;
+	guint detour_len;
+	gfloat (*detour)[2];
 	GArray *path;
 	guint waypoint;
 	gfloat goal[3];
@@ -524,6 +529,7 @@ lfx_level_finalize(GObject *object)
 			g_free(actor->weapon);
 			g_free(actor->loot);
 			g_free(actor->route);
+			g_free(actor->detour);
 			g_free(actor->klass);
 		}
 		g_array_unref(self->actors);
@@ -1063,6 +1069,11 @@ ident_name(const gchar *text)
 	gsize i;
 	gsize n;
 
+	/* A space in this placed class used to truncate the entire
+	 * remaining entity section, including monitored reinforcements. */
+	if (!g_strcmp0(text, "Auto Turret")) {
+		return TRUE;
+	}
 	if (text == NULL) {
 		return FALSE;
 	}
@@ -3547,7 +3558,63 @@ lfx_level_load_named(
 				g_free(loaded->file_name);
 				loaded->file_name = g_strdup(name);
 				loaded->from_install = TRUE;
+				/* Names such as "Door" or "Event" do not describe
+				 * activation. Resolve installed load links once, after
+				 * all events are known. Ignore local checkpoint markers. */
+				{
+					guint i;
+					gsize stem = strcspn(name, ".");
+
+					for (i = 0; i < loaded->triggers->len; i++) {
+						LfxTrigger *t = &g_array_index(loaded->triggers, LfxTrigger, i);
+						gint j;
+
+						if (t->use_key || t->actor_only) {
+							continue;
+						}
+						for (j = 0; j < t->n_links; j++) {
+							gint event = lfx_level_exit_event(loaded, t->links[j], NULL);
+							const gchar *dest;
+
+							if (event < 0 || g_strcmp0(lfx_level_event_kind(loaded, event), "Load_Level")) {
+								continue;
+							}
+							dest = lfx_level_event_text(loaded, event);
+							if (dest && *dest && (strcspn(dest, ".") != stem ||
+								g_ascii_strncasecmp(name, dest, stem))) {
+								t->walk_exit = TRUE;
+								break;
+							}
+						}
+					}
+				}
 				read_voices(loaded, pack, name);
+				/* Actors controlling a loading zone need to navigate
+				 * around rooms even when the player has gone ahead. */
+				{
+					guint i, k;
+					for (i = 0; i < loaded->triggers->len; i++) {
+						LfxTrigger *t = &g_array_index(loaded->triggers, LfxTrigger, i);
+						gint j;
+						gboolean unlock = FALSE;
+
+						if (!t->actor_only) {
+							continue;
+						}
+						for (k = 0; k < loaded->triggers->len; k++) {
+							LfxTrigger *zone = &g_array_index(loaded->triggers, LfxTrigger, k);
+							for (j = 0; j < t->n_links; j++) {
+								unlock |= zone->walk_exit && zone->uid == t->links[j];
+							}
+						}
+						for (k = 0; unlock && k < loaded->actors->len; k++) {
+							LfxActor *actor = &g_array_index(loaded->actors, LfxActor, k);
+							for (j = 0; j < t->n_links; j++) {
+								actor->escort |= actor->uid == t->links[j];
+							}
+						}
+					}
+				}
 				lfx_level_bind_install(loaded, install);
 			}
 			return loaded;
@@ -3977,7 +4044,8 @@ slide_hostile(
 		return;
 	}
 	center[0] = actor->x;
-	center[1] = actor->y + LFX_HOSTILE_BODY + 0.2f;
+	/* Match the escort path sweep on shallow recessed floors. */
+	center[1] = actor->y + (actor->escort ? 0.85f : LFX_HOSTILE_BODY + 0.2f);
 	center[2] = actor->z;
 	if (lrg_collision_mesh_sweep_sphere(
 		self->collision_mesh,
@@ -5439,6 +5507,71 @@ lfx_level_route_corner(
 	return nav_wish(self, ax, ay, az, px, py, pz, wx, wz, TRUE);
 }
 
+/* Short, same-deck escort paths. Search at half-metre intervals and
+ * keep the route in reverse order so each arrival pops one step.
+ * Replan after a blocked step: scripted shutters can open mid-route. */
+static void
+escort_route(LfxLevel *self, LfxActor *actor)
+{
+	enum { WIDTH = 201, CELLS = WIDTH * WIDTH, START = CELLS / 2 };
+	g_autofree gint *parent = g_new0(gint, CELLS);
+	g_autofree gint *queue = g_new(gint, CELLS);
+	guint head = 0, tail = 0;
+	gfloat x = actor->x, z = actor->z;
+	gint closest = START;
+	gfloat best = G_MAXFLOAT;
+
+	actor->detour_len = 0;
+	parent[START] = -1;
+	queue[tail++] = START;
+	while (head < tail) {
+		gint cell = queue[head++];
+		gfloat pos[] = { x + (cell % WIDTH - WIDTH / 2) * 0.5f, actor->y + 0.85f,
+			z + (cell / WIDTH - WIDTH / 2) * 0.5f };
+		gint dx, dz;
+
+		gfloat distance = hypotf(pos[0] - actor->goal[0], pos[2] - actor->goal[2]);
+
+		if (distance < best) {
+			best = distance;
+			closest = cell;
+		}
+		if (best < 0.55f) {
+			break;
+		}
+		for (dz = -1; dz <= 1; dz++) {
+			for (dx = -1; dx <= 1; dx++) {
+				gint next = cell + dz * WIDTH + dx;
+				gfloat motion[] = { dx * 0.5f, 0, dz * 0.5f };
+				LrgCollisionHit hit;
+
+				if (next < 0 || next >= CELLS || parent[next] || abs(next % WIDTH - cell % WIDTH) > 1 ||
+					lrg_collision_mesh_sweep_sphere(self->collision_mesh, pos, LFX_HOSTILE_BODY, motion, &hit) ||
+					!lfx_level_raycast(self, pos[0] + motion[0], pos[1], pos[2] + motion[2],
+						0, -1, 0, 1.4f, NULL, NULL, NULL, NULL)) {
+					continue;
+				}
+				parent[next] = cell + 1;
+				queue[tail++] = next;
+			}
+		}
+	}
+	/* Reach the approach sensor even if a closed door currently
+	 * separates the escort from its final destination. */
+	if (!actor->detour) {
+		actor->detour = g_malloc_n(128, sizeof(*actor->detour));
+	}
+	while (closest != START && actor->detour_len < 128) {
+		gfloat *p = actor->detour[actor->detour_len++];
+		p[0] = x + (closest % WIDTH - WIDTH / 2) * 0.5f;
+		p[1] = z + (closest / WIDTH - WIDTH / 2) * 0.5f;
+		closest = parent[closest] - 1;
+	}
+	if (closest != START) {
+		actor->detour_len = 0;
+	}
+}
+
 /* Both the renderer and scene checks use the smoothed heading. */
 gfloat
 lfx_level_draw_yaw(LfxLevel *self, guint index)
@@ -5537,7 +5670,22 @@ lfx_level_step_combat(
 			if (dist > (actor->following ? 1.0f : 0.25f)) {
 				/* A straight segment can meet a wall or a ledge. Use
 				 * the walkable route after repeated blocked steps. */
-				if (actor->stalled > 0.3f) {
+				if (actor->escort && ensure_collision(self, NULL)) {
+					if (actor->stalled > 0.5f) {
+						escort_route(self, actor);
+						actor->stalled = 0;
+					}
+					while (actor->detour_len) {
+						gfloat *p = actor->detour[actor->detour_len - 1];
+						if (hypotf(p[0] - actor->x, p[1] - actor->z) > 0.045f) {
+							dx = p[0] - actor->x;
+							dz = p[1] - actor->z;
+							dist = hypotf(dx, dz);
+							break;
+						}
+						actor->detour_len--;
+					}
+				} else if (actor->stalled > 0.3f) {
 					gfloat wx, wz;
 
 					if (nav_wish(self, actor->x, actor->y, actor->z,
@@ -7917,6 +8065,81 @@ lfx_level_open_door(
 	return TRUE;
 }
 
+gboolean
+lfx_level_walk_exit(LfxLevel *self, guint index)
+{
+	LfxTrigger *trigger = trigger_at_index(self, index);
+
+	return trigger && trigger->walk_exit;
+}
+
+/* Sweep the capsule centre against the volume expanded by the
+ * capsule's projection on each local axis. A single vehicle step can
+ * pass all the way through a thin plane. */
+static gboolean
+crosses_box(const LfxTrigger *t, const gfloat *before, const gfloat *feet,
+	gfloat radius, gfloat height)
+{
+	gfloat enter = 0, leave = 1;
+	guint i;
+
+	if (!t->size[0]) {
+		return scene_inside((LfxTrigger *)t, feet[0], feet[1] + height / 2, feet[2]);
+	}
+	for (i = 0; i < 3; i++) {
+		const gfloat *axis = t->axes + 3 * i;
+		/* Use the same quarter-metre contact margin as scene_inside:
+		 * some loading planes end just below a landing's floor. */
+		gfloat extent = t->size[2 - i] / 2 + 0.25f + radius + fabsf(axis[1]) * MAX(0, height / 2 - radius);
+		gfloat start = (before[0] - t->x) * axis[0] + (before[1] + height / 2 - t->y) * axis[1]
+			+ (before[2] - t->z) * axis[2];
+		gfloat delta = (feet[0] - before[0]) * axis[0] + (feet[1] - before[1]) * axis[1]
+			+ (feet[2] - before[2]) * axis[2];
+
+		if (fabsf(delta) < 1e-6f) {
+			if (fabsf(start) > extent) {
+				return FALSE;
+			}
+		} else {
+			gfloat a = (-extent - start) / delta;
+			gfloat b = (extent - start) / delta;
+
+			enter = MAX(enter, MIN(a, b));
+			leave = MIN(leave, MAX(a, b));
+			if (enter > leave) {
+				return FALSE;
+			}
+		}
+	}
+	return TRUE;
+}
+
+/* The Use picker returns one nearest centre. A crossing can overlap
+ * several switches and be much wider or thinner than that sphere.
+ * Arm each volume independently after leaving its spawn footprint. */
+gint
+lfx_level_crossing(LfxLevel *self, const gfloat *before, const gfloat *feet,
+	gboolean vehicle, gfloat radius, gfloat height)
+{
+	guint i;
+
+	for (i = 0; i < self->triggers->len; i++) {
+		LfxTrigger *t = &g_array_index(self->triggers, LfxTrigger, i);
+
+		if (!t->walk_exit) {
+			continue;
+		}
+		if (!t->outside && !crosses_box(t, before, before, radius, height)) {
+			t->outside = TRUE;
+		}
+		if (t->outside && t->enabled && (!t->in_vehicle || vehicle) &&
+			crosses_box(t, before, feet, radius, height)) {
+			return (gint)i;
+		}
+	}
+	return -1;
+}
+
 /* The last M-4 gate is static scenery. Its moving leaves belong to
  * the next map. The thin Load_Level box lies across the approach,
  * inside the unlinked door volume. Include the strip from that box
@@ -8017,7 +8240,11 @@ lfx_level_open_proximity_doors(LfxLevel *self, const gfloat *feet)
 				pair = TRUE;
 			}
 		}
-		if (t->door && pair && !exit) {
+		if (!t->door && pair && !exit && t->n_links == 2 && hypotf(first->open_dx, first->open_dz) <= 1) {
+			/* A generic sensor can be wired directly to two leaves. */
+			t->door_open = lfx_level_slide_linked(self, i, NULL, NULL, NULL);
+			changed |= t->door_open;
+		} else if (t->door && pair && !exit) {
 			self->mover_moved = FALSE;
 			lfx_level_open_door(self, i);
 			changed |= self->mover_moved;

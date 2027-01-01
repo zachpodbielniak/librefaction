@@ -62,6 +62,7 @@ begin_path(LfxLevel *self, LfxActor *actor, const gchar *name)
 		return;
 	}
 	actor->path = path;
+	actor->detour_len = 0;
 	actor->waypoint = 0;
 	actor->reverse = FALSE;
 	actor->following = FALSE;
@@ -428,8 +429,10 @@ scene_command(LfxLevel *self, LfxEvent *event, gint32 uid, const gfloat *feet)
 			gfloat pos[] = { event->x, event->y, event->z };
 
 			actor->path = NULL;
+			actor->detour_len = 0;
 			actor->following = !g_ascii_strcasecmp(kind, "Goto_Player");
-			actor->stalled = 0;
+			/* Plan before a direct step can lead into a dead end. */
+			actor->stalled = actor->escort ? 1.0f : 0;
 			memcpy(actor->goal, !g_ascii_strcasecmp(kind, "Goto") ? pos : feet, sizeof(actor->goal));
 			actor->going = TRUE;
 		}
@@ -497,6 +500,9 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 		}
 		if (active) {
 			trigger->scripted = TRUE;
+			if (trigger->actor_only && !trigger->door_open) {
+				moved |= lfx_level_slide_linked(self, i, NULL, NULL, NULL);
+			}
 			for (j = 0; j < trigger->n_links; j++) {
 				queue_scene_link(self, trigger->links[j]);
 			}
@@ -555,7 +561,12 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 					queue_scene_link(self, uid);
 				}
 			}
-		} else if (!g_ascii_strcasecmp(kind, "Delay") || !g_ascii_strcasecmp(kind, "Reverse_Mover") ||
+		} else if (!g_ascii_strcasecmp(kind, "Go_Undercover")) {
+			/* The equipment change also starts the exit enable timer. */
+			for (j = 0; event->outputs && j < event->outputs->len; j++) {
+				queue_scene_link(self, g_array_index(event->outputs, gint32, j));
+			}
+		} else if (!g_ascii_strcasecmp(kind, "Delay") || !g_ascii_strcasecmp(kind, "Switch") || !g_ascii_strcasecmp(kind, "Reverse_Mover") ||
 			!g_ascii_strcasecmp(kind, "Goto") ||
 			!g_ascii_strcasecmp(kind, "Goto_Player") || !g_ascii_strcasecmp(kind, "Follow_Waypoints") ||
 			!g_ascii_strcasecmp(kind, "Play_Animation") || !g_ascii_strcasecmp(kind, "Look_At") ||
@@ -566,7 +577,7 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 			for (j = 0; j <= (event->outputs ? event->outputs->len : 0); j++) {
 				gint32 uid = j ? g_array_index(event->outputs, gint32, j - 1) : event->link;
 
-				if (!g_ascii_strcasecmp(kind, "Delay") || !g_ascii_strcasecmp(kind, "Reverse_Mover")) {
+				if (!g_ascii_strcasecmp(kind, "Delay") || !g_ascii_strcasecmp(kind, "Switch") || !g_ascii_strcasecmp(kind, "Reverse_Mover")) {
 					guint k;
 
 					/* Timers and obstruction reversals can address every
@@ -579,11 +590,18 @@ lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 							moved |= slide_mover(self, part);
 						}
 					}
-					if (!g_ascii_strcasecmp(kind, "Delay")) {
+					if (g_ascii_strcasecmp(kind, "Reverse_Mover")) {
 						queue_scene_link(self, uid);
 					}
 				} else {
 					scene_command(self, event, uid, feet);
+					if (!g_ascii_strcasecmp(kind, "UnHide")) {
+						gint target = lfx_level_event_for_uid(self, uid);
+
+						if (target >= 0 && !g_ascii_strcasecmp(lfx_level_event_kind(self, target), "Set_Friendliness")) {
+							queue_scene_link(self, uid);
+						}
+					}
 				}
 			}
 		} else {

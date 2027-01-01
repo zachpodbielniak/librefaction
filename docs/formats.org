@@ -26,6 +26,10 @@ Coordinates stay in the file frame: X right, Y up, Z forward, metres. The world 
 
 * Entities, events, items, triggers
 
+For installed maps, resolve each trigger's links after parsing the event table. Compare file stems case-insensitively, including bare names and =.d4l= aliases. Ignore same-file markers, Use switches and actor-only volumes when building the set of walk-through loads. Sweep the player's centre between ticks against the oriented box expanded along each axis by the capsule projection and the scene contact margin. Each zone must first see the player outside it. The save's =crossing= records preserve that condition independently of the nearest interaction target.
+
+The changing-room event starts a delayed unlock. The escort exit listens to an actor-only volume. Its linked actor can detour around same-deck obstacles on a bounded half-metre grid, checking support and collision and replanning when blocked. Reinforcements after a turret entry participate in the death monitors; the space in the turret class name previously stopped entity parsing.
+
 Some PC animation references stop at 20 characters, leaving only =.m= or =.mv= of the extension. The loader resolves the complete stem against =motions.vpp= using =.rfa=. Encounter saves identify these clips by event ID and keep playback time in seconds. The fifth entity string after the field of view can specify a starting death pose even when the stored life is positive.
 
 The reader stores each entity it can finish: position, friendliness, and life.  A shot through =lfx_session_fire= changes that stored life.  1.20 PC writes script, position, orientation, then class.  Life is 17 bytes after the waypoint strings.  The flag run before the hand names changes length, so the walker finds the next identifier header.  A map with no entity section reports the event and trigger counts as its placed cast.  A trigger marked in-vehicle sets =lfx_level_requires_vehicle=.

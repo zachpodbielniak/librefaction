@@ -28,6 +28,7 @@ lfx_level_save_encounter(LfxLevel *self)
 {
 	GVariantBuilder actors, items, events, triggers;
 	g_autoptr(GVariant) state = NULL;
+	g_autoptr(GString) crossings = g_string_new(NULL);
 	guint i;
 
 	g_variant_builder_init(&actors, G_VARIANT_TYPE("a" LFX_ACTOR_ROW));
@@ -62,9 +63,18 @@ lfx_level_save_encounter(LfxLevel *self)
 		LfxTrigger *trigger = &g_array_index(self->triggers, LfxTrigger, i);
 
 		g_variant_builder_add(&triggers, "(ibb)", trigger->uid, trigger->enabled, trigger->scripted);
+		/* Preserve the distinction between spawning inside a return
+		 * volume and waiting inside an objective-gated crossing. */
+		if (trigger->walk_exit && trigger->outside) {
+			g_string_append_printf(crossings, "\ncrossing %d", trigger->uid);
+		}
 	}
 	state = g_variant_ref_sink(g_variant_new(LFX_ENCOUNTER, &actors, &items, &events, &triggers));
-	return g_variant_print(state, FALSE);
+	{
+		g_autofree gchar *text = g_variant_print(state, FALSE);
+
+		return g_strconcat(text, crossings->str, NULL);
+	}
 }
 
 /* Only called on the staged map. Reject malformed values before swapping
@@ -180,6 +190,19 @@ lfx_level_load_encounter(LfxLevel *self, const gchar *blob, GError **error)
 		if (uid == trigger->uid) {
 			trigger->enabled = enabled;
 			trigger->scripted = scripted;
+		}
+	}
+	while ((line = strstr(line, "\ncrossing "))) {
+		line += 10;
+		if (sscanf(line, "%d", &uid) != 1) {
+			goto invalid;
+		}
+		for (i = 0; i < self->triggers->len; i++) {
+			LfxTrigger *trigger = &g_array_index(self->triggers, LfxTrigger, i);
+
+			if (trigger->walk_exit && trigger->uid == uid) {
+				trigger->outside = TRUE;
+			}
 		}
 	}
 	return TRUE;

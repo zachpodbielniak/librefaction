@@ -3935,7 +3935,7 @@ pad_stance(LfxSession *self)
 		self->crouched = FALSE;
 		return;
 	}
-	if (LFX_PAD_HELD(&self->pad, LEFT_TRIGGER_1)) {
+	if (LFX_PAD_HELD(&self->pad, LEFT_TRIGGER_1) || grl_input_is_key_down(GRL_KEY_C)) {
 		self->crouched = TRUE;
 		lrg_character_controller_set_height(self->body, CROUCH_HEIGHT);
 	} else if (self->crouched && !lrg_collision_mesh_sweep_capsule(
@@ -5483,7 +5483,7 @@ door_chosen:
 			return;
 		}
 	}
-	if (fire_exit(self, index, FALSE)) {
+	if (!lfx_level_walk_exit(self->level, index) && fire_exit(self, index, FALSE)) {
 		return;
 	}
 	if (lfx_level_trigger_is_door(self->level, index)
@@ -5504,6 +5504,7 @@ lfx_session_tick(
 	gfloat      dt
 ){
 	gint clip = 0, limit;
+	gfloat before[3];
 
 	g_return_if_fail(LFX_IS_SESSION(self));
 	if (self->level == NULL || self->dead) {
@@ -5524,6 +5525,7 @@ lfx_session_tick(
 		dt = 1.0f / 60.0f;
 	}
 	self->view_time += dt;
+	memcpy(before, self->feet, sizeof(before));
 	self->switch_left = MAX(0.0f, self->switch_left - dt);
 	self->detonator_left = MAX(0.0f, self->detonator_left - dt);
 	self->charge_wait = MAX(0.0f, self->charge_wait - dt);
@@ -5726,18 +5728,23 @@ lfx_session_tick(
 			}
 		}
 	}
-	if (self->level && !self->dead && !self->in_vehicle) {
-		gint exit_index = lfx_level_gate_exit(self->level, self->feet);
+	if (self->level && !self->dead && self->exit_delay <= 0) {
+		gint exit_index = lfx_level_crossing(self->level, before, self->feet, self->in_vehicle,
+			self->driving ? 0.9f : CAPSULE_RADIUS,
+			self->crouched && !self->in_vehicle ? CROUCH_HEIGHT : CAPSULE_HEIGHT);
 
 		/* The approach overlaps a nearer, linkless door. Dispatch
 		 * the actual loading plane before the ordinary Use picker. */
-		if (exit_index >= 0 && link_advances(self, exit_index)) {
+		if (exit_index < 0 && !self->in_vehicle) {
+			exit_index = lfx_level_gate_exit(self->level, self->feet);
+		}
+		if (exit_index >= 0) {
 			lfx_level_trigger_arm(self->level, exit_index);
 			if (fire_exit(self, exit_index, FALSE)) {
 				return;
 			}
 		}
-		if (lfx_level_open_proximity_doors(self->level, self->feet)) {
+		if (!self->in_vehicle && lfx_level_open_proximity_doors(self->level, self->feet)) {
 			rebind_body(self);
 		}
 	}
