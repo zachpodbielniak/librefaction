@@ -225,6 +225,107 @@ test_cameras(void)
 	}
 }
 
+/* Independent switches append their parts in activation order. Compare
+ * complete oriented triangles independent of that submission order. */
+static gint
+compare_triangles(gconstpointer left, gconstpointer right)
+{
+	const gfloat *a = left, *b = right;
+	guint i;
+
+	for (i = 0; i < 9; i++) {
+		if (a[i] != b[i]) {
+			return a[i] < b[i] ? -1 : 1;
+		}
+	}
+	return 0;
+}
+
+/* Exercise the real station switch and a shaft call, then load a new
+ * map from disk. Compare vertices as well as the next active station. */
+static void
+test_platforms(void)
+{
+	g_autoptr(LfxInstallLocator) locator = lfx_install_locator_new(NULL);
+	g_autoptr(LfxInstall) install = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *path = NULL;
+	const gchar *maps[] = { "L14S2.rfl", "L1S3.rfl" };
+	guint i;
+
+	lfx_install_locator_set_autodetect(locator, TRUE);
+	install = lfx_install_locator_resolve(locator, NULL);
+	if (!install) {
+		g_test_skip("No PC installation");
+		return;
+	}
+	dir = g_dir_make_tmp("lfx-platform-XXXXXX", &error);
+	g_assert_no_error(error);
+	path = g_build_filename(dir, "travel.save", NULL);
+	for (i = 0; i < G_N_ELEMENTS(maps); i++) {
+		g_autoptr(LfxLevel) level = lfx_level_load_named(install, maps[i], &error);
+		g_autoptr(LfxSession) session = NULL;
+		LfxLevel *loaded;
+		guint lift = 0;
+		g_autofree gfloat *before = NULL, *after = NULL;
+		const gfloat *vertices;
+		gsize n, count;
+		guint j;
+
+		g_assert_no_error(error);
+		session = lfx_session_new(level);
+		lfx_session_set_install(session, install);
+		g_assert_true(lfx_session_prepare(session, &error));
+		if (!i) {
+			gint stop = lfx_level_train_stop(level), event;
+			gfloat feet[3], radius;
+
+			g_assert_cmpint(stop, >=, 0);
+			lfx_level_trigger_position(level, stop, feet, feet + 1, feet + 2, &radius);
+			feet[1] -= 0.9f;
+			g_assert_true(lfx_level_train_use(level, stop, feet, &event));
+			g_assert_cmpint(lfx_level_train_stop(level), !=, stop);
+		} else {
+			gfloat rise = 0;
+
+			for (j = 0; j < lfx_level_get_n_triggers(level); j++) {
+				if (lfx_level_slide_linked(level, j, &rise, NULL, NULL) && fabsf(rise) >= 4) {
+					lift = j;
+					break;
+				}
+			}
+			g_assert_cmpfloat(fabsf(rise), >=, 4);
+		}
+		g_assert_true(lfx_session_write_save(session, path, &error));
+		g_assert_true(lfx_session_read_save(session, path, &error));
+		g_assert_no_error(error);
+		loaded = lfx_session_get_level(session);
+		g_assert_true(loaded != level);
+		g_assert_cmpint(lfx_level_train_stop(loaded), ==, lfx_level_train_stop(level));
+		vertices = lrg_mesh_data_get_positions(lfx_level_mesh(level), &n);
+		before = g_memdup2(vertices, n * sizeof(gfloat));
+		vertices = lrg_mesh_data_get_positions(lfx_level_mesh(loaded), &count);
+		after = g_memdup2(vertices, count * sizeof(gfloat));
+		g_assert_cmpuint(n, ==, count);
+		qsort(before, n / 9, 9 * sizeof(gfloat), compare_triangles);
+		qsort(after, count / 9, 9 * sizeof(gfloat), compare_triangles);
+		for (j = 0; j < n; j++) {
+			g_assert_cmpfloat_with_epsilon(before[j], after[j], 0.0002f);
+		}
+		if (i) {
+			gfloat up, down;
+
+			g_assert_true(lfx_level_slide_linked(loaded, lift, &up, NULL, NULL));
+			g_assert_true(lfx_level_slide_linked(loaded, lift, &down, NULL, NULL));
+			g_assert_cmpfloat(up, >, 4);
+			g_assert_cmpfloat_with_epsilon(up, -down, 0.5f);
+		}
+	}
+	g_assert_cmpint(g_remove(path), ==, 0);
+	g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -233,6 +334,7 @@ main(int argc, char **argv)
 	if (g_getenv("LIBREFACTION_TEST_MEDIA")) {
 		g_test_add_func("/options/movies", test_movies);
 		g_test_add_func("/options/cameras", test_cameras);
+		g_test_add_func("/options/platforms", test_platforms);
 	}
 	return g_test_run();
 }

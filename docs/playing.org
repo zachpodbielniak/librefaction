@@ -160,6 +160,8 @@ The charge glove carries the separate explosive mesh on the right palm. The proj
 
 F9 and Load Game restore facing, difficulty, inventory, equipped weapon, rockets, goal names and map-local lists of consumed items, kills, fired events and opened doors. New saves also keep NPC positions, health, disarmament, patrol progress, scripted animation clocks, queued commands, trigger activation and dropped items. Map indices assume the same edition of the installed data. Old saves still load with defaults for missing fields.
 
-Saves preserve the holster, reload and firing delays, suppressor and charge timers, pending level changes, and the vehicle type, position, hull and cannon state for supported vehicles. F9 rebuilds terrain damage from successful blasts in order. The replay limit is 4096 cuts per map; exceeding it leaves the previous save intact. Moving platforms and the complete physics state are still outside the checkpoint.
+Saves preserve the holster, reload and firing delays, suppressor and charge timers, pending level changes, and the vehicle type, position, hull and cannon state for supported vehicles. F9 restores train stops, platform positions, direction and switch state before rebuilding terrain damage from successful blasts in order. The replay limit is 4096 cuts per map; exceeding it leaves the previous save intact.
+
+Water surfaces are translucent from above. A submerged camera receives a single blue-green tint before the HUD is drawn. The tint is an approximation shared across liquid types.
 
 Movie soundtracks use the audio device independently of =audio.vpp=. A missing effects archive no longer mutes a movie. Both =--no-sound= and =LIBREFACTION_MUTE=1= keep playback silent.

@@ -1542,6 +1542,13 @@ draw_view(
 	}
 	grl_camera3d_end(camera);
 	if (self->level) {
+		/* Tint the camera before grading and drawing HUD elements. */
+		if (lfx_level_liquid_surface(self->level, cinematic ? pose.eye[0] : self->feet[0],
+			cinematic ? pose.eye[1] : lfx_session_eye_y(self),
+			cinematic ? pose.eye[2] : self->feet[2], NULL)) {
+			DrawRectangle(0, 0, self->ran_width, self->ran_height, (Color){ 28, 96, 120, 65 });
+			rlDrawRenderBatchActive();
+		}
 		grade_view(cache, self);
 	}
 	if (cinematic) {
@@ -3384,6 +3391,7 @@ lfx_session_save(
 		g_autofree gchar *encounter = lfx_level_save_encounter(self->level);
 
 		g_string_append_printf(secondary, "encounter %s\n", encounter);
+		lfx_level_save_platforms(self->level, secondary);
 	}
 	if (self->suppressed) {
 		g_string_append(secondary, "suppressed 1\n");
@@ -5983,7 +5991,8 @@ lfx_session_read_save(
 		if (world) {
 			lfx_level_restore_checkpoint(loaded, world);
 		}
-		if (!restore_cuts(loaded, NULL, saved->holes, blob, error) || !swap_level(self, loaded, error)) {
+		if (!lfx_level_load_platforms(loaded, blob, error) ||
+			!restore_cuts(loaded, NULL, saved->holes, blob, error) || !swap_level(self, loaded, error)) {
 			return FALSE;
 		}
 	} else if (!restore_cuts(self->level, self->holes, saved->holes, blob, error)) {

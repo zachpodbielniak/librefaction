@@ -24,6 +24,7 @@
 
 #include "librefaction.h"
 #include "lfx-level-private.h"
+#include <stdio.h>
 
 /*
  * rlSetTexture is the batch-shader bind.  It lives in rlgl.h, which
@@ -7179,6 +7180,12 @@ nudge_mover(
 				src = &g_array_index(mover->local, LfxVec3, k + v);
 				mover_world_vert(mover, src->x, src->y, src->z, 0.0f, 0.0f, 0.0f, &tri[v]);
 			}
+			/* At the hall the rim would block the doorway. Keep the
+			 * deck so a later call still has owned faces to move. */
+			if (fabsf(mover->travel_dy) >= 2 && fabsf(mover->origin[1] - mover->home_y) < 2 &&
+				!mover->transit.x && !mover->transit.z && !triangle_is_floor(tri)) {
+				continue;
+			}
 			g_array_append_vals(kept, tri, 3);
 			append_mover_paint(kept_paint, owner, mover, k);
 		}
@@ -7197,6 +7204,110 @@ nudge_mover(
 	 */
 	g_clear_object(&self->collision_mesh);
 	return TRUE;
+}
+
+/* Doors are already represented by the trigger checkpoint. Passenger
+ * platforms also have a mutable origin, direction and track position. */
+void
+lfx_level_save_platforms(LfxLevel *self, GString *lines)
+{
+	guint i;
+
+	for (i = 0; i < self->movers->len; i++) {
+		const LfxMover *m = &g_array_index(self->movers, LfxMover, i);
+
+		if (!m->stop && !m->riding && !m->ridden && !m->open) {
+			continue;
+		}
+		g_string_append_printf(lines, "platform %u %d %d %d %d %.9g %.9g %.9g %.9g %.9g\n",
+			i, m->uid, m->stop, m->open, m->riding, m->ridden, m->open_dy,
+			m->origin[0], m->origin[1], m->origin[2]);
+	}
+}
+
+/* Restore on the staged map after doors and before terrain cuts. Trains
+ * translate the existing cabin faces; lifts rebuild their local mesh,
+ * just as they do during travel. Never translate the passenger twice. */
+gboolean
+lfx_level_load_platforms(LfxLevel *self, const gchar *blob, GError **error)
+{
+	const gchar *line = blob;
+	guint next = 0;
+	g_autofree LfxVec3 *offsets = NULL;
+	guint i;
+
+	while ((line = strstr(line, "\nplatform "))) {
+		LfxMover *m;
+		gint uid, stop, open, riding;
+		gfloat ridden, dy, x, y, z;
+
+		line += 10;
+		if (sscanf(line, "%u %d %d %d %d %f %f %f %f %f", &i, &uid, &stop, &open,
+			&riding, &ridden, &dy, &x, &y, &z) != 10 || i < next || i >= self->movers->len ||
+			!valid_position(x, y, z) || !(ridden >= 0 && ridden <= 100000) ||
+			(open != 0 && open != 1) || (riding != 0 && riding != 1)) {
+			goto invalid;
+		}
+		next = i + 1;
+		m = &g_array_index(self->movers, LfxMover, i);
+		if (m->uid != uid || stop < 0 || (stop && stop >= m->track_len) ||
+			fabsf(dy) != fabsf(m->travel_dy)) {
+			goto invalid;
+		}
+		if (stop) {
+			if (!offsets) {
+				offsets = g_new0(LfxVec3, self->movers->len);
+			}
+			offsets[i] = (LfxVec3){ x - m->origin[0], y - m->origin[1], z - m->origin[2] };
+			m->origin[1] = y;
+		} else if (open && !m->open && !ridden && !m->transit.x && !m->transit.z) {
+			/* A direct keyframe switch can slide a part without
+			 * setting the associated trigger's door-open flag. */
+			slide_part(self, m);
+		} else if (x != m->origin[0] || y != m->origin[1] || z != m->origin[2]) {
+			m->origin[0] = x;
+			m->origin[2] = z;
+			if (!nudge_mover(self, m, y - m->origin[1])) {
+				goto invalid;
+			}
+		}
+		m->origin[0] = x;
+		m->origin[2] = z;
+		m->stop = stop;
+		m->open = open;
+		m->riding = riding;
+		m->ridden = ridden;
+		m->open_dy = dy;
+	}
+	if (offsets) {
+		for (i = 0; i + 2 < self->collision->len; i += 3) {
+			guint owner = paint_at(self, i / 3).mover;
+			guint j;
+
+			if (!owner || owner > self->movers->len) {
+				continue;
+			}
+			for (j = i; j < i + 3; j++) {
+				LfxVec3 *v = &g_array_index(self->collision, LfxVec3, j);
+
+				v->x += offsets[owner - 1].x;
+				v->y += offsets[owner - 1].y;
+				v->z += offsets[owner - 1].z;
+			}
+		}
+	}
+	if (next) {
+		g_clear_object(&self->collision_mesh);
+		g_clear_object(&self->nav);
+		g_clear_pointer(&self->floor_centres, g_array_unref);
+		self->route_set = FALSE;
+		rebuild_mesh_from_collision(self);
+	}
+	return TRUE;
+
+invalid:
+	g_set_error_literal(error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "Invalid platform checkpoint");
+	return FALSE;
 }
 
 /* Only tracks whose terminal event resolves to a level load are
@@ -7489,42 +7600,6 @@ lfx_level_ride_movers(
 		}
 		mover->ridden += step;
 		if (mover->ridden + 0.05f >= fabsf(mover->open_dy)) {
-			/*
-			 * The car's rim is a wall the capsule cannot
-			 * step.  Once the ride has arrived at the hall,
-			 * that brush is the doorway.  Drop it so the
-			 * walk continues.  The bottom arrival keeps the
-			 * slab: the return trip still has to ride it.
-			 */
-			if (fabsf(mover->origin[1] - mover->home_y) < 2.0f) {
-				GArray *kept;
-				guint ti;
-
-				kept = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
-				{
-					GArray *kept_paint;
-
-					kept_paint = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
-				for (ti = 0; ti + 2 < self->collision->len; ti += 3) {
-					LfxVec3 *tri;
-					LfxFacePaint paint;
-
-					tri = &g_array_index(self->collision, LfxVec3, ti);
-					paint = paint_at(self, ti / 3);
-					if (paint.mover == i + 1) {
-						continue;
-					}
-					g_array_append_vals(kept, tri, 3);
-					g_array_append_val(kept_paint, paint);
-				}
-				g_array_unref(self->collision);
-				self->collision = kept;
-				if (self->paints != NULL) {
-					g_array_unref(self->paints);
-				}
-				self->paints = kept_paint;
-				}
-			}
 			mover->open = TRUE;
 			mover->riding = FALSE;
 			rebuild_mesh_from_collision(self);
@@ -9778,6 +9853,34 @@ note_bound_skin(LfxLevel *self, const gchar *name)
 	g_ptr_array_add(self->bound_skins, g_strdup(name != NULL ? name : ""));
 }
 
+/* A surface can span several smaller dry compartments. Match its
+ * containing liquid room directly; the swimmer's point query selects
+ * the smallest compartment and would split one sheet into patches. */
+static gboolean
+water_surface(LfxLevel *self, guint triangle, const gfloat *a, const gfloat *b, const gfloat *c)
+{
+	const gchar *name = NULL;
+	gfloat x, z;
+	guint i;
+
+	if (fabsf(a[1] - b[1]) > 0.001f || fabsf(a[1] - c[1]) > 0.001f ||
+		!lfx_level_face_texture(self, triangle, &name, NULL, NULL, NULL, NULL, NULL, NULL) ||
+		!name || g_ascii_strcasecmp(name, "USERBMAP")) {
+		return FALSE;
+	}
+	x = (a[0] + b[0] + c[0]) / 3;
+	z = (a[2] + b[2] + c[2]) / 3;
+	for (i = 0; i < self->rooms->len; i++) {
+		const LfxRoom *room = &g_array_index(self->rooms, LfxRoom, i);
+
+		if (fabsf(room->surface - a[1]) < 0.02f && x >= room->low[0] && x <= room->high[0] &&
+			z >= room->low[2] && z <= room->high[2]) {
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 void
 lfx_level_draw_nearby(
 	LfxLevel *self,
@@ -9791,6 +9894,7 @@ lfx_level_draw_nearby(
 	gsize n_verts;
 	gfloat radius2;
 	gsize i;
+	g_autoptr(GArray) water = NULL;
 
 	g_return_if_fail(LFX_IS_LEVEL(self));
 	self->fog_eye_x = x;
@@ -9857,6 +9961,20 @@ lfx_level_draw_nearby(
 		if (draw_textured_face(self, (guint)(i / 3), &va, &vb, &vc)) {
 			continue;
 		}
+		/* A liquid boundary uses a generated bitmap. Defer its tint
+		 * until the opaque world and actors behind it have drawn. */
+		if (self->has_water && water_surface(self, i / 3, a, b, c)) {
+			/* The submerged camera receives one full-view tint.
+			 * Avoid blending overlapping room ceilings a second time. */
+			if (y <= a[1]) {
+				continue;
+			}
+			if (!water) {
+				water = g_array_new(FALSE, FALSE, sizeof(gsize));
+			}
+			g_array_append_val(water, i);
+			continue;
+		}
 		abx = b[0] - a[0];
 		aby = b[1] - a[1];
 		abz = b[2] - a[2];
@@ -9873,6 +9991,19 @@ lfx_level_draw_nearby(
 		grl_draw_triangle_3d(&va, &vb, &vc, color);
 	}
 	draw_placed(self, x, y, z, radius);
+	if (water) {
+		g_autoptr(GrlColor) tint = grl_color_new(48, 116, 138, 88);
+
+		rlSetTexture(grl_rlgl_get_texture_id_default());
+		for (i = 0; i < water->len; i++) {
+			const gfloat *p = positions + g_array_index(water, gsize, i) * 3;
+			GrlVector3 a = { p[0], p[1], p[2] };
+			GrlVector3 b = { p[3], p[4], p[5] };
+			GrlVector3 c = { p[6], p[7], p[8] };
+
+			grl_draw_triangle_3d(&a, &b, &c, tint);
+		}
+	}
 }
 
 /*

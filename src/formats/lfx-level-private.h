@@ -29,6 +29,8 @@ void lfx_level_draw_charge(LfxLevel *self, const gfloat *pos, const gfloat *eye)
 
 GVariant *lfx_level_checkpoint(LfxLevel *self);
 gchar *lfx_level_save_encounter(LfxLevel *self);
+void lfx_level_save_platforms(LfxLevel *self, GString *lines);
+gboolean lfx_level_load_platforms(LfxLevel *self, const gchar *blob, GError **error);
 gboolean lfx_level_load_encounter(LfxLevel *self, const gchar *blob, GError **error);
 gboolean lfx_level_starts_unarmed(LfxLevel *self);
 gboolean lfx_level_actor_is_threat(LfxLevel *self, guint index);
