@@ -10,6 +10,7 @@ typedef struct {
 const LfxPickup *lfx_level_pickup(LfxLevel *self, const gchar *kind);
 void lfx_level_ammo_limits(LfxLevel *self, const gchar *weapon, gint *clip, gint *reserve);
 gfloat lfx_level_weapon_damage(LfxLevel *self, const gchar *weapon);
+gboolean lfx_level_hit_ceiling(LfxLevel *self, guint triangle);
 
 gfloat lfx_level_draw_yaw(LfxLevel *self, guint index);
 gboolean lfx_level_step_combat(LfxLevel *self, gfloat px, gfloat py, gfloat pz,

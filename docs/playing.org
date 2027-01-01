@@ -82,7 +82,7 @@ The separate =/campaign/stored-exits-chain= test places the player near stored e
 
 * Finishing the campaign
 
-Walk to the final console and press E or F. The linked event ends play and displays a completion message. Enter returns to the menu after New Game. Esc closes a direct level launch. The original final puzzle and credit sequence are not implemented.
+In the final collision-only room, the warhead control display shows the distance and direction to the console. Turn until it says to move forward, walk into range and press E or F. The linked event ends play and displays a completion message. Enter returns to the menu after New Game. Esc closes a direct level launch. The original final puzzle and credit sequence are not implemented.
 
 * Running the checks
 

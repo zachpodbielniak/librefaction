@@ -173,6 +173,7 @@ struct _LfxLevel {
 	GArray           *climbs;
 	GArray           *rooms;
 	gboolean          has_water;
+	guint            *solid_faces;
 	gchar            *name;
 	gchar            *file_name;
 	gboolean          from_install;
@@ -344,6 +345,7 @@ typedef struct {
 	gboolean riding;
 	gboolean is_door;
 	GArray *local;
+	GArray *materials;
 } LfxMover;
 
 typedef struct {
@@ -577,6 +579,7 @@ lfx_level_finalize(GObject *object)
 			LfxMover *mover;
 
 			mover = &g_array_index(self->movers, LfxMover, i);
+			g_clear_pointer(&mover->materials, g_array_unref);
 			if (mover->local != NULL) {
 				g_array_unref(mover->local);
 			}
@@ -600,6 +603,7 @@ lfx_level_finalize(GObject *object)
 		}
 		g_array_unref(self->lightmaps);
 	}
+	g_free(self->solid_faces);
 	if (self->lamps != NULL) {
 		g_array_unref(self->lamps);
 	}
@@ -1994,15 +1998,18 @@ add_triangle(
 
 static void inject_closed_movers(LfxLevel *level);
 static void rebuild_mesh_from_collision(LfxLevel *self);
-static void append_mover_paint(GArray *paints, guint owner);
+static void append_mover_paint(GArray *paints, guint owner, LfxMover *mover, guint vertex);
 static LfxFacePaint paint_at(LfxLevel *level, guint tri_index);
 
 static gboolean
 read_mover_local(
 	Reader  *reader,
 	GArray  *local,
+	GArray  *materials,
+	GPtrArray *textures,
 	gsize    limit
 ){
+	guint base = textures->len;
 	gchar *geom_name;
 	gint32 mod_old;
 	gint32 n_tex;
@@ -2042,7 +2049,7 @@ read_mover_local(
 		if (!read_vstr(reader, &tex)) {
 			goto out;
 		}
-		g_free(tex);
+		g_ptr_array_add(textures, tex);
 	}
 	if (!read_i32(reader, &unknown) || unknown < 0 || unknown > 100000) {
 		goto out;
@@ -2097,6 +2104,7 @@ read_mover_local(
 		gint32 portal_plus;
 		gint32 n_face_verts;
 		gint32 indices[64];
+		gfloat uv[64][2];
 		gint k;
 
 		if (!skip(reader, 16) ||
@@ -2117,7 +2125,8 @@ read_mover_local(
 				goto out;
 			}
 			indices[k] = index;
-			if (!skip(reader, 8) || (surface != -1 && !skip(reader, 8))) {
+			if (!read_f32(reader, &uv[k][0]) || !read_f32(reader, &uv[k][1]) ||
+				(surface != -1 && !skip(reader, 8))) {
 				goto out;
 			}
 		}
@@ -2125,6 +2134,15 @@ read_mover_local(
 			continue;
 		}
 		for (k = 1; k < n_face_verts - 1; k++) {
+			LfxFacePaint paint = { 0 };
+
+			/* Brush indices are local to this embedded texture table.
+			 * Keep the UV fan aligned even for faces omitted at rest. */
+			paint.tex = texture < n_tex ? (gint)base + texture : -1;
+			paint.lm = -1;
+			memcpy(paint.uv, uv[0], sizeof(uv[0]));
+			memcpy(paint.uv + 2, uv[k], 2 * sizeof(uv[0]));
+			g_array_append_val(materials, paint);
 			g_array_append_val(local, verts[indices[0]]);
 			g_array_append_val(local, verts[indices[k]]);
 			g_array_append_val(local, verts[indices[k + 1]]);
@@ -2197,13 +2215,16 @@ parse_movers(
 			}
 		}
 		mover.local = g_array_new(FALSE, FALSE, sizeof(LfxVec3));
-		if (!read_mover_local(reader, mover.local, section_end)) {
+		mover.materials = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
+		if (!read_mover_local(reader, mover.local, mover.materials, level->textures, section_end)) {
+			g_array_unref(mover.materials);
 			g_array_unref(mover.local);
 			g_set_error(reader->error, LFX_ERROR, LFX_ERROR_INVALID_DATA, "mover geometry did not parse");
 			return FALSE;
 		}
 		/* flags, life, state */
 		if (!skip(reader, 12)) {
+			g_array_unref(mover.materials);
 			g_array_unref(mover.local);
 			return FALSE;
 		}
@@ -2582,13 +2603,10 @@ paint_at(LfxLevel *level, guint tri_index)
 }
 
 static void
-append_mover_paint(GArray *paints, guint owner)
+append_mover_paint(GArray *paints, guint owner, LfxMover *mover, guint vertex)
 {
-	LfxFacePaint paint;
+	LfxFacePaint paint = g_array_index(mover->materials, LfxFacePaint, vertex / 3);
 
-	memset(&paint, 0, sizeof(paint));
-	paint.tex = -1;
-	paint.lm = -1;
 	paint.mover = owner;
 	g_array_append_val(paints, paint);
 }
@@ -2599,6 +2617,7 @@ parse_static(
 	Reader   *reader,
 	gsize     section_end
 ){
+	guint base = level->textures->len;
 	gchar *geom_name;
 	gint32 mod_old;
 	gint32 n_tex;
@@ -2753,7 +2772,7 @@ parse_static(
 			if (texture >= 0 && texture < n_tex) {
 				const gchar *name;
 
-				name = lfx_level_get_texture_name(level, texture);
+				name = lfx_level_get_texture_name(level, base + texture);
 				if (name != NULL && g_ascii_strncasecmp(name, "gls_", 4) == 0) {
 					pane = (guint)i + 1;
 				}
@@ -2781,7 +2800,7 @@ parse_static(
 					lmuv[3] = face_lm[k * 2 + 1];
 					lmuv[4] = face_lm[(k + 1) * 2];
 					lmuv[5] = face_lm[(k + 1) * 2 + 1];
-					tex = (texture >= 0 && texture < n_tex) ? (gint)texture : -1;
+					tex = (texture >= 0 && texture < n_tex) ? (gint)base + texture : -1;
 					add_triangle(level, &tri[0], &tri[1], &tri[2], tex, uv,
 						surface, surface == -1 ? NULL : lmuv, pane);
 				}
@@ -6745,7 +6764,7 @@ inject_closed_movers(LfxLevel *level)
 			if (level->paints == NULL) {
 				level->paints = g_array_new(FALSE, FALSE, sizeof(LfxFacePaint));
 			}
-			append_mover_paint(level->paints, i + 1);
+			append_mover_paint(level->paints, i + 1, mover, k);
 			added = TRUE;
 		}
 	}
@@ -6880,7 +6899,7 @@ slide_part(LfxLevel *self, LfxMover *mover)
 			);
 		}
 		g_array_append_vals(kept, tri, 3);
-		append_mover_paint(self->paints, owner);
+		append_mover_paint(self->paints, owner, mover, k);
 	}
 	g_array_unref(self->collision);
 	self->collision = kept;
@@ -6963,7 +6982,11 @@ cut_door_walls(
 		 * to a wall that crosses the doorway.  A face whose
 		 * centre is outside the volume stays.
 		 */
-		if (!triangle_is_floor(tri) && dx * dx + dy * dy + dz * dz <= r2) {
+		/* A switch can cover an entire bend in a ventilation duct.
+		 * Its casing is structural, even inside the activation sphere. */
+		if (!triangle_is_floor(tri) && dx * dx + dy * dy + dz * dz <= r2 &&
+			!(paint.tex >= 0 && g_strcmp0(self->file_name, "L8S1.rfl") == 0 && g_ascii_strncasecmp(
+				lfx_level_get_texture_name(self, paint.tex), "mtl_airduct", 11) == 0)) {
 			gfloat abx;
 			gfloat aby;
 			gfloat abz;
@@ -7108,7 +7131,7 @@ nudge_mover(
 				mover_world_vert(mover, src->x, src->y, src->z, 0.0f, 0.0f, 0.0f, &tri[v]);
 			}
 			g_array_append_vals(kept, tri, 3);
-			append_mover_paint(kept_paint, owner);
+			append_mover_paint(kept_paint, owner, mover, k);
 		}
 	}
 	g_array_unref(self->collision);
@@ -9531,6 +9554,12 @@ draw_textured_face(
 	if (name == NULL || name[0] == '\0' || g_ascii_strcasecmp(name, "USERBMAP") == 0) {
 		return FALSE;
 	}
+	/* Collision skins still support the capsule. Do not write colour
+	 * or depth over the visible steps, grates and lights behind them. */
+	if (!g_ascii_strncasecmp(name, "mtl_invisible", 13) ||
+		!g_ascii_strncasecmp(name, "sld_invisible", 13)) {
+		return TRUE;
+	}
 	tex_id = gpu_for_name(self, name);
 	if (tex_id == 0) {
 		return FALSE;
@@ -9784,6 +9813,8 @@ lfx_level_draw_nearby(
 		nz = abx * acy - aby * acx;
 		shade_face(nx, ny, nz, &red, &green, &blue);
 		color = grl_color_new(red, green, blue, 255);
+		/* Untextured faces must not sample the preceding material. */
+		rlSetTexture(grl_rlgl_get_texture_id_default());
 		grl_draw_triangle_3d(&va, &vb, &vc, color);
 	}
 	draw_placed(self, x, y, z, radius);
@@ -11213,6 +11244,17 @@ draw_placed(
 			}
 			if (bytes != NULL) {
 				{
+					gfloat axes[9];
+
+					memcpy(axes, clutter->axes, sizeof(axes));
+					/* The tram's two-sided destination board presents
+					 * its rear face to passengers. Mirror local right
+					 * without changing other props or the HUD. */
+					if (clutter->mesh_name && g_ascii_strncasecmp(clutter->mesh_name, "TramLights01_", 13) == 0) {
+						axes[6] = -axes[6];
+						axes[7] = -axes[7];
+						axes[8] = -axes[8];
+					}
 					draw_v3m_at(
 						self,
 						NULL,
@@ -11225,7 +11267,7 @@ draw_placed(
 						clutter->skin,
 						0.0f,
 						0.0f,
-						clutter->axes,
+						axes,
 						eye_x,
 						eye_y,
 						eye_z
@@ -11603,9 +11645,12 @@ ensure_collision(
 	faces = self->collision;
 	tags = g_new(guint32, faces->len / 3);
 	if (self->has_water) {
+		g_free(self->solid_faces);
+		self->solid_faces = g_new(guint, faces->len / 3);
 		solid = g_array_sized_new(FALSE, FALSE, sizeof(LfxVec3), faces->len);
 		for (i = 0; i + 2 < faces->len; i += 3) {
 			if (!liquid_face(self, i)) {
+				self->solid_faces[solid->len / 3] = i / 3;
 				tags[solid->len / 3] = paint_at(self, i / 3).pane;
 				g_array_append_vals(solid, &g_array_index(faces, LfxVec3, i), 3);
 			}
@@ -11623,6 +11668,28 @@ ensure_collision(
 		return FALSE;
 	}
 	return TRUE;
+}
+
+/* Collision excludes liquid faces. Resolve the original triangle
+ * before inspecting material and winding, which a two-sided ray loses. */
+gboolean
+lfx_level_hit_ceiling(LfxLevel *self, guint triangle)
+{
+	guint index = self->solid_faces ? self->solid_faces[triangle] : triangle;
+	LfxFacePaint paint = paint_at(self, index);
+	const gchar *name;
+	LfxVec3 *v;
+
+	if (paint.mover || paint.tex < 0) {
+		return FALSE;
+	}
+	name = lfx_level_get_texture_name(self, paint.tex);
+	if (!name || (!strstr(name, "ceil") && !strstr(name, "airduct") && !strstr(name, "ventshaft"))) {
+		return FALSE;
+	}
+	v = &g_array_index(self->collision, LfxVec3, index * 3);
+	return (v[1].z - v[0].z) * (v[2].x - v[0].x) <
+		(v[1].x - v[0].x) * (v[2].z - v[0].z);
 }
 
 static void

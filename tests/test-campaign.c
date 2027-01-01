@@ -11,6 +11,7 @@
 
 #include "librefaction.h"
 #include "formats/lfx-level-private.h"
+#include "play/lfx-window-private.h"
 
 #include <math.h>
 #include <string.h>
@@ -942,7 +943,7 @@ aim_at_enemy(LfxSession *session)
 	}
 	level = lfx_session_get_level(session);
 	lfx_session_get_feet(session, &x, &y, &z);
-	y += 1.6f;
+	y = lfx_session_eye_y(session);
 	for (i = 0; i < lfx_level_get_n_hostiles(level); i++) {
 		gfloat hx;
 		gfloat hy;
@@ -951,6 +952,12 @@ aim_at_enemy(LfxSession *session)
 		guint hit;
 
 		if (lfx_level_hostile_life(level, i) <= 0.0f) {
+			continue;
+		}
+		/* Bypass the heavy target above the gallery. Spending
+		 * the rifle reserves here leaves the split gate impassable. */
+		if (g_str_equal(lfx_level_get_file_name(level), "L3S3.rfl") &&
+			lfx_level_hostile_life(level, i) >= 700.0f) {
 			continue;
 		}
 		/* Do not provoke neutral actors while following the route. */
@@ -1099,6 +1106,7 @@ walk_to_exit(
 	gboolean lake;
 	gboolean pool;
 	gboolean catwalk;
+	gboolean ward;
 	gboolean exhausted = FALSE;
 	gboolean top_up = FALSE;
 	const gfloat (*dive)[3] = NULL;
@@ -1109,6 +1117,7 @@ walk_to_exit(
 		return;
 	}
 	catwalk = g_str_equal(from, "L12S2.rfl");
+	ward = g_str_equal(from, "L8S1.rfl");
 	top_up = catwalk && lfx_session_get_ammo(lfx_shell_session(lfx_session_get_shell(menu))) >= 15;
 	pool = g_str_equal(from, "L10S2.rfl");
 	lake = g_str_equal(from, "L9S2.rfl");
@@ -1436,7 +1445,7 @@ walk_to_exit(
 			continue;
 		}
 		while (corner < count && hypotf(route[corner][0] - x, route[corner][1] - z)
-			< (catwalk && z < 73.0f && y < -6.0f ? 0.16f : route == shaft && corner >= 6 ? 0.30f : 1.1f)) {
+			< (ward && corner < 6 ? 0.25f : catwalk && z < 73.0f && y < -6.0f ? 0.16f : route == shaft && corner >= 6 ? 0.30f : 1.1f)) {
 			/* Reaching the ladder in XZ is not reaching its landing. */
 			if (route == shaft && corner == 6 && y < 35.4f) {
 				break;
@@ -1518,11 +1527,33 @@ walk_to_exit(
 			last_x = x;
 			last_z = z;
 		} else if (!fire && route != NULL && frames % 120 == 119 && hypotf(x - last_x, z - last_z) < 2.0f) {
+			/* Clear the overhead panel from inside the return duct. */
+			if (catwalk && corner == 43 && lfx_session_eye_y(session) < y) {
+				lfx_session_set_look(session, yaw, 1.2f);
+			}
 			g_assert_true(player_frame(menu, LFX_MOVE_NONE, FALSE, FALSE, TRUE, FALSE) == session);
 			continue;
 		}
 		move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
-		if (g_str_equal(from, "L20S2.rfl") && x < 380.0f) {
+		if (g_str_equal(from, "L3S3.rfl") && corner == 4 && y > 26) {
+			/* Break the glass walkway and drop into the conveyor hall. */
+			lfx_session_set_look(session, yaw, -1.55f);
+			g_assert_true(player_frame(menu, LFX_MOVE_NONE, FALSE, FALSE,
+				frames % 30 == 0 && y > 38, FALSE) == session);
+			continue;
+		} else if (g_str_equal(from, "L19S3.rfl") && corner >= 5 && corner <= 7) {
+			/* Take off at the last grating, independent of reload timing. */
+			if (x > 46.5f) {
+				move |= LFX_MOVE_JUMP;
+			}
+		} else if (g_str_equal(from, "L12S1.rfl") && x > 74 && z > 160) {
+			move = LFX_MOVE_FORWARD;
+		} else if (ward && corner == 6 && y > -5.9f && z > 79.4f) {
+			/* Finish dropping through the hatch before walking sideways. */
+			move = LFX_MOVE_NONE;
+		} else if (ward) {
+			move = LFX_MOVE_FORWARD;
+		} else if (g_str_equal(from, "L20S2.rfl") && x < 380.0f) {
 			/* Stay low beneath the ductwork. */
 			move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
 		} else if (g_str_equal(from, "L3S4.rfl") && x > 8 && z < -22 && x < 27) {
@@ -1551,9 +1582,9 @@ walk_to_exit(
 		} else if ((g_str_equal(from, "L13S1.rfl") && z > -3 && z < 12) ||
 			(g_str_equal(from, "L15S1.rfl") && x < 205 && x > 190)) {
 			move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
-		} else if (g_str_equal(from, "L10S4.rfl") && corner >= 21 && corner <= 24) {
-			/* Walk over the rifle cache instead of jumping over the packs. */
-			move = LFX_MOVE_FORWARD;
+		} else if (g_str_equal(from, "L10S4.rfl") && corner >= 21) {
+			/* Drop below the ice shelf before turning into the tunnel. */
+			move = corner == 25 && y > -111 ? LFX_MOVE_NONE : LFX_MOVE_FORWARD;
 		} else if (g_str_equal(from, "L10S4.rfl") && x > 450.0f && y < -41.65f) {
 			move |= LFX_MOVE_JUMP;
 		} else if (g_str_equal(from, "L8S4.rfl") && z < 134 && z > 115) {
@@ -1959,6 +1990,61 @@ test_l7s1_walked_exit(void)
 	(void)ey;
 }
 
+/* Reproduce the two above-ceiling saves from the visual campaign.
+ * The weapon ray must start in the same enclosed space as the camera. */
+static void
+test_campaign_camera(void)
+{
+	static const struct {
+		const gchar *map;
+		gfloat x, y, z, yaw, floor, roof;
+	} cases[] = {
+		{ "L3S2.rfl", -8.3616f, 33.6395f, -48.9866f, 1.581f, 30.63f, 33.63f },
+		{ "L8S1.rfl", 5.7084f, 3.36f, 61.6096f, -0.049f, 0.875f, 2.375f }
+	};
+	g_autoptr(LfxInstall) install = open_install();
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(LfxLevel) level = lfx_level_load_named_file(install, cases[i].map, NULL);
+		g_autoptr(LfxSession) session = lfx_session_new(level);
+		gfloat eye, distance;
+
+		if (i == 1) {
+			/* Trigger 1 used to delete both walls at the bend. */
+			lfx_level_open_door(level, 1);
+			g_assert_true(lfx_level_door_is_open(level, 1));
+		}
+		g_assert_true(lfx_session_prepare(session, NULL));
+		lfx_session_set_feet(session, cases[i].x, cases[i].y, cases[i].z);
+		lfx_session_set_look(session, cases[i].yaw, 0);
+		eye = lfx_session_eye_y(session);
+		g_assert_cmpfloat(eye, >, cases[i].floor + 0.5f);
+		g_assert_cmpfloat(eye, <, cases[i].roof - 0.1f);
+		g_assert_true(lfx_session_hitscan(session, &distance));
+		g_assert_cmpfloat(distance, <, 4.0f);
+	}
+}
+
+/* Sample the moving tram ceiling. A fallback colour has neither a
+ * material name nor a UV area, even if the geometry is still solid. */
+static void
+test_tram_material(void)
+{
+	g_autoptr(LfxInstall) install = open_install();
+	g_autoptr(LfxLevel) level = lfx_level_load_named_file(install, "L14S3.rfl", NULL);
+	const gfloat start[] = { -536.83f, -1.7f, -166.02f };
+	const gfloat up[] = { 0, 1, 0 };
+	LrgCollisionHit hit;
+	const gchar *name = NULL;
+	gfloat a, b, c, d, e, f;
+
+	g_assert_true(lrg_collision_mesh_raycast(lfx_level_collision(level, NULL), start, up, 2, &hit));
+	g_assert_true(lfx_level_face_texture(level, hit.triangle, &name, &a, &b, &c, &d, &e, &f));
+	g_assert_nonnull(name);
+	g_assert_cmpfloat(fabsf((c-a)*(f-b) - (e-a)*(d-b)), >, 0.0001f);
+}
+
 static void
 test_training_maps(void)
 {
@@ -2013,6 +2099,8 @@ main(
 	}
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/campaign/every-level", test_every_campaign_level);
+	g_test_add_func("/campaign/camera-clearance", test_campaign_camera);
+	g_test_add_func("/campaign/tram-material", test_tram_material);
 	g_test_add_func("/campaign/exit-advances", test_exit_advances);
 	g_test_add_func("/campaign/retry-entry", test_retry_entry);
 	g_test_add_func("/campaign/stored-exits-chain", test_stored_exits_chain);
@@ -2631,7 +2719,8 @@ test_campaign_reached(void)
 		g_autoptr(GPtrArray) names = lfx_campaign_level_names(install);
 
 		static const gfloat passage[][2] = {
-			{ -2, 8 }, { -4, 14 }, { 14, 14 }, { 15, 28 }, { 0, 28 }, { 0, 43 }
+			{ -2, 8 }, { -4, 14 }, { 14, 14 }, { 15, 28 }, { 0, 28 },
+			{ 0, 46 }, { 12, 46 }, { 12, 51.5 }, { 3.75, 51.5 }, { 3.75, 56 }, { -3.25, 56 }
 		};
 
 		/* Circle the pit and take the ramp up to the far doorway. */
@@ -2649,8 +2738,8 @@ test_campaign_reached(void)
 
 		/* Cross the upper gallery before descending to the exit. */
 		static const gfloat gallery[][2] = {
-			{ 50, -92 }, { 60, -92 }, { 60, -84 }, { 70, -84 }, { 67, -100 },
-			{ 67, -111 }
+			{ 50, -92 }, { 60, -92 }, { 60, -77 }, { 75, -77 },
+			{ 75, -98 }, { 69, -98 }, { 69, -111 }
 		};
 
 		/* Follow the connecting hall and turn toward the last gate. */
@@ -2743,7 +2832,7 @@ test_campaign_reached(void)
 		static const gfloat hangar[][2] = {
 			{ -27, -36 }, { -17, -36 }, { -10, -34 }, { -10, -21 }, { -3, -21 },
 			{ -1, -10 }, { -1, 0 }, { -4, 1 }, { -4, 14 }, { 2, 18 },
-			{ 13, 18 }, { 18, 15 }, { 43, 15 }, { 58, 15 }
+			{ 10, 15 }, { 15, 14.5 }, { 18, 14.5 }, { 43, 15 }, { 58, 15 }
 		};
 
 		/* Descend through the central opening to the lower passage. */
@@ -2754,7 +2843,9 @@ test_campaign_reached(void)
 
 		/* Follow the two perpendicular ward corridors. */
 		static const gfloat ward[][2] = {
-			{ 5, 76 }, { 22, 76 }, { 22, 138 }, { 28, 138 }
+			{ 5.87, 60.8 }, { 6.7, 62 }, { 13.1, 62 }, { 14.15, 63.4 },
+			{ 14.15, 78.6 }, { 12.1, 80 }, { 14.5, 80 }, { 14.5, 76 },
+			{ 22, 76 }, { 22, 138 }, { 28, 138 }
 		};
 
 		/* Stay on the outside of the central rooms. */
@@ -2815,7 +2906,9 @@ test_campaign_reached(void)
 			{ 447, 166 }, { 439, 153 }, { 429, 157 }, { 419, 168 }, { 414, 183 },
 			{ 410, 192 }, { 397, 197 }, { 380, 203 }, { 374, 205 }, { 372, 211 },
 			{ 373, 217 }, { 377, 222 }, { 384, 225 }, { 392, 231 }, { 402, 233 },
-			{ 409, 231 }, { 408, 222 }, { 402.7, 220.6 }, { 400.5, 221.8 }, { 397, 219 }, { 396, 230 }, { 403, 233 },
+			{ 409, 231 }, { 408, 222 }, { 408, 219 }, { 418, 215 }, { 437, 217 },
+			{ 429, 216 }, { 420, 210 }, { 412, 200 }, { 405, 194 }, { 396, 195 }, { 393, 205 },
+			{ 396, 220 }, { 396, 233 }, { 403, 233 },
 			{ 404, 242 }, { 415, 244 }
 		};
 
@@ -2851,7 +2944,7 @@ test_campaign_reached(void)
 			{ 27, -28 }, { 31, -12 }, { 23, 6 }, { -7, 23 }, { -37, 34 },
 			{ -71, 45 }, { -89, 60 }, { -89, 78 }, { -77, 92 }, { -47, 107 },
 			{ 14, 130 }, { 37, 148 }, { 55, 171 }, { 66, 171 }, { 70, 168 }, { 75, 168 },
-			{ 78, 172 }, { 82, 168 }, { 88, 168 }, { 96, 167 }
+			{ 78, 170 }, { 82, 168 }, { 88, 168 }, { 96, 167 }
 		};
 
 		/* Jump the broken catwalk and climb to the upper return tunnel. */
@@ -3024,7 +3117,7 @@ test_campaign_reached(void)
 		/* Follow the high bridge route in L19S3. */
 		static const gfloat high_bridge[][2] = {
 			{ 20, 71 }, { 28, 72 }, { 29, 74 }, { 29, 94 }, { 35, 93 },
-			{ 43, 93 }, { 46, 93 }, { 50, 92 }, { 52, 94 }, { 52, 98 },
+			{ 43, 93 }, { 46, 93 }, { 50, 93.5 }, { 52, 94 }, { 52, 98 },
 			{ 52, 104 }, { 52, 110 }, { 52, 116 }, { 52, 122 }, { 52, 128 },
 			{ 53, 134 }, { 54, 140 }, { 53, 146 }, { 52, 147 }, { 52, 151 },
 			{ 56, 155 }, { 60, 160 }
@@ -3046,7 +3139,8 @@ test_campaign_reached(void)
 			{ 135, -102 }, { 137, -104 }, { 141, -108 }, { 144, -113 }, { 146, -116 },
 			{ 146, -122 }, { 145, -128 }, { 144, -131 }, { 146, -134 }, { 146, -140 },
 			{ 145, -146 }, { 141, -150 }, { 137, -154 }, { 133, -158 }, { 128, -162 },
-			{ 122, -163 }, { 116, -161 }, { 113, -160 }, { 110, -163 }, { 104, -163 },
+			/* Collect the two belts and suit repair beside the bend. */
+			{ 122, -163 }, { 121.6, -158.6 }, { 116, -161 }, { 113, -160 }, { 110, -163 }, { 104, -163 },
 			{ 98, -161 }, { 95, -160 }, { 86, -161 }, { 86, -166 }, { 86, -172 },
 			{ 90, -178 }, { 90, -184 }, { 89, -190 }, { 88, -193 }, { 90, -197 },
 			{ 92, -199 }, { 96, -203 }, { 102, -206 }, { 106, -206 }, { 112, -205 },

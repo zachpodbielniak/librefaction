@@ -1336,6 +1336,96 @@ overlay_changed(LfxOverlay *overlay, LfxSession *self)
 
 #include "lfx-pause.inc"
 
+/* A short duct can put the standing eye through its roof. Older saves
+ * can even rest on the back of that roof. Collision normals face the
+ * ray, so use the stored winding to distinguish an underside from a
+ * walkable floor. Require a second surface below before looking down
+ * into the passage. Never change the saved position or move a vehicle. */
+gfloat
+lfx_session_eye_y(LfxSession *self)
+{
+	gfloat base = self->feet[1];
+	gfloat origin[3] = { self->feet[0], base + 0.1f, self->feet[2] };
+	const gfloat down[3] = { 0, -1, 0 };
+	LrgCollisionMesh *mesh;
+	LrgCollisionHit hit;
+	gfloat roof;
+
+	if (!self->level || self->in_vehicle) {
+		return base + EYE_HEIGHT;
+	}
+	mesh = lfx_level_collision(self->level, NULL);
+	if (mesh && lrg_collision_mesh_raycast(mesh, origin, down, 1.6f, &hit)) {
+		if (fabsf(hit.normal[1]) > 0.85f && lfx_level_hit_ceiling(self->level, hit.triangle)) {
+			gfloat floor_y;
+
+			roof = hit.position[1];
+			if (lfx_level_raycast(self->level, origin[0], roof - 0.05f, origin[2],
+				0, -1, 0, 4, NULL, &floor_y, NULL, NULL) && roof - floor_y > 0.8f &&
+				base - floor_y <= 3.25f) {
+				return MIN(floor_y + EYE_HEIGHT, roof - 0.35f);
+			}
+		}
+	}
+	if (mesh) {
+		const gfloat up[3] = { 0, 1, 0 };
+
+		if (lrg_collision_mesh_raycast(mesh, origin, up, EYE_HEIGHT + 0.1f, &hit) &&
+			lfx_level_hit_ceiling(self->level, hit.triangle)) {
+			return CLAMP(hit.position[1] - 0.2f, base + 0.35f, base + EYE_HEIGHT);
+		}
+	}
+	return base + EYE_HEIGHT;
+}
+
+/* The final interaction runs inside a collision-only room. Present a
+ * terminal with the actual trigger distance, keeping movement and use
+ * under player control. */
+static gboolean
+draw_terminal(LfxSession *self)
+{
+	g_autoptr(GrlColor) panel = NULL;
+	g_autoptr(GrlColor) accent = NULL;
+	g_autoptr(GrlColor) text = NULL;
+	g_autofree gchar *status = NULL;
+	gfloat x, z, distance, angle;
+	gint left, top, width;
+	gboolean ready;
+
+	if (!self->level || g_strcmp0(lfx_level_get_file_name(self->level), "L20S3.rfl") ||
+		!lfx_level_get_n_triggers(self->level) || !lfx_level_get_n_events(self->level) ||
+		g_strcmp0(lfx_level_event_kind(self->level, 0), "Defuse_Nuke")) {
+		return FALSE;
+	}
+	lfx_level_trigger_position(self->level, 0, &x, NULL, &z, NULL);
+	x -= self->feet[0];
+	z -= self->feet[2];
+	distance = hypotf(x, z);
+	angle = remainderf(atan2f(x, z) - self->yaw, 2 * G_PI);
+	ready = lfx_level_trigger_at(self->level, self->feet[0], self->feet[1] + 0.9f,
+		self->feet[2], FALSE, NULL);
+	status = g_strdup_printf("Console distance: %.1f m", distance);
+	width = MIN(460, self->ran_width - 24);
+	left = (self->ran_width - width) / 2;
+	top = MAX(4, self->ran_height / 2 - 92);
+	panel = grl_color_new(29, 37, 40, 255);
+	accent = ready ? grl_color_new(112, 223, 154, 255) : grl_color_new(248, 170, 72, 255);
+	text = grl_color_new(230, 234, 226, 255);
+	grl_rlgl_disable_depth_test();
+	grl_draw_rectangle(left, top, width, 184, panel);
+	grl_draw_rectangle(left, top, width, 4, accent);
+	grl_draw_text("WARHEAD CONTROL", left + 16, top + 22, 24, accent);
+	grl_draw_text(status, left + 16, top + 68, 18, text);
+	grl_draw_text(ready ? "Press E to disarm" : fabsf(angle) < 0.16f ?
+		"Move forward" : angle > 0 ? "Turn right" : "Turn left", left + 16, top + 116, 22, text);
+	if (self->paused) {
+		draw_pause(self);
+	}
+	rlDrawRenderBatchActive();
+	grl_rlgl_enable_depth_test();
+	return TRUE;
+}
+
 static void
 draw_view(
 	LfxOverlay   *cache,
@@ -1367,6 +1457,10 @@ draw_view(
 		grl_draw_text("librefaction", x, y + 46, 20, hud);
 		grl_draw_text(self->menu_play ? "Press Enter for the menu" : "Press Esc to exit",
 			x, y + 100, 18, hud);
+		rlDrawRenderBatchActive();
+		return;
+	}
+	if (draw_terminal(self)) {
 		return;
 	}
 	grl_camera3d_begin(camera);
@@ -1382,7 +1476,7 @@ draw_view(
 		lfx_level_draw_nearby(
 			self->level,
 			self->feet[0],
-			self->feet[1] + EYE_HEIGHT,
+			lfx_session_eye_y(self),
 			self->feet[2],
 			80.0f
 		);
@@ -1427,7 +1521,7 @@ draw_view(
 				(is_charge(self->weapon_name) && !self->rockets && self->charge_wait <= 0.15f) ? "Remote Charge Detonator" :
 				self->suppressed && !g_ascii_strcasecmp(self->weapon_name, "12mm handgun") ? "Silenced 12mm Handgun" :
 				self->weapon_name, action, seconds,
-				self->feet[0], self->feet[1] + EYE_HEIGHT, self->feet[2], self->yaw, self->pitch);
+				self->feet[0], lfx_session_eye_y(self), self->feet[2], self->yaw, self->pitch);
 			rlDrawRenderBatchActive();
 			glDepthRange(0.0, 1.0);
 		}
@@ -1975,6 +2069,7 @@ catch_ledge(
 	gfloat raised[3];
 	gfloat length;
 	gfloat rise;
+	gfloat height = CAPSULE_HEIGHT;
 
 	length = hypotf(dx, dz);
 	if (length < 1e-5f) {
@@ -1996,18 +2091,30 @@ catch_ledge(
 		return FALSE;
 	}
 	up[1] = rise + 0.05f;
-	if (lrg_collision_mesh_sweep_capsule(mesh, self->feet, CAPSULE_RADIUS, CAPSULE_HEIGHT, up, NULL)) {
+	/* Pull up crouched when the landing is inside a low duct. Keep
+	 * both sweeps and the final overlap check at the same height. */
+	probe[1] = hit.position[1] + 0.05f;
+	{
+		const gfloat vertical[3] = { 0, 1, 0 };
+
+		if (lrg_collision_mesh_raycast(mesh, probe, vertical, CAPSULE_HEIGHT, &hit) &&
+			hit.distance > 1.1f && lfx_level_hit_ceiling(self->level, hit.triangle)) {
+			height = 1.1f;
+		}
+	}
+	if (lrg_collision_mesh_sweep_capsule(mesh, self->feet, CAPSULE_RADIUS, height, up, NULL)) {
 		return FALSE;
 	}
 	memcpy(raised, self->feet, sizeof(raised));
 	raised[1] += up[1];
-	if (lrg_collision_mesh_sweep_capsule(mesh, raised, CAPSULE_RADIUS, CAPSULE_HEIGHT, across, NULL)) {
+	if (lrg_collision_mesh_sweep_capsule(mesh, raised, CAPSULE_RADIUS, height, across, NULL)) {
 		return FALSE;
 	}
 	probe[1] = raised[1];
-	if (lrg_collision_mesh_overlap_capsule(mesh, probe, CAPSULE_RADIUS, CAPSULE_HEIGHT)) {
+	if (lrg_collision_mesh_overlap_capsule(mesh, probe, CAPSULE_RADIUS, height)) {
 		return FALSE;
 	}
+	lrg_character_controller_set_height(self->body, height);
 	memcpy(self->feet, probe, sizeof(self->feet));
 	self->vy = 0.0f;
 	return TRUE;
@@ -2617,7 +2724,7 @@ lfx_session_hitscan(
 	return lfx_level_raycast(
 		self->level,
 		self->feet[0],
-		self->feet[1] + EYE_HEIGHT,
+		lfx_session_eye_y(self),
 		self->feet[2],
 		dir[0],
 		dir[1],
@@ -2815,12 +2922,12 @@ lfx_session_fire(LfxSession *self)
 		lfx_effect_play(self->effects, sound);
 		/* A shot stops at the nearest solid, even with an actor
 		 * directly behind a pane. */
-		lfx_level_raycast(self->level, self->feet[0], self->feet[1] + EYE_HEIGHT,
+		lfx_level_raycast(self->level, self->feet[0], lfx_session_eye_y(self),
 			self->feet[2], dir[0], dir[1], dir[2], range, NULL, NULL, NULL, &range);
 		if (!lfx_level_nearest_hostile(
 			self->level,
 			self->feet[0],
-			self->feet[1] + EYE_HEIGHT,
+			lfx_session_eye_y(self),
 			self->feet[2],
 			dir[0],
 			dir[1],
@@ -2831,7 +2938,7 @@ lfx_session_fire(LfxSession *self)
 			gfloat eye[3];
 
 			memcpy(eye, self->feet, sizeof(eye));
-			eye[1] += EYE_HEIGHT;
+			eye[1] = lfx_session_eye_y(self);
 			if (lfx_level_shatter_window(self->level, eye, dir, range + 0.001f)) {
 				rebind_body(self);
 			}
@@ -2847,7 +2954,7 @@ lfx_session_fire(LfxSession *self)
 
 			lfx_level_hostile_position(self->level, index, &hx, &hy, &hz);
 			horizontal = hypotf(dir[0], dir[2]);
-			if (horizontal > 0.001f && self->feet[1] + EYE_HEIGHT
+			if (horizontal > 0.001f && lfx_session_eye_y(self)
 				+ dir[1] * hypotf(hx - self->feet[0], hz - self->feet[2]) / horizontal
 				>= hy + 1.4f) {
 				damage = 120.0f;
@@ -2939,7 +3046,7 @@ lfx_session_blast(LfxSession *self)
 	}
 	look_vector(self, &dir[0], &dir[1], &dir[2]);
 	hole[0] = self->feet[0] + dir[0] * distance;
-	hole[1] = self->feet[1] + EYE_HEIGHT + dir[1] * distance;
+	hole[1] = lfx_session_eye_y(self) + dir[1] * distance;
 	hole[2] = self->feet[2] + dir[2] * distance;
 	hole[3] = 2.5f;
 	g_array_append_vals(self->holes, hole, 1);
@@ -5687,13 +5794,13 @@ lfx_session_present(
 	grl_camera3d_set_position_xyz(
 		camera,
 		self->feet[0],
-		self->feet[1] + EYE_HEIGHT,
+		lfx_session_eye_y(self),
 		self->feet[2]
 	);
 	grl_camera3d_set_target_xyz(
 		camera,
 		self->feet[0] + look[0],
-		self->feet[1] + EYE_HEIGHT + look[1],
+		lfx_session_eye_y(self) + look[1],
 		self->feet[2] + look[2]
 	);
 	sky = grl_color_new(18, 16, 14, 255);
@@ -6023,13 +6130,13 @@ lfx_window_run(LfxSession *self, gboolean silent, const gchar *control, const gc
 		grl_camera3d_set_position_xyz(
 			camera,
 			play->feet[0],
-			play->feet[1] + EYE_HEIGHT,
+			lfx_session_eye_y(play),
 			play->feet[2]
 		);
 		grl_camera3d_set_target_xyz(
 			camera,
 			play->feet[0] + look[0],
-			play->feet[1] + EYE_HEIGHT + look[1],
+			lfx_session_eye_y(play) + look[1],
 			play->feet[2] + look[2]
 		);
 

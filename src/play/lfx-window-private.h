@@ -4,3 +4,4 @@
 gboolean lfx_window_run(LfxSession *self, gboolean silent, const gchar *control,
 	const gchar *brain, GError **error);
 void lfx_shell_leave_game(LfxShell *self);
+gfloat lfx_session_eye_y(LfxSession *self);

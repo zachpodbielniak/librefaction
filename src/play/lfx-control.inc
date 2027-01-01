@@ -72,10 +72,10 @@ observe_play(LfxSession *play, gint frame, const gchar **scene)
 
 	lfx_session_get_feet(play, &x, &y, &z);
 	look_vector(play, dir, dir + 1, dir + 2);
-	lfx_level_raycast(play->level, x, y + EYE_HEIGHT, z, dir[0], dir[1], dir[2],
+	lfx_level_raycast(play->level, x, lfx_session_eye_y(play), z, dir[0], dir[1], dir[2],
 		60, NULL, NULL, NULL, &distance);
 	door = lfx_level_door_in_front(play->level, x, y + 1.2f, z, dir[0], dir[1], dir[2], &index);
-	target = lfx_level_nearest_hostile(play->level, x, y + EYE_HEIGHT, z,
+	target = lfx_level_nearest_hostile(play->level, x, lfx_session_eye_y(play), z,
 		dir[0], dir[1], dir[2], distance, &index);
 	for (i = 0; i < lfx_level_get_n_triggers(play->level); i++) {
 		open += lfx_level_door_is_open(play->level, i);

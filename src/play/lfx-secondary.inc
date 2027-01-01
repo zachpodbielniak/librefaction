@@ -13,7 +13,7 @@ throw_charge(LfxSession *self)
 	}
 	charge = &self->charges[self->n_charges++];
 	memcpy(charge->pos, self->feet, sizeof(charge->pos));
-	charge->pos[1] += EYE_HEIGHT;
+	charge->pos[1] = lfx_session_eye_y(self);
 	charge->stuck = FALSE;
 	look_vector(self, charge->velocity, charge->velocity + 1, charge->velocity + 2);
 	for (j = 0; j < 3; j++) {

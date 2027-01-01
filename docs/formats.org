@@ -54,6 +54,12 @@ On foot the controller remembers a supported position. If a descent has no geome
 
 * Textures and lightmaps
 
+Moving brushes have independent texture tables. The reader translates each local index into the level table and preserves the polygon UVs on each triangle of the fan. Closed doors omit redundant horizontal faces, so each rebuilt slab uses the original triangle index to recover its material. Untextured faces reset the GPU binding before drawing their fallback colour.
+
+Collision omits permeable liquid faces. The solid triangle index maps back to the original face for ceiling checks. A ray normal alone cannot distinguish a floor from the back of a ceiling because collision is two-sided. The camera checks the stored winding and material before lowering the eye in a duct or recovering a view from above a low ceiling. Aim and the first-person model use the same eye height. This does not relocate a saved player capsule.
+
+At the apex of a forward jump, the ledge check tests headroom above the landing. When a low duct has enough space for a crouch, the climb uses the 1.1 m capsule for both sweeps and the final clearance test. Collision-only skins with the =mtl_invisible= or =sld_invisible= prefix stay in the collision mesh but write neither colour nor depth.
+
 Section =0x1200= contains a count followed by width, height and RGB24 bytes for each lightmap. Section =0x900= supplies fog colour and distances. Enabled, initially lit lamps from section =0x300= contribute their stored colour within the smaller of their range and 3.5 m. This approximation fades from 8 to 12 m from the camera. =lfx_level_get_n_lamps= counts these lamps and =lfx_level_get_lamp= reads one.
 
 A drawn face names a texture by the index stored on that face.  =lfx_level_load_named= binds the install.  The menu starts a thread that opens every pack in the install once.  A later open of the same path reuses that object.  The bitmap search uses =maps_en.vpp=, =maps1.vpp= through =maps4.vpp=, then =ui.vpp=.  A later sample searches those open packs.  It does not open them again.  A name with no dot is tried as =name.tga= and then =name.vbm=.  The member is TGA type 2 or VBM.  =lfx_image_decode_rgba= expands it to RGBA8 with row 0 at the top.  =lfx_image_blit_font= stamps a version-1 indexed =.vf= member (=rfpc-medium.vf=) into an RGBA buffer.  =USERBMAP= is the RED placeholder for a face that never received a bitmap.  It is not a pack member and is not sampled.  The member bytes stay in the install.  Nothing is copied into the tree.

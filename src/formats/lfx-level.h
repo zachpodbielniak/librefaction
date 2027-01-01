@@ -1481,7 +1481,7 @@ lfx_level_collision_triangle(
  * lfx_level_get_n_textures:
  * @self: an #LfxLevel
  *
- * Returns: texture names stored in the static geometry section
+ * Returns: texture names stored in the static and moving geometry sections
  */
 guint
 lfx_level_get_n_textures(LfxLevel *self);
