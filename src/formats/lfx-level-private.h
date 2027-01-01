@@ -44,6 +44,7 @@ gboolean lfx_level_submerged(LfxLevel *self, gfloat x, gfloat y, gfloat z);
 void lfx_level_set_pilot(LfxLevel *self, guint index);
 gboolean lfx_level_switch_available(LfxLevel *self, guint index, gboolean vehicle);
 gint lfx_level_switch_part(LfxLevel *self, guint index, gint nth);
+gint lfx_level_face_mover(LfxLevel *self, guint triangle);
 gboolean lfx_level_open_companion_doors(LfxLevel *self, guint index, gboolean vehicle);
 gboolean lfx_level_step_scripts(LfxLevel *self, const gfloat *feet, gboolean use,
 	gboolean vehicle, gfloat dt, void (*sound)(LfxLevel *, const gchar *, gpointer),

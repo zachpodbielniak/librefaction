@@ -2415,13 +2415,65 @@ test_vehicle_controls(void)
 	}
 }
 
+/* Compare the actual collision vertices, including lid edges. A saved
+ * open flag alone previously passed even when nothing moved. */
+static GArray *
+part_vertices(LfxLevel *level, gint part)
+{
+	GArray *points = g_array_new(FALSE, FALSE, sizeof(gfloat));
+	guint i;
+
+	for (i = 0; i < lfx_level_get_n_triangles(level); i++) {
+		gfloat v[9];
+
+		if (lfx_level_face_mover(level, i) == part) {
+			g_assert_true(lfx_level_collision_triangle(level, i, v, v+1, v+2, v+3, v+4, v+5, v+6, v+7, v+8));
+			g_array_append_vals(points, v, 9);
+		}
+	}
+	return points;
+}
+
+static gboolean
+check_hinge(LfxLevel *map, LfxLevel *level, LfxLevel *restored, gint part)
+{
+	g_autoptr(GArray) before = part_vertices(map, part);
+	g_autoptr(GArray) after = part_vertices(level, part);
+	g_autoptr(GArray) loaded = part_vertices(restored, part);
+	gfloat x, y, z, high = 0, radius = 0, motion = 0, height = 0;
+	guint i;
+
+	g_assert_cmpuint(before->len, >, 0);
+	g_assert_cmpuint(before->len, ==, after->len);
+	g_assert_cmpmem(after->data, after->len * sizeof(gfloat), loaded->data, loaded->len * sizeof(gfloat));
+	lfx_level_mover_travel(map, part, &x, &y, &z, NULL, NULL, NULL);
+	for (i = 0; i < before->len; i += 3) {
+		const gfloat *a = &g_array_index(before, gfloat, i);
+		const gfloat *b = &g_array_index(after, gfloat, i);
+
+		height = MAX(height, fabsf(a[1] - y));
+		radius = MAX(radius, hypotf(a[0] - x, a[2] - z));
+		high = MAX(high, b[1] - y);
+		motion = MAX(motion, hypotf(a[0] - b[0], a[2] - b[2]));
+	}
+	g_assert_cmpfloat(motion, >, 0.1f);
+	/* Both supply box sizes are 75 cm deep. The full width must
+	 * remain horizontal when the short dimension swings upright. */
+	if (height < 0.09f && radius < 1) {
+		g_assert_cmpfloat_with_epsilon(high, 0.68f, 0.06f);
+		g_assert_cmpfloat(motion, <, 1);
+		return TRUE;
+	}
+	return FALSE;
+}
+
 static void
 test_switch_links(void)
 {
 	g_autoptr(LfxInstall) install = open_install();
 	g_autoptr(GPtrArray) maps = lfx_campaign_level_names(install);
 	g_autoptr(GPtrArray) training = lfx_campaign_training_names(install);
-	guint m, checked = 0;
+	guint m, checked = 0, lids = 0;
 
 	/* Structural coverage: isolate each button on a fresh map. The
 	 * walked tests separately cover reaching and unlocking controls. */
@@ -2433,7 +2485,7 @@ test_switch_links(void)
 		for (i = 0; i < lfx_level_get_n_triggers(map); i++) {
 			g_autoptr(LfxLevel) level = NULL;
 			g_autoptr(LfxSession) play = NULL;
-			g_autoptr(GString) state = g_string_new(NULL);
+			g_autoptr(GString) state = g_string_new("\n");
 			gint j;
 
 			if (!lfx_level_trigger_needs_use(map, i) || !lfx_level_switch_available(map, i, FALSE)) {
@@ -2463,13 +2515,20 @@ test_switch_links(void)
 					if (!strstr(state->str, record)) {
 						g_error("%s switch %u did not move part %d", name, i, k);
 					}
+					if (lfx_level_mover_key(map, k, 0) >= 0 && lfx_level_mover_key(map, k, 1) < 0) {
+						g_autoptr(LfxLevel) restored = lfx_level_load_named(install, name, NULL);
+
+						g_assert_true(lfx_level_load_platforms(restored, state->str, NULL));
+						lids += check_hinge(map, level, restored, k);
+					}
 					checked++;
 				}
 			}
 		}
 	}
 	g_test_message("Checked %u manual mover links", checked);
-	g_assert_cmpuint(checked, ==, 256);
+	g_assert_cmpuint(lids, ==, 61);
+	g_assert_cmpuint(checked, ==, 344);
 }
 
 static void

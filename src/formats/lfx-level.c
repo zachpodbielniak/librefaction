@@ -336,6 +336,9 @@ typedef struct {
 	gfloat origin[3];
 	gfloat rot[9];
 	gfloat open_dx;
+	LfxVec3 pivot;
+	LfxVec3 axis;
+	gfloat swing;
 	gfloat open_dy;
 	gfloat open_dz;
 	gfloat home_y;
@@ -2323,6 +2326,8 @@ parse_moving_groups(
 		guint8 moving;
 		gfloat closed[3];
 		gfloat opened[3];
+		gfloat basis[9] = { 0 };
+		gfloat degrees = 0;
 		LfxVec3 transit = { 0 };
 		LfxVec3 track[64];
 		guint key_count = 0;
@@ -2383,7 +2388,15 @@ parse_moving_groups(
 				if (!read_f32(reader, &pos[0]) || !read_f32(reader, &pos[1]) || !read_f32(reader, &pos[2])) {
 					return FALSE;
 				}
-				if (!skip(reader, 36) || !read_vstr(reader, &script)) {
+				for (s = 0; s < 9; s++) {
+					if (!read_f32(reader, &unused_f)) {
+						return FALSE;
+					}
+					if (!k) {
+						basis[s] = unused_f;
+					}
+				}
+				if (!read_vstr(reader, &script)) {
 					return FALSE;
 				}
 				g_free(script);
@@ -2427,6 +2440,7 @@ parse_moving_groups(
 				(void)item1;
 				(void)item2;
 				if (k == 0) {
+					degrees = unused_f;
 					closed[0] = pos[0];
 					closed[1] = pos[1];
 					closed[2] = pos[2];
@@ -2523,6 +2537,12 @@ parse_moving_groups(
 				}
 			}
 		}
+		/* A hinged brush has a pivot instead of a second position.
+		 * Full revolutions belong to continuous machinery. */
+		if (have_closed && !have_open && fabsf(degrees) > 0 && fabsf(degrees) < 360) {
+			memcpy(opened, closed, sizeof(opened));
+			have_open = TRUE;
+		}
 		if (brush_uid >= 0 && have_closed && have_open && level->movers != NULL) {
 			guint m;
 
@@ -2542,6 +2562,16 @@ parse_moving_groups(
 					if (k == member_count) {
 						continue;
 					}
+				}
+				if (key_count == 1) {
+					gfloat length = hypotf(hypotf(basis[6], basis[7]), basis[8]);
+
+					if (!(length > 0.99f && length < 1.01f)) {
+						continue;
+					}
+					mover->axis = (LfxVec3){ basis[6] / length, basis[7] / length, basis[8] / length };
+					mover->pivot = track[0];
+					mover->swing = degrees * G_PI / 180;
 				}
 				mover->group_uid = brush_uid;
 				mover->transit = transit;
@@ -7006,11 +7036,10 @@ mover_world_vert(
 	gfloat          extra_z,
 	LfxVec3        *out
 ){
-	/* Door vertices are local right/up/forward. In the stored basis
-	 * forward precedes right. Swapping these axes turned both leaves
-	 * edge-on and left their ends sticking into the approach ramps. */
-	if (mover->is_door && (mover->hatch || hypotf(mover->open_dx, mover->open_dz) > 4.0f ||
-		(mover->travel_dy >= 4.0f && mover->travel_dy < 8.0f))) {
+	/* Hinges use local X along stored right (the second column).
+	 * Keep the existing basis selection for translating leaves. */
+	if (mover->swing || (mover->is_door && (mover->hatch || hypotf(mover->open_dx, mover->open_dz) > 4.0f ||
+		(mover->travel_dy >= 4.0f && mover->travel_dy < 8.0f)))) {
 		gfloat right = lx;
 
 		lx = lz;
@@ -7024,13 +7053,8 @@ mover_world_vert(
 		+ mover->rot[2] * lx + mover->rot[5] * lz + mover->rot[8] * ly;
 }
 
-/*
- * Append a closed door slab to the solid.  A floor triangle of the
- * slab is skipped: the static floor is already there, and a second
- * floor under the doorway split the route.  A non-door mover is
- * clutter and stays out.  The drawn mesh is rebuilt with the slab so
- * the doorway is visible as well as solid.
- */
+/* Sliding doors share a static threshold. Hinged brushes need every
+ * face: even a vertical locker door can have horizontal edge faces. */
 static void
 inject_closed_movers(LfxLevel *level)
 {
@@ -7063,12 +7087,12 @@ inject_closed_movers(LfxLevel *level)
 				mover_world_vert(mover, src->x, src->y, src->z, 0.0f, 0.0f, 0.0f, &tri[v]);
 			}
 			floor = triangle_is_floor(tri);
-			if (floor && mover->is_door && !mover->hatch && fabsf(mover->open_dy) < 2.0f) {
+			if (!mover->swing && floor && mover->is_door && !mover->hatch && fabsf(mover->open_dy) < 2.0f) {
 				continue;
 			}
 			/* A vertical panel can be a flat brush rotated onto its
 			 * edge. Retain its faces so the switch has geometry to move. */
-			if (!floor && !mover->is_door &&
+			if (!mover->swing && !floor && !mover->is_door &&
 				!(fabsf(mover->travel_dy) >= 2 && fabsf(mover->rot[7]) < 0.01f)) {
 				continue;
 			}
@@ -7110,6 +7134,24 @@ short_shutter(const LfxMover *mover)
 	return mover->is_door && fabsf(mover->travel_dy) >= 2.0f && fabsf(mover->travel_dy) < 8.0f;
 }
 
+/* Rotate around the key's world axis, keeping points on the hinge fixed. */
+static void
+swing_vertex(const LfxMover *mover, LfxVec3 *vertex)
+{
+	const LfxVec3 a = mover->axis;
+	const LfxVec3 p = mover->pivot;
+	gfloat x = vertex->x - p.x;
+	gfloat y = vertex->y - p.y;
+	gfloat z = vertex->z - p.z;
+	gfloat c = cosf(mover->swing);
+	gfloat s = sinf(mover->swing);
+	gfloat along = (1 - c) * (a.x * x + a.y * y + a.z * z);
+
+	vertex->x = p.x + c * x + s * (a.y * z - a.z * y) + along * a.x;
+	vertex->y = p.y + c * y + s * (a.z * x - a.x * z) + along * a.y;
+	vertex->z = p.z + c * z + s * (a.x * y - a.y * x) + along * a.z;
+}
+
 /*
  * Remove exactly the faces placed by this mover. A shared vertex
  * alone does not distinguish a slab from a neighbouring floor.
@@ -7126,7 +7168,7 @@ slide_part(LfxLevel *self, LfxMover *mover)
 	if (mover == NULL || mover->open || mover->local == NULL) {
 		return FALSE;
 	}
-	if (fabsf(mover->open_dx) < 1e-4f && fabsf(mover->open_dy) < 1e-4f && fabsf(mover->open_dz) < 1e-4f) {
+	if (!mover->swing && fabsf(mover->open_dx) < 1e-4f && fabsf(mover->open_dy) < 1e-4f && fabsf(mover->open_dz) < 1e-4f) {
 		mover->open = TRUE;
 		return FALSE;
 	}
@@ -7211,6 +7253,9 @@ slide_part(LfxLevel *self, LfxMover *mover)
 				mover->open_dz,
 				&tri[v]
 			);
+			if (mover->swing) {
+				swing_vertex(mover, &tri[v]);
+			}
 		}
 		g_array_append_vals(kept, tri, 3);
 		append_mover_paint(self->paints, owner, mover, k);
@@ -8151,6 +8196,13 @@ lfx_level_open_door(
 		}
 	}
 	return TRUE;
+}
+
+/* Ownership follows the face when a brush moves and indices change. */
+gint
+lfx_level_face_mover(LfxLevel *self, guint triangle)
+{
+	return (gint)paint_at(self, triangle).mover - 1;
 }
 
 /* Resolve brush, group and keyframe links using the gameplay lookup. */

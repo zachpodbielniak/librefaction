@@ -56,6 +56,8 @@ A shallow geo box (section 0x200, flags 0x24, hardness under 100) stores its pos
 
 Section 0x2000 contains mover brushes and 0x3000 contains moving groups. Moving faces are excluded from terrain subtraction. Opposed sliding leaves linked to a proximity door open on entry into its oriented volume, independently of dialogue delivery or the smaller Use radius. Use-only switches and actor triggers retain their own activation rules.
 
+For single-key hinges the key position is the pivot, the last basis column is the world rotation axis and the final float is a signed angle in degrees. The closed brush uses the second, third and first brush columns for local X, Y and Z. The player rotates all faces about the pivot in one step, including the thin edges of lids and locker doors. Restoring the open flag repeats the rotation from the closed mesh. Continuous full turns and multi-key travel use separate handling.
+
 The final gate in =L1S1.rfl= has a linkless door volume and static faces. The narrow =Load_Level= volume on the approach loads =L1S2.rfl=, where the moving leaves exist. Walking into the loading volume or resuming between it and the gate activates the forward link before the nearest-door interaction check. The return marker and the approach outside the loading plane remain inactive.
 
 On foot the controller remembers a supported position. If a descent has no geometry beneath it, the controller checks for a matching floor across a seam of at most 1.1 m, then returns to the last supported position if that floor is absent. A lower level, water or a climb allows continued travel. A ray hit alone cannot establish that a lower surface is reachable or safe.
