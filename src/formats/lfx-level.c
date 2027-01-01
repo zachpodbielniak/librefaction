@@ -7753,9 +7753,10 @@ lfx_level_door_cut(
 	if (trigger == NULL || !trigger->door || self->hardness >= 100.0f) {
 		return FALSE;
 	}
-	/* The ward has authored openings. Its activation spheres overlap
-	 * the duct bend and corridor corners, including on save restore. */
-	if (self->file_name && !g_ascii_strcasecmp(self->file_name, "L8S1.rfl")) {
+	/* Activation volumes include surrounding walls and may even be
+	 * remote switches. Only the plant still needs the static cut.
+	 * Keep the explicit cut available for caller-built geometry. */
+	if (self->file_name && g_ascii_strcasecmp(self->file_name, "L4S4.rfl")) {
 		return FALSE;
 	}
 	/*

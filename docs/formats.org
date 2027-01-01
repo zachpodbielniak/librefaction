@@ -60,7 +60,9 @@ Collision omits permeable liquid faces. The solid triangle index maps back to th
 
 At the apex of a forward jump, the ledge check tests headroom above the landing. When a low duct has enough space for a crouch, the climb uses the 1.1 m capsule for both sweeps and the final clearance test. Collision-only skins with the =mtl_invisible= or =sld_invisible= prefix stay in the collision mesh but write neither colour nor depth.
 
-In L8S1 the ward doors already have openings in the static geometry. The fallback cut is disabled there because its trigger sphere also contains the corridor walls. This applies to both interactive use and restoration of open doors from a save.
+Door trigger spheres can overlap structural walls or sit at remote switches. Opening a door and restoring it from a save preserve the static mesh in named levels except L4S4, where the plant route still requires the fallback cut. Caller-built geometry retains explicit wall cutting.
+
+L12S1 uses a 220 m draw radius to include the far side of the cable crossing. Other levels retain the 80 m radius. This changes rendering only; weapon range and collision remain independent.
 
 Section =0x1200= contains a count followed by width, height and RGB24 bytes for each lightmap. Section =0x900= supplies fog colour and distances. Enabled, initially lit lamps from section =0x300= contribute their stored colour within the smaller of their range and 3.5 m. This approximation fades from 8 to 12 m from the camera. =lfx_level_get_n_lamps= counts these lamps and =lfx_level_get_lamp= reads one.
 

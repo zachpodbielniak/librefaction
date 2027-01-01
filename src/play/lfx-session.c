@@ -1478,7 +1478,8 @@ draw_view(
 			self->feet[0],
 			lfx_session_eye_y(self),
 			self->feet[2],
-			80.0f
+			/* The cable span is longer than the indoor draw radius. */
+			g_strcmp0(lfx_level_get_file_name(self->level), "L12S1.rfl") == 0 ? 220.0f : 80.0f
 		);
 		if (self->n_charges) {
 			guint n;

@@ -55,6 +55,8 @@ The route controller clears the shaft approach and the mandatory boss encounter,
 
 The route enters the maintenance shaft from the east, breaks the glass walkway to descend into the conveyor hall, waits for the hospital hatch drop, and follows the lower ice tunnel. It collects the two ammunition belts at the last approach bend even if the garage encounter supplied enough ammunition. Check =/campaign/camera-clearance= and =/campaign/tram-material= separately to reproduce the saved viewing positions and verify the tram UVs without starting a provider session.
 
+=/campaign/entry-walls= checks that opening the entry doors in L2S3 and L8S2 preserves the surrounding walls. The campaign descends through the station hatch in L5S4 before approaching the track and centres on the drain entrance in L12S2 before turning north.
+
 * Worktrees
 
 For a worktree with an empty submodule directory, point =LIBREGNUM_DIR= at the matching engine checkout. Run from the main project directory with the engine on =feat/librefaction-changes= and at the revision pinned by the worktree.

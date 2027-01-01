@@ -1446,12 +1446,16 @@ walk_to_exit(
 		}
 		while (corner < count && hypotf(route[corner][0] - x, route[corner][1] - z)
 			< (ward && corner < 6 ? 0.25f : catwalk && z < 73.0f && y < -6.0f ? 0.16f : route == shaft && corner >= 6 ? 0.30f : 1.1f)) {
+			/* Centre the body before turning into the narrow drain. */
+			if (catwalk && corner == 28 && hypotf(route[corner][0] - x, route[corner][1] - z) >= 0.16f) {
+				break;
+			}
 			/* Reaching the ladder in XZ is not reaching its landing. */
 			if (route == shaft && corner == 6 && y < 35.4f) {
 				break;
 			}
 			/* Line up with the hatch and descend before turning. */
-			if (station && corner == 5 && (y > -37.0f
+			if (station && corner == 4 && (y > -37.0f
 				|| hypotf(route[corner][0] - x, route[corner][1] - z) >= 0.12f)) {
 				break;
 			}
@@ -1473,7 +1477,7 @@ walk_to_exit(
 		}
 		yaw = atan2f(dx, dz);
 
-		lfx_session_set_look(session, yaw, station && corner == 5 && hypotf(dx, dz) < 0.2f ? -1.55f : 0.0f);
+		lfx_session_set_look(session, yaw, station && corner == 4 && hypotf(dx, dz) < 0.2f ? -1.55f : 0.0f);
 		if (g_str_equal(from, "L11S3.rfl")) {
 			/* Fire through the observation pane, then track the boss
 			 * while crossing the ramp. */
@@ -1566,13 +1570,7 @@ walk_to_exit(
 		} else if (route == shaft && (corner == 5 || corner == 6)) {
 			/* Approach the narrow ladder squarely on foot. */
 			move = LFX_MOVE_FORWARD;
-		} else if (catwalk && corner == 29 && z > 126.5f) {
-			/* Step around the end of the railing before turning north. */
-			if (!fire && x < 88.0f) {
-				lfx_session_set_look(session, 1.57f, 0);
-			}
-			move |= LFX_MOVE_JUMP;
-		} else if (catwalk && corner >= 30 && corner <= 35) {
+		} else if (catwalk && corner >= 28 && corner <= 35) {
 			/* Stay on the narrow return path instead of jumping off its edge. */
 			move = LFX_MOVE_FORWARD;
 		} else if (catwalk && corner <= 3 && z < 161 && y < -41) {
@@ -1603,7 +1601,7 @@ walk_to_exit(
 			if (frames % 60 == 3) {
 				move |= LFX_MOVE_JUMP;
 			}
-		} else if (!(station && corner == 5) && (route != shaft || corner < 6)
+		} else if (!(station && corner == 4 && hypotf(dx, dz) < 1.1f) && (route != shaft || corner < 6)
 			&& !(g_str_equal(from, "L17S2.rfl") && corner == count)
 			&& frames % 60 == jump_phase) {
 			move |= LFX_MOVE_JUMP;
@@ -1648,7 +1646,8 @@ walk_to_exit(
 		g_assert_true(lfx_level_trigger_armed(level, index));
 		/* Release Use after a door switch so the boundary receives
 		 * a fresh press, even when both volumes overlap. */
-		if (g_str_equal(from, "L6S3.rfl") || g_str_equal(from, "L5S2.rfl")) {
+		if (g_str_equal(from, "L6S3.rfl") || g_str_equal(from, "L5S2.rfl") ||
+			g_str_equal(from, "L9S4.rfl")) {
 			lfx_session_set_look(session, atan2f(ex - x, ez - z), 0);
 			control_frame(menu, LFX_MOVE_FORWARD, FALSE, FALSE);
 		}
@@ -1894,7 +1893,15 @@ test_l7s1_walked_exit(void)
 		}
 		fire = FALSE;
 		use = FALSE;
-		if (lfx_level_route_corner(level, x, y + 1.2f, z, ex, ey, ez, &wx, &wz)) {
+		/* Clear the rock corner before turning east. The direct route
+		 * clips the wall that used to vanish on trigger activation. */
+		if (x < 15.0f && z < 17.25f) {
+			dx = 14.0f - x;
+			dz = 18.0f - z;
+		} else if (x < 24.0f) {
+			dx = 24.0f - x;
+			dz = 18.0f - z;
+		} else if (lfx_level_route_corner(level, x, y + 1.2f, z, ex, ey, ez, &wx, &wz)) {
 			dx = wx - x;
 			dz = wz - z;
 		} else {
@@ -2035,6 +2042,29 @@ test_campaign_camera(void)
 	}
 }
 
+/* A use at the entry must leave the staircase and ward walls intact. */
+static void
+test_entry_walls(void)
+{
+	static const gchar *maps[] = { "L2S3.rfl", "L8S2.rfl" };
+	g_autoptr(LfxInstall) install = open_install();
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(maps); i++) {
+		g_autoptr(LfxLevel) level = lfx_level_load_named_file(install, maps[i], NULL);
+		gfloat x, y, z;
+		guint door, count;
+
+		lfx_level_get_player_start(level, &x, &y, &z);
+		g_assert_true(lfx_level_trigger_at(level, x, y + 0.9f, z, FALSE, &door));
+		g_assert_true(lfx_level_trigger_is_door(level, door));
+		lfx_level_open_door(level, door);
+		count = lfx_level_get_n_triangles(level);
+		g_assert_false(lfx_level_door_cut(level, door));
+		g_assert_cmpuint(lfx_level_get_n_triangles(level), ==, count);
+	}
+}
+
 /* Sample the moving tram ceiling. A fallback colour has neither a
  * material name nor a UV area, even if the geometry is still solid. */
 static void
@@ -2109,6 +2139,7 @@ main(
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/campaign/every-level", test_every_campaign_level);
 	g_test_add_func("/campaign/camera-clearance", test_campaign_camera);
+	g_test_add_func("/campaign/entry-walls", test_entry_walls);
 	g_test_add_func("/campaign/tram-material", test_tram_material);
 	g_test_add_func("/campaign/exit-advances", test_exit_advances);
 	g_test_add_func("/campaign/retry-entry", test_retry_entry);
@@ -2735,7 +2766,7 @@ test_campaign_reached(void)
 		/* Circle the pit and take the ramp up to the far doorway. */
 		static const gfloat ramp[][2] = {
 			{ -44, -19 }, { -32, -22 }, { -22, -22 }, { -18, -11 },
-			{ -12, -6 }, { -7, 4 }, { -6, 10 }, { 7, 10 }, { 12, 9 },
+			{ -12, -6 }, { -4, -5 }, { -4, 4 }, { -6, 10 }, { 7, 10 }, { 12, 9 },
 			{ 12, -6 }, { 12, -17 }, { 19, -17 }
 		};
 
@@ -2810,7 +2841,8 @@ test_campaign_reached(void)
 			{ -44, -28 }, { -44, -9 }, { -52, -9 }
 		};
 
-		/* Descend to the track and round the stair divider at the far station. */
+		/* Descend through the hatch at the fourth turn before heading
+		 * along the lower corridor to the track. */
 		static const gfloat tram[][2] = {
 			{ -44.6, -20 }, { -45, -22 }, { -55, -20 },
 			{ -60, -20 }, { -63.3, -21.45 }, { -63, -32 }, { -70, -32 }, { -70, -26 },
@@ -2820,7 +2852,7 @@ test_campaign_reached(void)
 
 		/* Follow the long corridor past the overlapping door volumes. */
 		static const gfloat corridor[][2] = {
-			{ 11, -4.6 }, { 6, -4.6 }, { 4, 0 }, { 1, 3 }, { 1, 12 }, { 4, 27 }, { 45, 27 },
+			{ 11, -4.6 }, { 4.34, -4.6 }, { 4.34, 0.88 }, { 1, 3 }, { 1, 12 }, { 4, 27 }, { 45, 27 },
 			{ 50, 35 }, { 57, 40 }, { 90, 44 }, { 99, 44 }
 		};
 
@@ -2904,7 +2936,7 @@ test_campaign_reached(void)
 		/* Follow the high road to the west pool. */
 		static const gfloat highway[][2] = {
 			{ 105, -52 }, { 96, -43 }, { 83, -40 }, { 59, -40 }, { 44, -40 },
-			{ 34, -44 }, { 30, -61 }, { 21, -65 }, { 8, -65 }, { -4, -61 },
+			{ 34, -44 }, { 30, -61 }, { 21, -65 }, { 8, -65 }, { -4, -58 },
 			{ -18, -55 }, { -25, -48 }, { -28, -38 }, { -28, -13 }, { -27, -8 },
 			{ -26, 3 }, { -25, 13 }
 		};
@@ -2963,7 +2995,7 @@ test_campaign_reached(void)
 			{ 94, 126 }, { 90, 127 }, { 84, 134 }, { 82, 136 }, { 80, 140 },
 			{ 78.5, 142.5 }, { 78, 147 }, { 78.5, 149 }, { 81.5, 152.5 }, { 88, 154.5 },
 			{ 93, 150 }, { 94.5, 143.5 }, { 95.5, 138.5 }, { 96, 138 }, { 94, 138 },
-			{ 94, 129 }, { 94, 126 }, { 87, 126 }, { 85.5, 127 }, { 86, 120.5 },
+			{ 94, 129 }, { 94, 126 }, { 87, 126 }, { 86.15, 126 }, { 86.15, 120.5 },
 			{ 85.5, 118 }, { 83.5, 114.5 }, { 82, 110 }, { 82, 107.5 }, { 83, 106 },
 			{ 87.5, 101 }, { 88, 95 }, { 86.5, 91 }, { 83.5, 87 }, { 81, 85 },
 			{ 75.5, 81 }, { 75, 76.5 }, { 76, 74 }, { 78, 71 }, { 79, 67.3 },

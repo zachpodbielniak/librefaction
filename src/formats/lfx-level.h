@@ -1097,7 +1097,8 @@ lfx_level_door_is_open(
  * @self: an #LfxLevel
  * @index: a door trigger
  *
- * Cuts the door's wall triangles when the opening is still solid.
+ * Cuts static doorway triangles in caller-built geometry or L4S4.
+ * Other named levels rely on the moving door alone.
  * The floor under the doorway stays.  A second call is a no-op.
  *
  * Returns: %TRUE when the collision mesh changed
