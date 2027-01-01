@@ -278,15 +278,11 @@ test_placed_and_hud(void)
 				g_assert_true(lfx_level_raycast(level, x, y, z, 0, -1, 0, 1, NULL, &ground, NULL, NULL));
 				g_assert_cmpfloat_with_epsilon(y - ground, 0.246f, 0.002f);
 			}
-			/*
-			 * Column 0 of this lamp is about (0, 0.55, -0.84).
-			 * Identity would be (1, 0, 0).  The nearby draw turns
-			 * the mesh by the same stored matrix.
-			 */
-			g_assert_cmpfloat(fx, <, 0.05f);
-			g_assert_cmpfloat(fy, >, 0.5f);
-			g_assert_cmpfloat(fy, <, 0.6f);
-			g_assert_cmpfloat(fz, <, -0.8f);
+			/* The runway post's authored forward axis points up.
+			 * Its renderer seating adjustment leaves the raw basis intact. */
+			g_assert_cmpfloat_with_epsilon(fx, 0, 0.001f);
+			g_assert_cmpfloat_with_epsilon(fy, 1, 0.001f);
+			g_assert_cmpfloat_with_epsilon(fz, 0, 0.001f);
 			skin_name = lfx_level_clutter_skin(level, i);
 			g_assert_nonnull(skin_name);
 			g_assert_cmpint(g_ascii_strcasecmp(skin_name, "RunwayLight01_P01_Yellowish.tga"), ==, 0);

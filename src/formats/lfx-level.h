@@ -1753,9 +1753,8 @@ lfx_level_clutter_facing(
  * @index: a clutter index
  * @rot: (out) (array fixed-size=9): the nine stored floats
  *
- * The orientation the clutter record stored, in file order.  The nine
- * floats are three rows stored in order 2, 3, 1.  Row 0 is up.  The
- * nearby draw puts authored mesh Y on that row.
+ * The orientation in file order: three consecutive vectors for
+ * forward, right and up. Mesh Y follows the up vector.
  *
  * Returns: %FALSE when the index is past the clutter list
  */

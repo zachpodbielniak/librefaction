@@ -5245,7 +5245,8 @@ apply_use(LfxSession *self)
 				)) {
 					continue;
 				}
-				if (fabsf(mdy) < 2.0f) {
+				/* Nearby rising doors are not passenger decks. */
+				if (!lfx_level_mover_is_lift(self->level, mi)) {
 					continue;
 				}
 				if ((x - mx) * (x - mx) + (z - mz) * (z - mz) < 16.0f

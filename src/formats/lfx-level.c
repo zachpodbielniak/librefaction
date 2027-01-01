@@ -3589,30 +3589,6 @@ lfx_level_load_named(
 				g_free(loaded->file_name);
 				loaded->file_name = g_strdup(name);
 				loaded->from_install = TRUE;
-				/* The training and hangar cars store forward first.
-				 * Align their side walls with the exits on both landings. */
-				if (!g_ascii_strcasecmp(name, "train01.rfl") || !g_ascii_strcasecmp(name, "L7S2.rfl")) {
-					gint key = !g_ascii_strcasecmp(name, "train01.rfl") ? 75 : 3689;
-					guint i;
-
-					for (i = 0; i < loaded->movers->len; i++) {
-						LfxMover *car = &g_array_index(loaded->movers, LfxMover, i);
-						guint axis;
-
-						if (!car->n_keys || car->key_uids[0] != key) {
-							continue;
-						}
-						for (axis = 0; axis < 3; axis++) {
-							gfloat v = car->rot[axis];
-
-							car->rot[axis] = car->rot[axis + 3];
-							car->rot[axis + 3] = v;
-						}
-						nudge_mover(loaded, car, 0);
-						rebuild_mesh_from_collision(loaded);
-						break;
-					}
-				}
 				/* Names such as "Door" or "Event" do not describe
 				 * activation. Resolve installed load links once, after
 				 * all events are known. Ignore local checkpoint markers. */
@@ -3778,10 +3754,10 @@ lfx_level_get_player_facing(
 		*x = self->start_m[0];
 	}
 	if (y != NULL) {
-		*y = self->start_m[3];
+		*y = self->start_m[1];
 	}
 	if (z != NULL) {
-		*z = self->start_m[6];
+		*z = self->start_m[2];
 	}
 }
 
@@ -7036,21 +7012,14 @@ mover_world_vert(
 	gfloat          extra_z,
 	LfxVec3        *out
 ){
-	/* Hinges use local X along stored right (the second column).
-	 * Keep the existing basis selection for translating leaves. */
-	if (mover->swing || (mover->is_door && (mover->hatch || hypotf(mover->open_dx, mover->open_dz) > 4.0f ||
-		(mover->travel_dy >= 4.0f && mover->travel_dy < 8.0f)))) {
-		gfloat right = lx;
-
-		lx = lz;
-		lz = right;
-	}
+	/* All brushes store forward, right, up. Local XYZ is right, up,
+	 * forward. Translation is already in world coordinates. */
 	out->x = mover->origin[0] + extra_x
-		+ mover->rot[0] * lx + mover->rot[3] * lz + mover->rot[6] * ly;
+		+ mover->rot[3] * lx + mover->rot[6] * ly + mover->rot[0] * lz;
 	out->y = mover->origin[1] + extra_y
-		+ mover->rot[1] * lx + mover->rot[4] * lz + mover->rot[7] * ly;
+		+ mover->rot[4] * lx + mover->rot[7] * ly + mover->rot[1] * lz;
 	out->z = mover->origin[2] + extra_z
-		+ mover->rot[2] * lx + mover->rot[5] * lz + mover->rot[8] * ly;
+		+ mover->rot[5] * lx + mover->rot[8] * ly + mover->rot[2] * lz;
 }
 
 /* Sliding doors share a static threshold. Hinged brushes need every
@@ -10003,10 +9972,10 @@ lfx_level_clutter_facing(
 		*x = clutter->rot[0];
 	}
 	if (y != NULL) {
-		*y = clutter->rot[3];
+		*y = clutter->rot[1];
 	}
 	if (z != NULL) {
-		*z = clutter->rot[6];
+		*z = clutter->rot[2];
 	}
 	return TRUE;
 }

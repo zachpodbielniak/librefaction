@@ -1651,10 +1651,6 @@ walk_to_exit(
 		if (route != NULL) {
 			dx = (corner < count ? route[corner][0] : ex) - x;
 			dz = (corner < count ? route[corner][1] : ez) - z;
-		} else if (g_str_equal(from, "L2S1.rfl") && z > -18.0f && z < -10.0f) {
-			/* Stay left of the last pillar until clear of its base. */
-			dx = 45.5f - x;
-			dz = -9.5f - z;
 		} else if (lfx_level_route_corner(level, x, y + 1.2f, z, ex, ey, ez, &wx, &wz)) {
 			dx = wx - x;
 			dz = wz - z;
@@ -1688,7 +1684,7 @@ walk_to_exit(
 		}
 		/* A sensor can be closer than the manual airlock it overlaps.
 		 * Face the closed leaves and press Use, releasing between presses. */
-		if (g_str_equal(from, "L6S2.rfl") && !fire && frames % 15 == 0 &&
+		if (!fire && frames % 15 == 0 &&
 			lfx_level_door_in_front(level, x, y + 1.2f, z, sinf(yaw), 0, cosf(yaw), &door) &&
 			lfx_level_trigger_needs_use(level, door) &&
 			lfx_level_switch_available(level, door, lfx_session_in_vehicle(session))) {
@@ -1814,7 +1810,7 @@ walk_to_exit(
 			move = LFX_MOVE_FORWARD | LFX_MOVE_SPRINT;
 		} else if (g_str_equal(from, "L10S4.rfl") && corner >= 21) {
 			/* Drop below the ice shelf before turning into the tunnel. */
-			move = corner == 25 && y > -111 ? LFX_MOVE_NONE : LFX_MOVE_FORWARD;
+			move = corner == 27 && y > -111 ? LFX_MOVE_NONE : LFX_MOVE_FORWARD;
 		} else if (g_str_equal(from, "L10S4.rfl") && x > 450.0f && y < -41.65f) {
 			move |= LFX_MOVE_JUMP;
 		} else if (g_str_equal(from, "L8S4.rfl") && z < 134 && z > 115) {
@@ -1827,8 +1823,9 @@ walk_to_exit(
 				move |= LFX_MOVE_JUMP;
 			}
 		} else if (g_str_equal(from, "L4S5.rfl") && frames >= 350) {
-			/* The placed casualty no longer costs a frame of gunfire. */
-			if (frames % 60 == 3) {
+			/* Jump from the rim before the drop, even when the
+			 * approach around the support costs an extra frame. */
+			if ((corner == 4 && x > 122) || (corner > 4 && frames % 60 == 3)) {
 				move |= LFX_MOVE_JUMP;
 			}
 		} else if (!(station && corner == 4 && hypotf(dx, dz) < 1.1f) && (route != shaft || corner < 6)
@@ -2045,10 +2042,18 @@ test_window_shot(void)
 	g_autoptr(LfxInstall) install = open_install();
 	g_autoptr(GError) error = NULL;
 	g_autoptr(LfxLevel) level = lfx_level_load_named(install, "L11S3.rfl", &error);
+	g_autoptr(LfxSession) play = lfx_session_new(level);
 	gfloat before;
 	gfloat after;
 
 	g_assert_no_error(error);
+	/* The blast shutters cover the glass until the player enters
+	 * the control room and operates the door. */
+	g_assert_true(lfx_session_prepare(play, NULL));
+	lfx_session_set_feet(play, 54.34f, -65.9f, -136.68f);
+	lfx_session_set_look(play, G_PI, 0);
+	lfx_session_tick(play, 0, FALSE, TRUE, FALSE, FALSE, 1.0f / 60);
+	g_assert_true(lfx_level_door_is_open(level, 2));
 	g_assert_true(lfx_level_raycast(level, frame[0], frame[1], frame[2], 0, 0, -1,
 		4, NULL, NULL, NULL, &before));
 	g_assert_false(lfx_level_shatter_window(level, origin, dir, 1.0f));
@@ -2077,6 +2082,14 @@ test_split_gate(void)
 	walk_caverns(session, names);
 }
 
+/* Visit the control between the two gates before crossing the right
+ * opening. Closed leaves now span the entire doorway. */
+static const gfloat mine_gates[][2] = {
+	{ 58, -88 }, { 52, -81 }, { 44, -66 }, { 49, -58 }, { 47.7f, -46.48f },
+	{ 53.5f, -43 }, { 53.5f, -38 }, { 53.5f, -33 }, { 47, -24 },
+	{ 47, -17 }, { 45.5f, -9.5f }
+};
+
 /* Run the same walk in isolation for faster diagnosis. */
 static void
 test_l2s1_walked_exit(void)
@@ -2090,7 +2103,7 @@ test_l2s1_walked_exit(void)
 	g_assert_no_error(error);
 	session = lfx_session_new(level);
 	lfx_session_set_install(session, install);
-	walk_to_exit(session, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
+	walk_to_exit(session, names, "L2S1.rfl", "L2S2a.rfl", mine_gates, G_N_ELEMENTS(mine_gates));
 }
 
 /*
@@ -2434,6 +2447,49 @@ part_vertices(LfxLevel *level, gint part)
 	return points;
 }
 
+/* Measure the closed collision faces against the doorway, independently
+ * of the brush transform. A sideways leaf can still pass a Use test. */
+static void
+test_brush_orientation(void)
+{
+	static const struct {
+		const gchar *map;
+		guint part;
+		gfloat width_x, width_z;
+	} cases[] = {
+		{ "train01.rfl", 0, 4, 3 },
+		{ "train01.rfl", 1, 1.125f, 0.125f },
+		{ "train01.rfl", 9, 0.125f, 1.125f },
+		{ "L1S2.rfl", 3, 0.25f, 2.5f },
+		{ "L1S2.rfl", 17, 1.75f, 0.75f },
+		{ "L2S1.rfl", 3, 5.438f, 0.6f },
+		{ "L10S4.rfl", 0, 6.75f, 7 },
+		{ "L11S3.rfl", 4, 6, 2.25f }
+	};
+	g_autoptr(LfxInstall) install = open_install();
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(LfxLevel) level = lfx_level_load_named(install, cases[i].map, NULL);
+		g_autoptr(GArray) vertices = part_vertices(level, cases[i].part);
+		gfloat x0 = G_MAXFLOAT, z0 = G_MAXFLOAT, x1 = -G_MAXFLOAT, z1 = -G_MAXFLOAT;
+		guint j;
+
+		g_test_message("%s part %u", cases[i].map, cases[i].part);
+		g_assert_cmpuint(vertices->len, >, 0);
+		for (j = 0; j < vertices->len; j += 3) {
+			const gfloat *v = &g_array_index(vertices, gfloat, j);
+
+			x0 = MIN(x0, v[0]);
+			x1 = MAX(x1, v[0]);
+			z0 = MIN(z0, v[2]);
+			z1 = MAX(z1, v[2]);
+		}
+		g_assert_cmpfloat_with_epsilon(x1 - x0, cases[i].width_x, 0.005f);
+		g_assert_cmpfloat_with_epsilon(z1 - z0, cases[i].width_z, 0.005f);
+	}
+}
+
 static gboolean
 check_hinge(LfxLevel *map, LfxLevel *level, LfxLevel *restored, gint part)
 {
@@ -2608,6 +2664,13 @@ test_training_maps(void)
 			gfloat x, y, z;
 			guint tick;
 
+			/* Facing is the first vector, not the X component of
+			 * each vector. The lift starts facing diagonally. */
+			lfx_level_get_player_facing(level, &x, &y, &z);
+			g_assert_cmpfloat_with_epsilon(x, 0.798f, 0.001f);
+			g_assert_cmpfloat_with_epsilon(y, 0, 0.001f);
+			g_assert_cmpfloat_with_epsilon(z, -0.603f, 0.001f);
+
 			/* Wait at spawn for the delayed car, then walk past the split doors. */
 			g_assert_true(lfx_shell_choose_front(lfx_session_get_shell(menu), 3, NULL));
 			g_assert_true(lfx_shell_take_pending_start(lfx_session_get_shell(menu)));
@@ -2687,6 +2750,7 @@ main(
 	g_test_add_func("/campaign/training", test_training_maps);
 	g_test_add_func("/campaign/training-sub", test_training_sub);
 	g_test_add_func("/campaign/switch-links", test_switch_links);
+	g_test_add_func("/campaign/brush-orientation", test_brush_orientation);
 	g_test_add_func("/campaign/vehicle-controls", test_vehicle_controls);
 	g_test_add_func("/campaign/walked-exit", test_walked_exit);
 	g_test_add_func("/campaign/l1s1-walked-exit", test_l1s1_walked_exit);
@@ -3328,7 +3392,7 @@ test_campaign_reached(void)
 
 		/* Take the shared entrance across the shaft to the far passage. */
 		static const gfloat junction[][2] = {
-			{ 117, -24 }, { 118, -15 }, { 118, -8 }, { 127, -3 }, { 124, 1 },
+			{ 117, -24 }, { 118, -15 }, { 118, -8 }, { 123.5f, -6.8f }, { 127, -3 }, { 124, 1 },
 			{ 128, 4 }, { 140, 1 }, { 140, -20 }
 		};
 
@@ -3370,7 +3434,7 @@ test_campaign_reached(void)
 
 		/* Use the lower hallway beneath the overhead walkway. */
 		static const gfloat underpass[][2] = {
-			{ -59, 9 }, { -54, 9 }, { -20, 9 }, { -12, 10 }, { -10, 0 },
+			{ -59, 9 }, { -58.6f, 11.5f }, { -54, 11.5f }, { -20, 9 }, { -12, 10 }, { -10, 0 },
 			{ 6, 0 }, { 6, 10 }, { 65, 11 }, { 72, 21 }, { 85, 21 },
 			{ 85, -5 }
 		};
@@ -3459,7 +3523,9 @@ test_campaign_reached(void)
 			{ 447, 166 }, { 439, 153 }, { 429, 157 }, { 419, 168 }, { 414, 183 },
 			{ 410, 192 }, { 397, 197 }, { 380, 203 }, { 374, 205 }, { 372, 211 },
 			{ 373, 217 }, { 377, 222 }, { 384, 225 }, { 392, 231 }, { 402, 233 },
-			{ 409, 231 }, { 408, 222 }, { 408, 219 }, { 418, 215 }, { 437, 217 },
+			{ 409, 231 }, { 408, 222 }, { 408, 219 }, { 418, 215 },
+			/* Open the split floor at its wall panel before diving. */
+			{ 431, 217 }, { 433, 225 }, { 437, 217 },
 			{ 429, 216 }, { 420, 210 }, { 412, 200 }, { 405, 194 }, { 396, 195 }, { 393, 205 },
 			{ 396, 220 }, { 396, 233 }, { 403, 233 },
 			{ 404, 242 }, { 415, 244 }
@@ -3523,7 +3589,7 @@ test_campaign_reached(void)
 
 		/* Use the right side of the lift and stay on the upper gallery. */
 		static const gfloat west_gallery[][2] = {
-			{ 4.4, -15 }, { 4.4, -11 }, { 3, -11 }, { 3, -5 }, { 9.6, 4 }, { 9, 10 },
+			{ 4.4, -15 }, { 3, -15 }, { 3, -11 }, { 3, -5 }, { 9.6, 4 }, { 9, 10 },
 			{ 9, 24 }, { 9, 32 }, { 9, 40 }, { 3, 45 }, { -5, 47 },
 			{ -6, 50 }, { -20, 50 }, { -27, 59 }, { -27, 70 }, { -23, 74 },
 			{ -18, 74 }, { -18, 81 }, { -18, 91 }, { -15, 97 }, { -10, 97 },
@@ -3549,7 +3615,9 @@ test_campaign_reached(void)
 
 		/* Call the train from the trackside switch before boarding. */
 		static const gfloat station_entry[][2] = {
-			{ -29, -764 }, { -14, -764 }, { -5, -764 }, { -5, -737 }
+			{ -29, -764 }, { -14, -764 }, { -5, -764 }, { -5, -737 },
+			/* Board from the platform beside the carriage. */
+			{ -12.5f, -730 }, { -12.5f, -715 }
 		};
 
 		/* Enter the garage, board the APC and drive out through the vehicle boundary. */
@@ -3682,7 +3750,7 @@ test_campaign_reached(void)
 		static const gfloat hangar_exit[][2] = {
 			{ 16, -18 }, { 19, -19 }, { 22, -21 }, { 26, -25 }, { 30, -29 },
 			{ 34, -33 }, { 38, -37 }, { 39, -38 }, { 43, -41 }, { 49, -41 },
-			{ 52, -44 }, { 56, -48 }, { 60, -52 }, { 59, -58 }, { 61, -62 },
+			{ 52, -44 }, { 56, -48 }, { 56.5f, -52 }, { 56.5f, -58 }, { 56.5f, -62 },
 			{ 61, -68 }, { 61, -74 }, { 61, -80 }, { 61, -86 }, { 62, -87 },
 			{ 66, -87 }, { 72, -87 }, { 78, -88 }, { 82, -89 }, { 88, -90 },
 			{ 94, -92 }, { 100, -94 }, { 106, -95 }, { 112, -97 }, { 118, -99 },
@@ -3720,7 +3788,7 @@ test_campaign_reached(void)
 			{ 454, -412 }
 		};
 
-		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", NULL, 0);
+		walk_to_exit(menu, names, "L2S1.rfl", "L2S2a.rfl", mine_gates, G_N_ELEMENTS(mine_gates));
 		walk_to_exit(menu, names, "L2S2a.rfl", "L2S3.rfl", passage, G_N_ELEMENTS(passage));
 		walk_to_exit(menu, names, "L2S3.rfl", "L3S1.rfl", shaft, G_N_ELEMENTS(shaft));
 		walk_to_exit(menu, names, "L3S1.rfl", "L3S2.rfl", ramp, G_N_ELEMENTS(ramp));

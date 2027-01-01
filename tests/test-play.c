@@ -1706,24 +1706,26 @@ test_stationary_use(void)
 		g_test_skip("no Red Faction install");
 		return;
 	}
-	level = lfx_level_load_named(install, "L1S2.rfl", NULL);
+	/* This shutter's switch is offset from the corridor, so its
+	 * broad face is in reach while the trigger centre is not. */
+	level = lfx_level_load_named(install, "L3S1.rfl", NULL);
 	session = lfx_session_new(level);
 	g_assert_true(lfx_session_prepare(session, NULL));
-	lfx_session_set_feet(session, 54.1f, -1.99f, 49);
-	g_assert_false(lfx_level_trigger_at(level, 54.1f, -1.09f, 49, FALSE, &i));
-	g_assert_true(lfx_level_door_in_front(level, 54.1f, -0.79f, 49, 1, 0, 0, &i));
+	lfx_session_set_feet(session, -34.5f, -3.99f, -21.75f);
+	g_assert_false(lfx_level_trigger_at(level, -34.5f, -3.09f, -21.75f, FALSE, &i));
+	g_assert_true(lfx_level_door_in_front(level, -34.5f, -2.79f, -21.75f, 1, 0, 0, &i));
 	lfx_session_set_look(session, -G_PI_2, 0);
 	lfx_session_tick(session, 0, FALSE, TRUE, FALSE, FALSE, 1.0f / 60);
 	g_assert_false(lfx_level_door_is_open(level, i));
 	lfx_session_set_look(session, G_PI_2, 0);
 	lfx_session_tick(session, 0, FALSE, TRUE, FALSE, FALSE, 1.0f / 60);
 	g_assert_true(lfx_level_door_is_open(level, i));
-	g_assert_false(lfx_level_raycast(level, 54.1f, -0.79f, 49, 1, 0, 0, 4, NULL, NULL, NULL, NULL));
+	g_assert_false(lfx_level_raycast(level, -34.5f, -2.79f, -21.75f, 1, 0, 0, 4, NULL, NULL, NULL, NULL));
 	for (i = 0; i < 60; i++) {
 		lfx_session_tick(session, LFX_MOVE_FORWARD, FALSE, FALSE, FALSE, FALSE, 1.0f / 60);
 	}
 	lfx_session_get_feet(session, &x, NULL, NULL);
-	g_assert_cmpfloat(x, >, 58);
+	g_assert_cmpfloat(x, >, -31);
 }
 
 /* Check the installed actors and collect both parts of the opening drop. */
