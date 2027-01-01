@@ -6982,11 +6982,7 @@ cut_door_walls(
 		 * to a wall that crosses the doorway.  A face whose
 		 * centre is outside the volume stays.
 		 */
-		/* A switch can cover an entire bend in a ventilation duct.
-		 * Its casing is structural, even inside the activation sphere. */
-		if (!triangle_is_floor(tri) && dx * dx + dy * dy + dz * dz <= r2 &&
-			!(paint.tex >= 0 && g_strcmp0(self->file_name, "L8S1.rfl") == 0 && g_ascii_strncasecmp(
-				lfx_level_get_texture_name(self, paint.tex), "mtl_airduct", 11) == 0)) {
+		if (!triangle_is_floor(tri) && dx * dx + dy * dy + dz * dz <= r2) {
 			gfloat abx;
 			gfloat aby;
 			gfloat abz;
@@ -7755,6 +7751,11 @@ lfx_level_door_cut(
 	g_return_val_if_fail(LFX_IS_LEVEL(self), FALSE);
 	trigger = trigger_at_index(self, index);
 	if (trigger == NULL || !trigger->door || self->hardness >= 100.0f) {
+		return FALSE;
+	}
+	/* The ward has authored openings. Its activation spheres overlap
+	 * the duct bend and corridor corners, including on save restore. */
+	if (self->file_name && !g_ascii_strcasecmp(self->file_name, "L8S1.rfl")) {
 		return FALSE;
 	}
 	/*

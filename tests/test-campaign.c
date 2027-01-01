@@ -1526,7 +1526,7 @@ walk_to_exit(
 		if (frames % 120 == 0) {
 			last_x = x;
 			last_z = z;
-		} else if (!fire && route != NULL && frames % 120 == 119 && hypotf(x - last_x, z - last_z) < 2.0f) {
+		} else if (!fire && (!ward || corner >= 6) && route != NULL && frames % 120 == 119 && hypotf(x - last_x, z - last_z) < 2.0f) {
 			/* Clear the overhead panel from inside the return duct. */
 			if (catwalk && corner == 43 && lfx_session_eye_y(session) < y) {
 				lfx_session_set_look(session, yaw, 1.2f);
@@ -1548,7 +1548,9 @@ walk_to_exit(
 			}
 		} else if (g_str_equal(from, "L12S1.rfl") && x > 74 && z > 160) {
 			move = LFX_MOVE_FORWARD;
-		} else if (ward && corner == 6 && y > -5.9f && z > 79.4f) {
+		} else if (ward && ((corner == 6 && y > -5.9f && z > 79.4f) ||
+			(corner == 4 && z > 69.75f && z < 70.7f && y > -2.0f) ||
+			(corner == 0 && y > 1.0f))) {
 			/* Finish dropping through the hatch before walking sideways. */
 			move = LFX_MOVE_NONE;
 		} else if (ward) {
@@ -2011,9 +2013,16 @@ test_campaign_camera(void)
 		gfloat eye, distance;
 
 		if (i == 1) {
-			/* Trigger 1 used to delete both walls at the bend. */
+			guint count;
+
+			/* Trigger 1 covers the duct bend. Trigger 0 overlaps the
+			 * corridor corner on the far side of the hatch. */
 			lfx_level_open_door(level, 1);
 			g_assert_true(lfx_level_door_is_open(level, 1));
+			count = lfx_level_get_n_triangles(level);
+			g_assert_false(lfx_level_door_cut(level, 1));
+			g_assert_false(lfx_level_door_cut(level, 0));
+			g_assert_cmpuint(lfx_level_get_n_triangles(level), ==, count);
 		}
 		g_assert_true(lfx_session_prepare(session, NULL));
 		lfx_session_set_feet(session, cases[i].x, cases[i].y, cases[i].z);
@@ -2844,7 +2853,7 @@ test_campaign_reached(void)
 		/* Follow the two perpendicular ward corridors. */
 		static const gfloat ward[][2] = {
 			{ 5.87, 60.8 }, { 6.7, 62 }, { 13.1, 62 }, { 14.15, 63.4 },
-			{ 14.15, 78.6 }, { 12.1, 80 }, { 14.5, 80 }, { 14.5, 76 },
+			{ 14.15, 79.7 }, { 12.1, 80 }, { 14.5, 80 }, { 14.5, 76 },
 			{ 22, 76 }, { 22, 138 }, { 28, 138 }
 		};
 
