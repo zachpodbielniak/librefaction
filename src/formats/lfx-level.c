@@ -154,6 +154,7 @@ typedef struct {
 	gchar *mesh_name;
 	gchar *skin;
 	gint32 uid;
+	gboolean flare;
 	gfloat x;
 	gfloat y;
 	gfloat z;
@@ -3296,6 +3297,7 @@ parse_clutters(
 			}
 		}
 		clutter.uid = uid;
+		clutter.flare = FALSE;
 		clutter.klass = klass;
 		clutter.mesh_name = NULL;
 		clutter.skin = skin;
@@ -9860,11 +9862,23 @@ lfx_level_bind_install(
 					continue;
 				}
 				clutter->mesh_name = class_binding((const gchar *)bytes, size, clutter->klass, FALSE);
+				/* These older beacon placements have no clutter model.
+				 * Resolve the installed light sprite through the map packs. */
+				if (!clutter->mesh_name && !g_ascii_strcasecmp(clutter->klass, "RedFlare01")) {
+					const gchar *sprite = "Light_LilRedFlare01.tga";
+
+					clutter->flare = decode_named(self, sprite) != NULL;
+					if (clutter->flare) {
+						g_set_str(&clutter->skin, sprite);
+					}
+					continue;
+				}
 				/* Older map classes can outlive their table entry.
 				 * Only use aliases with a corresponding installed model. */
 				if (!clutter->mesh_name) {
 					static const gchar *const aliases[][2] = {
 						{ "ShopLight01-no_volume", "ShopLight01.v3m" },
+						{ "Pole Light 1", "PoleLight01_Dirty.v3m" },
 						{ "Pole Light 1 Dirty", "PoleLight01_Dirty.v3m" },
 						{ "doubleflour", "doubleflour1.v3m" },
 						{ "camera1", "camera1.v3m" }
@@ -11946,6 +11960,51 @@ lfx_level_actor_model(LfxLevel *self, guint index, gsize *size)
 	return bytes;
 }
 
+/* Face the camera even when the player looks straight up a mast.
+ * The installed 24-bit flare uses black for zero light. Add its RGB
+ * after opaque geometry, retaining depth tests but writing no depth. */
+static void
+draw_flare(LfxLevel *self, const LfxClutter *prop, gfloat dx, gfloat dy, gfloat dz)
+{
+	static const gint corners[][2] = { { -1, 1 }, { -1, -1 }, { 1, -1 }, { 1, 1 } };
+	const gfloat half = 0.75f;
+	gfloat horizontal = hypotf(dx, dz);
+	gfloat distance = hypotf(horizontal, dy);
+	gfloat rx, rz, ux, uy, uz;
+	guint texture, i;
+
+	if (distance < 0.01f) {
+		return;
+	}
+	texture = gpu_for_name(self, prop->skin);
+	if (!texture) {
+		return;
+	}
+	rx = horizontal > 0 ? dz / horizontal : 1;
+	rz = horizontal > 0 ? -dx / horizontal : 0;
+	ux = rz * dy / distance;
+	uy = horizontal / distance;
+	uz = -rx * dy / distance;
+	note_bound_skin(self, prop->skin);
+	grl_draw_begin_blend_mode(GRL_BLEND_ADDITIVE);
+	grl_rlgl_disable_depth_mask();
+	rlSetTexture(texture);
+	grl_rlgl_begin(GRL_RLGL_QUADS);
+	grl_rlgl_color4ub(255, 255, 255, 255);
+	for (i = 0; i < G_N_ELEMENTS(corners); i++) {
+		gfloat u = corners[i][0] * half;
+		gfloat v = corners[i][1] * half;
+
+		grl_rlgl_tex_coord2f(u > 0, v < 0);
+		grl_rlgl_vertex3f(prop->x + rx * u + ux * v, prop->y + uy * v,
+			prop->z + rz * u + uz * v);
+	}
+	grl_rlgl_end();
+	rlSetTexture(0);
+	grl_draw_end_blend_mode();
+	grl_rlgl_enable_depth_mask();
+}
+
 static void
 draw_placed(
 	LfxLevel *self,
@@ -12076,6 +12135,9 @@ draw_placed(
 			gsize size;
 
 			clutter = &g_array_index(self->clutter, LfxClutter, i);
+			if (clutter->flare) {
+				continue;
+			}
 			if (g_str_has_prefix(clutter->klass, "Cutscene") && g_str_has_suffix(clutter->klass, "_fx")) {
 				if (self->playing) {
 					draw_cinema_mesh(self, clutter);
@@ -12133,7 +12195,21 @@ draw_placed(
 			}
 		}
 	}
-	(void)eye_y;
+	/* A beacon can precede its occluder in the level's object list. */
+	for (i = 0; self->clutter && i < self->clutter->len; i++) {
+		const LfxClutter *prop = &g_array_index(self->clutter, LfxClutter, i);
+		gfloat dx, dy, dz;
+
+		if (!prop->flare) {
+			continue;
+		}
+		dx = prop->x - eye_x;
+		dy = prop->y - eye_y;
+		dz = prop->z - eye_z;
+		if (dx * dx + dy * dy + dz * dz <= radius2) {
+			draw_flare(self, prop, dx, dy, dz);
+		}
+	}
 }
 
 /*

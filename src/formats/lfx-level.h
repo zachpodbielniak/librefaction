@@ -1689,8 +1689,9 @@ lfx_level_get_n_clutter(LfxLevel *self);
  * @y: (out) (optional): world Y
  * @z: (out) (optional): world Z
  *
- * @mesh is filled after #lfx_level_bind_install.  The model bytes stay
- * in `meshes.vpp`.
+ * After #lfx_level_bind_install, @mesh names the installed model in
+ * `meshes.vpp` for solid props. A flare has no model; its sprite is
+ * available from lfx_level_clutter_skin().
  *
  * Returns: %FALSE when the index is past the clutter list
  */
@@ -1845,8 +1846,8 @@ lfx_level_get_later_lods(LfxLevel *self);
  * lfx_level_get_n_bound_skins:
  * @self: an #LfxLevel
  *
- * How many chunk binds the last #lfx_level_draw_nearby recorded.
- * Zero before the first draw.  Each emitted chunk adds one name,
+ * How many texture binds the last #lfx_level_draw_nearby recorded.
+ * Zero before the first draw. Each chunk or flare adds one name,
  * in the order the nearby draw walked them.
  *
  * Returns: binds from the last nearby draw

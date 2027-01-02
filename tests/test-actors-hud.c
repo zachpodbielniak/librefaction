@@ -9,6 +9,60 @@
 
 #include <string.h>
 
+/* The map contains seven records, including two coincident poles.
+ * Check both the resolved install asset and what the GPU pass binds. */
+static void
+check_legacy_lights(LfxInstall *install)
+{
+	static const struct {
+		const gchar *map;
+		guint first, count;
+		gboolean flare;
+	} cases[] = {
+		{ "L1S1.rfl", 168, 2, FALSE },
+		{ "L4S2.rfl", 14, 2, FALSE },
+		{ "L3S2.rfl", 0, 1, TRUE },
+		{ "L13S3.rfl", 97, 2, TRUE }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(GError) error = NULL;
+		g_autoptr(LfxLevel) level = lfx_level_load_named(install, cases[i].map, &error);
+		guint j;
+
+		g_assert_no_error(error);
+		for (j = cases[i].first; j < cases[i].first + cases[i].count; j++) {
+			const gchar *klass, *mesh, *expected;
+			gfloat x, y, z;
+			guint k;
+			gboolean found = FALSE;
+
+			g_test_message("%s clutter %u", cases[i].map, j);
+			g_assert_true(lfx_level_clutter_at(level, j, &klass, &mesh, &x, &y, &z));
+			if (cases[i].flare) {
+				g_assert_cmpstr(klass, ==, "RedFlare01");
+				expected = "Light_LilRedFlare01.tga";
+				g_assert_cmpstr(lfx_level_clutter_skin(level, j), ==, expected);
+			} else {
+				gsize length;
+
+				g_assert_cmpstr(klass, ==, "Pole Light 1");
+				g_assert_cmpstr(mesh, ==, "PoleLight01_Dirty.v3m");
+				g_assert_nonnull(lfx_level_resolve_member(level, "meshes.vpp", mesh, &length));
+				expected = "PoleLight01_Parts01-Dirty.tga";
+			}
+			lfx_level_draw_nearby(level, x, y, z - 0.25f, 0.5f);
+			for (k = 0; k < lfx_level_get_n_bound_skins(level); k++) {
+				if (!g_ascii_strcasecmp(lfx_level_get_bound_skin(level, k), expected)) {
+					found = TRUE;
+				}
+			}
+			g_assert_true(found);
+		}
+	}
+}
+
 static void
 test_placed_and_hud(void)
 {
@@ -396,6 +450,7 @@ test_placed_and_hud(void)
 			window = lrg_grl_window_new(1, 1, "librefaction-actors");
 			g_assert_nonnull(window);
 			lfx_level_draw_nearby(level, eye_x, eye_y, eye_z, 0.5f);
+			check_legacy_lights(install);
 		}
 		n_binds = lfx_level_get_n_bound_skins(level);
 		g_assert_cmpuint(n_binds, >=, 2);

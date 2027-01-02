@@ -134,6 +134,8 @@ Where a dry room box overlaps a liquid volume, a vertical ray tests whether a so
 
 Rigid actors use the entity table's model stem with a =.v3m= extension if no character mesh exists. Props likewise resolve compiled models regardless of the source extension's case.
 
+The older =Pole Light 1= class uses the installed dirty pole model because the PC pack lacks the clean variant. L1S1 places two records at the same coordinates. L4S2 places another two alongside the pipeline. The three =RedFlare01= records in L3S2 and L13S3 use the installed red light bitmap as a camera-facing sprite with additive blending and depth testing. Its 1.5 m width is an estimate. =make test-window= checks all seven records and the texture names bound during rendering.
+
 * Character poses and first-person models
 
 The model reader uses the chunk byte counts at offsets 48, 50 and 52 for UVs, skin weights and the duplicate vertex map. Each stream starts at the next aligned boundary. The duplicate map can contain extra entries at seams. A weighted vertex has four byte weights followed by four bone indices. The runtime divides by the sum of valid weights.
